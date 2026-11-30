@@ -997,7 +997,7 @@ pub async fn validate_l2_cache_reload(
 }
 
 #[cfg(feature = "cache-l2-dragonfly")]
-async fn reconcile_global_l2_cache_with<F, Fut>(
+pub(crate) async fn reconcile_global_l2_cache_with<F, Fut>(
     cfg: Option<&GlobalCacheConfig>,
     build_backend: F,
 ) -> Result<(), crate::middleware::cache_l2_dragonfly::DragonflyL2Error>
@@ -2770,8 +2770,9 @@ where
                         && l2_allowed
                         && entry.ttl >= crate::middleware::cache_l2::MIN_L2_WRITE_TTL
                         && let Some(l2_backend) = cache_for_worker.l2_backend()
+                        && !l2_backend.enqueue_set(lookup_key, Arc::clone(&entry), l2_observed_gen)
                     {
-                        l2_backend.enqueue_set(lookup_key, Arc::clone(&entry), l2_observed_gen);
+                        ServerMetrics::inc_cache_l2_write_dropped(server_name);
                     }
                     #[cfg(not(feature = "cache-l2-dragonfly"))]
                     let _ = inserted_l1;
@@ -3293,6 +3294,10 @@ where
 // ============================================================================
 
 #[cfg(test)]
+pub(crate) static GLOBAL_CACHE_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::BoxCloneSyncServiceExt;
@@ -3301,8 +3306,6 @@ mod tests {
     use std::sync::atomic::AtomicU64;
     use tokio::sync::Notify;
     use tower::ServiceExt;
-
-    static GLOBAL_CACHE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn empty_req(uri: &str) -> Request<SrvBody> {
         Request::builder()

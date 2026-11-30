@@ -21,6 +21,7 @@ Every parameter includes:
    - [Log Directory & Stdout Interaction (`log_dir`)](#log-directory--stdout-interaction-log_dir)
    - [PKI Base Object Identifier (`pki_base_oid`)](#pki-base-object-identifier-pki_base_oid)
    - [Process-Wide Response Cache (`[cache]`)](#process-wide-response-cache-cache)
+     - [Optional Distributed L2 Cache (`[cache.l2]`)](#optional-distributed-l2-cache-cachel2)
 3. [Telemetry & Distributed Tracing](#telemetry--distributed-tracing)
    - [Enable OpenTelemetry (`enable_opentelemetry`)](#enable-opentelemetry-enable_opentelemetry)
    - [Jaeger / OTLP Endpoint (`jaeger_endpoint`)](#jaeger--otlp-endpoint-jaeger_endpoint)
@@ -224,7 +225,7 @@ Configures the process-wide W-TinyLFU (`moka`) HTTP response cache shared across
 | `max_entry_bytes` | Integer (`usize`) | Optional | `1048576` (`1 MiB`) | Maximum response body size in bytes eligible for caching (`> 0`, `<= max_bytes`), bounded by a fixed total collection deadline and the global 256 MiB router `BufferBudget`. Larger, stalled, or budget-exhausted responses stream directly as `BYPASS`. |
 | `max_request_body_bytes` | Integer (`usize`) | Optional | `65536` (`64 KiB`) | Maximum request body size in bytes eligible for SHA-256 hashing on opt-in `"POST /exact/path"` cache rules (`> 0`), bounded by a fixed total read deadline and the global 256 MiB router `BufferBudget`. Larger, slow, or budget-exhausted requests stream directly as `BYPASS`. |
 | `respect_cache_control` | Boolean | Optional | `true` | Honors request `Cache-Control: no-store`/`no-cache` and `Pragma: no-cache`, as well as response `no-store`, `no-cache`, `private` (for `scope = "public"`), `s-maxage`, and `max-age`. RFC 9111 `Vary: *` and uncovered response `Vary` headers are always bypassed regardless of this toggle. |
-| `expose_cache_header` | Boolean | Optional | `false` | When `true`, attaches `x-praeco-cache: HIT\|MISS\|COALESCED\|BYPASS` (and `age` on hits) to responses. |
+| `expose_cache_header` | Boolean | Optional | `false` | When `true`, attaches `x-praeco-cache: HIT\|HIT-L2\|MISS\|COALESCED\|BYPASS` (and `age` on hits) to responses. |
 
 ```toml
 [cache]
@@ -235,6 +236,45 @@ max_entry_bytes = 1048576        # 1 MiB max per cached response
 max_request_body_bytes = 65536   # 64 KiB max POST body hashed for RPC caching
 respect_cache_control = true
 expose_cache_header = false
+```
+
+#### Optional Distributed L2 Cache (`[cache.l2]`)
+
+Enables a shared distributed Dragonfly/Redis L2 tier behind the local W-TinyLFU L1 cache, supervised via `otp-actor` (`OneForOne`, bounded micro-batching writer, real-time Pub/Sub invalidation, and a lock-free fail-open circuit breaker). Requires building `praeco-rs` with `--features cache-l2-dragonfly` (default builds reject `enabled = true` during validation).
+
+| Parameter | Data Type | Requirement | Default Value | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `enabled` | Boolean | Optional | `false` | Enables the distributed L2 cache supervisor (requires `--features cache-l2-dragonfly`). |
+| `url` | String | Conditional | `""` | Connection URI (`redis://` or `rediss://`) without inline passwords (`url.password()` is rejected even when `enabled = false`). |
+| `password_env` | String | Optional | `None` | Environment variable name containing the Dragonfly/Redis password (mutually exclusive with `password_file`). |
+| `password_file` | String | Optional | `None` | File path containing the Dragonfly/Redis password (trimmed, mutually exclusive with `password_env`). |
+| `tls_ca_file` | String | Optional | `None` | PEM CA certificate path used to verify `rediss://` TLS endpoints (`aws-lc-rs`). |
+| `tls_cert_file` | String | Optional | `None` | Client certificate PEM path for mTLS authentication to Dragonfly (must be paired with `tls_key_file`). |
+| `tls_key_file` | String | Optional | `None` | Client private key PEM path for mTLS authentication to Dragonfly (must be paired with `tls_cert_file`). |
+| `key_prefix` | String | Optional | `"praeco"` | Key and Pub/Sub channel prefix (`[A-Za-z0-9:_-]`). |
+| `read_timeout_ms` | Integer (`u64`) | Optional | `10` | Hard fail-open timeout in milliseconds for 1-RTT L2 `GET` lookup pipelines (`> 0`). |
+| `write_timeout_ms` | Integer (`u64`) | Optional | `50` | Timeout in milliseconds for asynchronous micro-batch `SET ... PX` pipelines (`> 0`). |
+| `connect_timeout_ms` | Integer (`u64`) | Optional | `500` | Timeout in milliseconds for initial connection/TLS handshakes (`> 0`). |
+| `l1_max_ttl_seconds` | Integer (`u64`) | Optional | `15` | Upper TTL cap in seconds when backfilling an L2 `HIT-L2` entry into local L1 RAM (`> 0`). |
+| `write_queue_capacity` | Integer (`usize`) | Optional | `256` | Bounded mailbox capacity of `L2WriterActor` (`> 0`). |
+| `max_write_queue_bytes` | Integer (`usize`) | Optional | `33554432` (`32 MiB`) | Total RAM byte budget across queued L2 writes; excess writes are dropped fail-open (`> 0`). |
+| `write_batch_size` | Integer (`usize`) | Optional | `32` | Maximum entries flushed in a single Dragonfly write pipeline (`> 0`). |
+| `write_batch_max_bytes` | Integer (`usize`) | Optional | `524288` (`512 KiB`) | Maximum accumulated payload bytes before triggering an immediate batch flush (`> 0`). |
+| `write_flush_ms` | Integer (`u64`) | Optional | `3` | Micro-batch flush delay in milliseconds when batch thresholds are not yet reached (`> 0`). |
+| `compress_min_bytes` | Integer (`usize`) | Optional | `1024` | Minimum uncompressed body size in bytes for L2 wire compression (`0` disables compression). |
+| `cb_failure_threshold` | Integer (`u32`) | Optional | `5` | Consecutive L2 errors before the fail-open circuit breaker opens (`> 0`). |
+| `cb_open_seconds` | Integer (`u64`) | Optional | `10` | Duration in seconds the L2 circuit breaker remains `Open` before permitting a `HalfOpen` probe (`> 0`). |
+
+```toml
+[cache.l2]
+enabled = true
+url = "rediss://dragonfly.internal:6379/0"
+password_file = "/run/secrets/dragonfly_pw"
+tls_ca_file = "/etc/praeco/dragonfly-ca.pem"
+key_prefix = "praeco"
+read_timeout_ms = 10
+write_timeout_ms = 50
+l1_max_ttl_seconds = 15
 ```
 
 ---
@@ -1220,8 +1260,9 @@ Enables process-wide W-TinyLFU HTTP & gRPC response caching with cancellation-sa
 | `max_request_body_bytes` | Integer (`usize`) | Optional | `[cache].max_request_body_bytes` | Per-rule request body limit in bytes for `POST` SHA-256 hashing (`> 0`, capped by global `max_request_body_bytes`). |
 | `respect_cache_control` | Boolean | Optional | `[cache].respect_cache_control` | Per-rule override for `Cache-Control` / `Pragma` evaluation. |
 | `expose_cache_header` | Boolean | Optional | `[cache].expose_cache_header` | Per-rule override for `x-praeco-cache` and `age` response headers. |
+| `l2` | Boolean | Optional | `true` for `"public"`, `false` otherwise | Controls whether entries matched by this rule are looked up in and written to `[cache.l2]`. Zero-trust default keeps `"per_role"` and `"per_subject"` out of shared L2 unless explicitly opted in (`l2 = true`). |
 
-> **Admin Telemetry & Purging:** Cache status and outcome counters are exposed in `/status` JSON under `.cache` (process-wide configuration including `max_request_body_bytes`, `entries`, `bytes_used`, and totals including `total_invalidations`) and `.servers[*].cache` (server active state, namespace, `rules_count`, `invalidations_rules_count`, and `hits`/`misses`/`coalesced`/`bypasses`/`invalidations`), as well as on `/metrics` as `praeco_cache_entries`, `praeco_cache_bytes_used`, `praeco_server_cache_requests_total{server,outcome="hit|miss|coalesced|bypass"}`, and `praeco_server_cache_invalidations_total{server}`. Authenticated/CSRF-checked `POST /status?action=purge_cache` clears all entries (or `&namespace=<name>` for a single namespace).
+> **Admin Telemetry & Purging:** Cache status and outcome counters are exposed in `/status` JSON under `.cache` (process-wide configuration including `max_request_body_bytes`, `entries`, `bytes_used`, and totals including `total_invalidations`; with `--features cache-l2-dragonfly` also `total_hits_l2`, `total_misses_l2`, `total_errors_l2`, `total_writes_dropped_l2`, and `.cache.l2` with credential-redacted `endpoint_redacted`, `circuit_state`, `writer_queue`, `invalidation_connected`, and `actor_health`) and `.servers[*].cache` (server active state, namespace, `rules_count`, `invalidations_rules_count`, and `hits`/`misses`/`coalesced`/`bypasses`/`invalidations`, plus `hits_l2`/`misses_l2`/`errors_l2`/`writes_dropped_l2` with `cache-l2-dragonfly`), as well as on `/metrics` as `praeco_cache_entries`, `praeco_cache_bytes_used`, `praeco_server_cache_requests_total{server,outcome="hit|hit_l2|miss|coalesced|bypass"}`, `praeco_server_cache_invalidations_total{server}`, and (`cache-l2-dragonfly`) `praeco_cache_l2_state`, `praeco_cache_l2_writer_queue_len`, `praeco_cache_l2_writer_queue_capacity`, `praeco_cache_l2_writer_queue_bytes`, `praeco_cache_l2_writes_dropped_total`, and `praeco_cache_l2_invalidation_connected`. Authenticated/CSRF-checked `POST /status?action=purge_cache` clears all local and L2 entries across connected nodes (or `&namespace=<name>` for a single namespace).
 
 ```toml
 [Server.Layers]

@@ -1426,19 +1426,19 @@ impl<T: DragonflyTransport> L2CacheBackend for DragonflyL2BackendInner<T> {
         key: CacheKey,
         entry: Arc<crate::middleware::cache::CachedResponse>,
         expected_remote_gen: Option<(u64, u64)>,
-    ) {
+    ) -> bool {
         if entry.ttl < MIN_L2_WRITE_TTL {
-            return;
+            return true;
         }
         if self.circuit_breaker.state() == L2CircuitState::Open {
             self.writes_dropped.fetch_add(1, Ordering::Relaxed);
-            return;
+            return false;
         }
 
         let estimated_bytes = entry.byte_weight as usize;
         let Some(permit) = self.write_budget.try_reserve(estimated_bytes) else {
             self.writes_dropped.fetch_add(1, Ordering::Relaxed);
-            return;
+            return false;
         };
 
         let entry_key = encode_l2_entry_key(&key, &self.key_prefix);
@@ -1458,7 +1458,9 @@ impl<T: DragonflyTransport> L2CacheBackend for DragonflyL2BackendInner<T> {
             .is_err()
         {
             self.writes_dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
         }
+        true
     }
 
     fn enqueue_invalidate_namespace(&self, namespace: &str) {
@@ -1595,8 +1597,8 @@ impl L2CacheBackend for DragonflyL2Backend {
         key: CacheKey,
         entry: Arc<crate::middleware::cache::CachedResponse>,
         expected_remote_gen: Option<(u64, u64)>,
-    ) {
-        self.inner.enqueue_set(key, entry, expected_remote_gen);
+    ) -> bool {
+        self.inner.enqueue_set(key, entry, expected_remote_gen)
     }
 
     fn enqueue_invalidate_namespace(&self, namespace: &str) {

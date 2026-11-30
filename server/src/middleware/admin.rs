@@ -86,6 +86,74 @@ pub struct AdminCacheStatus {
     pub total_bypasses: u64,
     /// Aggregated declarative cache namespace invalidations triggered across all reported servers.
     pub total_invalidations: u64,
+    /// Aggregated L2 cache hits served across all reported servers.
+    #[cfg(feature = "cache-l2-dragonfly")]
+    pub total_hits_l2: u64,
+    /// Aggregated L2 cache misses observed across all reported servers.
+    #[cfg(feature = "cache-l2-dragonfly")]
+    pub total_misses_l2: u64,
+    /// Aggregated L2 fail-open errors/unavailabilities observed across all reported servers.
+    #[cfg(feature = "cache-l2-dragonfly")]
+    pub total_errors_l2: u64,
+    /// Aggregated L2 asynchronous writes dropped due to open circuit, budget, or backpressure.
+    #[cfg(feature = "cache-l2-dragonfly")]
+    pub total_writes_dropped_l2: u64,
+    /// Live distributed Dragonfly/Redis L2 backend telemetry (`QueueStats`, `HealthState`, circuit breaker).
+    #[cfg(feature = "cache-l2-dragonfly")]
+    pub l2: AdminCacheL2Status,
+}
+
+/// Bounded asynchronous L2 writer mailbox and byte-budget telemetry.
+#[cfg(feature = "cache-l2-dragonfly")]
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AdminL2WriterQueueStatus {
+    /// Current queued messages in `L2WriterActor`.
+    pub len: usize,
+    /// Maximum configured mailbox capacity (`write_queue_capacity`).
+    pub capacity: usize,
+    /// Currently reserved bytes in [`L2WriteBudget`].
+    pub bytes_used: usize,
+    /// Configured maximum byte budget (`max_write_queue_bytes`).
+    pub max_bytes: usize,
+    /// Total L2 writes dropped due to open circuit, budget exhaustion, or mailbox backpressure.
+    pub writes_dropped: u64,
+}
+
+/// Distributed Dragonfly/Redis L2 cache status snapshot (credentials redacted per `K-10`).
+#[cfg(feature = "cache-l2-dragonfly")]
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminCacheL2Status {
+    /// Whether an L2 cache backend is currently active on [`SharedResponseCache`].
+    pub enabled: bool,
+    /// Credential- and query-redacted Dragonfly/Redis endpoint URI.
+    pub endpoint_redacted: Option<String>,
+    /// Current L2 circuit-breaker state (`"Disabled"`, `"Closed"`, `"HalfOpen"`, `"Open"`).
+    pub circuit_state: &'static str,
+    /// Numeric L2 circuit-breaker state for Prometheus `praeco_cache_l2_state`.
+    #[serde(skip)]
+    pub(crate) circuit_state_code: u8,
+    /// Bounded asynchronous writer queue and byte-budget telemetry.
+    pub writer_queue: AdminL2WriterQueueStatus,
+    /// Whether the Pub/Sub invalidation listener task is connected.
+    pub invalidation_connected: bool,
+    /// Aggregated `otp-actor` supervision health (`"ok"`, `"degraded"`, `"unavailable"`, `"disabled"`).
+    pub actor_health: &'static str,
+}
+
+#[cfg(feature = "cache-l2-dragonfly")]
+impl Default for AdminCacheL2Status {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint_redacted: None,
+            circuit_state: crate::middleware::cache_l2::L2CircuitState::Disabled.as_str(),
+            circuit_state_code: crate::middleware::cache_l2::L2CircuitState::Disabled
+                .prometheus_code(),
+            writer_queue: AdminL2WriterQueueStatus::default(),
+            invalidation_connected: false,
+            actor_health: "disabled",
+        }
+    }
 }
 
 /// Aggregated health, traffic, security & circuit-breaker counters across all configured servers.
@@ -165,6 +233,18 @@ pub struct AdminServerCacheStatus {
     pub bypasses: u64,
     /// Total declarative cache namespace invalidation events triggered on this server.
     pub invalidations: u64,
+    /// Total L2 cache hits served for this server.
+    #[cfg(feature = "cache-l2-dragonfly")]
+    pub hits_l2: u64,
+    /// Total L2 cache misses observed for this server.
+    #[cfg(feature = "cache-l2-dragonfly")]
+    pub misses_l2: u64,
+    /// Total L2 fail-open errors/unavailabilities observed for this server.
+    #[cfg(feature = "cache-l2-dragonfly")]
+    pub errors_l2: u64,
+    /// Total L2 asynchronous write attempts dropped for this server.
+    #[cfg(feature = "cache-l2-dragonfly")]
+    pub writes_dropped_l2: u64,
 }
 
 /// Per-server configuration and runtime routing status.
@@ -243,6 +323,14 @@ pub fn collect_admin_status(fallback_server: Option<&ServerConfig>) -> AdminStat
     let mut total_cache_coalesced: u64 = 0;
     let mut total_cache_bypasses: u64 = 0;
     let mut total_cache_invalidations: u64 = 0;
+    #[cfg(feature = "cache-l2-dragonfly")]
+    let mut total_cache_hits_l2: u64 = 0;
+    #[cfg(feature = "cache-l2-dragonfly")]
+    let mut total_cache_misses_l2: u64 = 0;
+    #[cfg(feature = "cache-l2-dragonfly")]
+    let mut total_cache_errors_l2: u64 = 0;
+    #[cfg(feature = "cache-l2-dragonfly")]
+    let mut total_cache_writes_dropped_l2: u64 = 0;
 
     let mut summary = AdminSummary {
         total_servers: servers_refs.len(),
@@ -289,6 +377,18 @@ pub fn collect_admin_status(fallback_server: Option<&ServerConfig>) -> AdminStat
         let srv_cache_coalesced = srv_metrics.cache_coalesced.load(ord);
         let srv_cache_bypasses = srv_metrics.cache_bypasses.load(ord);
         let srv_cache_invalidations = srv_metrics.cache_invalidations.load(ord);
+        #[cfg(feature = "cache-l2-dragonfly")]
+        let (srv_cache_hits_l2, srv_cache_misses_l2, srv_cache_errors_l2, srv_cache_dropped_l2) = {
+            let h2 = srv_metrics.cache_l2_hits.load(ord);
+            let m2 = srv_metrics.cache_l2_misses.load(ord);
+            let e2 = srv_metrics.cache_l2_errors.load(ord);
+            let d2 = srv_metrics.cache_l2_writes_dropped.load(ord);
+            total_cache_hits_l2 += h2;
+            total_cache_misses_l2 += m2;
+            total_cache_errors_l2 += e2;
+            total_cache_writes_dropped_l2 += d2;
+            (h2, m2, e2, d2)
+        };
 
         total_cache_hits += srv_cache_hits;
         total_cache_misses += srv_cache_misses;
@@ -319,6 +419,14 @@ pub fn collect_admin_status(fallback_server: Option<&ServerConfig>) -> AdminStat
             coalesced: srv_cache_coalesced,
             bypasses: srv_cache_bypasses,
             invalidations: srv_cache_invalidations,
+            #[cfg(feature = "cache-l2-dragonfly")]
+            hits_l2: srv_cache_hits_l2,
+            #[cfg(feature = "cache-l2-dragonfly")]
+            misses_l2: srv_cache_misses_l2,
+            #[cfg(feature = "cache-l2-dragonfly")]
+            errors_l2: srv_cache_errors_l2,
+            #[cfg(feature = "cache-l2-dragonfly")]
+            writes_dropped_l2: srv_cache_dropped_l2,
         };
 
         summary.total_requests += srv_total_reqs;
@@ -411,6 +519,37 @@ pub fn collect_admin_status(fallback_server: Option<&ServerConfig>) -> AdminStat
         });
     }
 
+    #[cfg(feature = "cache-l2-dragonfly")]
+    let l2_status = match shared_cache.l2_backend() {
+        Some(backend) => {
+            let snap = backend.status_snapshot();
+            AdminCacheL2Status {
+                enabled: snap.enabled,
+                endpoint_redacted: (!snap.endpoint_redacted.is_empty())
+                    .then_some(snap.endpoint_redacted),
+                circuit_state: snap.circuit_state.as_str(),
+                circuit_state_code: snap.circuit_state.prometheus_code(),
+                writer_queue: AdminL2WriterQueueStatus {
+                    len: snap.writer_queue_len,
+                    capacity: snap.writer_queue_capacity,
+                    bytes_used: snap.writer_queue_bytes,
+                    max_bytes: snap.writer_queue_max_bytes,
+                    writes_dropped: snap.writes_dropped,
+                },
+                invalidation_connected: snap.invalidation_connected,
+                actor_health: snap.actor_health,
+            }
+        }
+        None => AdminCacheL2Status {
+            endpoint_redacted: shared_cache_cfg
+                .l2
+                .as_ref()
+                .map(|c| c.redacted_url())
+                .filter(|s| !s.is_empty()),
+            ..AdminCacheL2Status::default()
+        },
+    };
+
     let cache = AdminCacheStatus {
         enabled: shared_cache_cfg.enabled,
         entries: shared_cache.entry_count(),
@@ -426,6 +565,16 @@ pub fn collect_admin_status(fallback_server: Option<&ServerConfig>) -> AdminStat
         total_coalesced: total_cache_coalesced,
         total_bypasses: total_cache_bypasses,
         total_invalidations: total_cache_invalidations,
+        #[cfg(feature = "cache-l2-dragonfly")]
+        total_hits_l2: total_cache_hits_l2,
+        #[cfg(feature = "cache-l2-dragonfly")]
+        total_misses_l2: total_cache_misses_l2,
+        #[cfg(feature = "cache-l2-dragonfly")]
+        total_errors_l2: total_cache_errors_l2,
+        #[cfg(feature = "cache-l2-dragonfly")]
+        total_writes_dropped_l2: total_cache_writes_dropped_l2,
+        #[cfg(feature = "cache-l2-dragonfly")]
+        l2: l2_status,
     };
 
     AdminStatusResponse {
@@ -744,8 +893,16 @@ pub fn format_prometheus_metrics(status: &AdminStatusResponse) -> String {
     out.push_str("# TYPE praeco_server_cache_requests_total counter\n");
     for srv in &status.servers {
         let srv_name = escape_prometheus_label(&srv.name);
+        out.push_str(&format!(
+            "praeco_server_cache_requests_total{{server=\"{}\",outcome=\"hit\"}} {}\n",
+            srv_name, srv.cache.hits
+        ));
+        #[cfg(feature = "cache-l2-dragonfly")]
+        out.push_str(&format!(
+            "praeco_server_cache_requests_total{{server=\"{}\",outcome=\"hit_l2\"}} {}\n",
+            srv_name, srv.cache.hits_l2
+        ));
         for (outcome, count) in [
-            ("hit", srv.cache.hits),
             ("miss", srv.cache.misses),
             ("coalesced", srv.cache.coalesced),
             ("bypass", srv.cache.bypasses),
@@ -763,6 +920,54 @@ pub fn format_prometheus_metrics(status: &AdminStatusResponse) -> String {
         out.push_str(&format!(
             "praeco_server_cache_invalidations_total{{server=\"{}\"}} {}\n",
             srv_name, srv.cache.invalidations
+        ));
+    }
+    #[cfg(feature = "cache-l2-dragonfly")]
+    {
+        out.push_str("\n# HELP praeco_cache_l2_state Distributed Dragonfly L2 circuit breaker state (0=disabled, 1=closed, 2=half_open, 3=open).\n");
+        out.push_str("# TYPE praeco_cache_l2_state gauge\n");
+        out.push_str(&format!(
+            "praeco_cache_l2_state {}\n\n",
+            status.cache.l2.circuit_state_code
+        ));
+
+        out.push_str("# HELP praeco_cache_l2_writer_queue_len Current number of queued writes in the L2 writer actor mailbox.\n");
+        out.push_str("# TYPE praeco_cache_l2_writer_queue_len gauge\n");
+        out.push_str(&format!(
+            "praeco_cache_l2_writer_queue_len {}\n\n",
+            status.cache.l2.writer_queue.len
+        ));
+
+        out.push_str("# HELP praeco_cache_l2_writer_queue_capacity Configured mailbox capacity of the L2 writer actor.\n");
+        out.push_str("# TYPE praeco_cache_l2_writer_queue_capacity gauge\n");
+        out.push_str(&format!(
+            "praeco_cache_l2_writer_queue_capacity {}\n\n",
+            status.cache.l2.writer_queue.capacity
+        ));
+
+        out.push_str("# HELP praeco_cache_l2_writer_queue_bytes Bytes currently reserved in the bounded L2 write budget.\n");
+        out.push_str("# TYPE praeco_cache_l2_writer_queue_bytes gauge\n");
+        out.push_str(&format!(
+            "praeco_cache_l2_writer_queue_bytes {}\n\n",
+            status.cache.l2.writer_queue.bytes_used
+        ));
+
+        out.push_str("# HELP praeco_cache_l2_writes_dropped_total Total L2 cache writes dropped due to open circuit, budget exhaustion, or mailbox backpressure.\n");
+        out.push_str("# TYPE praeco_cache_l2_writes_dropped_total counter\n");
+        out.push_str(&format!(
+            "praeco_cache_l2_writes_dropped_total {}\n\n",
+            status.cache.l2.writer_queue.writes_dropped
+        ));
+
+        out.push_str("# HELP praeco_cache_l2_invalidation_connected Whether the L2 Pub/Sub invalidation listener is currently connected (1=connected, 0=disconnected).\n");
+        out.push_str("# TYPE praeco_cache_l2_invalidation_connected gauge\n");
+        out.push_str(&format!(
+            "praeco_cache_l2_invalidation_connected {}\n",
+            if status.cache.l2.invalidation_connected {
+                1
+            } else {
+                0
+            }
         ));
     }
     out
@@ -1672,6 +1877,7 @@ mod tests {
 
     #[test]
     fn test_admin_prometheus_cache_metrics_and_purge_cache() -> Result<(), Box<dyn std::error::Error>> {
+        let _serial = crate::middleware::cache::GLOBAL_CACHE_TEST_LOCK.blocking_lock();
         let mut router_srv = ServerConfig {
             name: "cache_admin_test".into(),
             ip: Some("127.0.0.1".into()),
@@ -1746,6 +1952,7 @@ mod tests {
 
     #[test]
     fn test_admin_status_includes_global_and_per_server_cache_metrics() -> Result<(), Box<dyn std::error::Error>> {
+        let _serial = crate::middleware::cache::GLOBAL_CACHE_TEST_LOCK.blocking_lock();
         let rt = tokio::runtime::Runtime::new()?;
 
         let enabled_toml = r#"
@@ -1862,6 +2069,381 @@ mod tests {
         assert_eq!(disabled_cache["coalesced"], 0);
         assert_eq!(disabled_cache["bypasses"], 0);
         assert_eq!(disabled_cache["invalidations"], 0);
+
+        Ok(())
+    }
+
+    #[cfg(not(feature = "cache-l2-dragonfly"))]
+    #[test]
+    fn test_admin_default_build_omits_l2_fields_and_metrics()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _serial = crate::middleware::cache::GLOBAL_CACHE_TEST_LOCK.blocking_lock();
+        let rt = tokio::runtime::Runtime::new()?;
+
+        let mut srv = ServerConfig {
+            name: "default_no_l2_srv".into(),
+            ip: Some("127.0.0.1".into()),
+            port: Some(8080),
+            service: crate::configuration::ServiceType::Router,
+            ..Default::default()
+        };
+        srv.finalize()?;
+
+        let status_uri: Uri = "http://127.0.0.1:9090/status".parse()?;
+        let status_resp = handle_admin_request(&status_uri, &Method::GET, &HeaderMap::new(), Some(&srv));
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_body = rt.block_on(async { status_resp.into_body().collect().await.unwrap().to_bytes() });
+        let json: serde_json::Value = serde_json::from_slice(&status_body)?;
+        assert!(json["cache"].get("l2").is_none());
+        assert!(json["cache"].get("total_hits_l2").is_none());
+        assert!(json["servers"][0]["cache"].get("hits_l2").is_none());
+
+        let metrics_uri: Uri = "http://127.0.0.1:9090/metrics".parse()?;
+        let metrics_resp = handle_admin_request(&metrics_uri, &Method::GET, &HeaderMap::new(), Some(&srv));
+        assert_eq!(metrics_resp.status(), StatusCode::OK);
+        let metrics_body =
+            rt.block_on(async { metrics_resp.into_body().collect().await.unwrap().to_bytes() });
+        let metrics_text = String::from_utf8(metrics_body.to_vec())?;
+        assert!(!metrics_text.contains("praeco_cache_l2_"));
+        assert!(!metrics_text.contains("outcome=\"hit_l2\""));
+        Ok(())
+    }
+
+    #[cfg(feature = "cache-l2-dragonfly")]
+    #[tokio::test]
+    async fn test_admin_l2_status_prometheus_metrics_secret_redaction_and_cluster_purge()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::configuration::{CacheScope, GlobalCacheConfig, L2CacheConfig, ServerMetrics};
+        use crate::middleware::cache::{
+            CacheKey, CachedResponse, SharedResponseCache, configure_global_response_cache,
+            global_response_cache, reconcile_global_l2_cache, reconcile_global_l2_cache_with,
+            shutdown_global_l2_cache,
+        };
+        use crate::middleware::cache_l2::{InMemoryL2Cluster, L2CacheBackend};
+        use smallvec::SmallVec;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let _serial = crate::middleware::cache::GLOBAL_CACHE_TEST_LOCK.lock().await;
+        shutdown_global_l2_cache().await;
+        configure_global_response_cache(None);
+
+        let pw_path = std::env::temp_dir()
+            .join(format!("praeco_admin_l2_secret_{}.txt", uuid::Uuid::new_v4()));
+        tokio::fs::write(&pw_path, "SUPER_SECRET_L2_PW_DO_NOT_LEAK\n").await?;
+
+        let mut srv = ServerConfig {
+            name: "l2_admin_srv".into(),
+            ip: Some("127.0.0.1".into()),
+            port: Some(8443),
+            service: crate::configuration::ServiceType::Router,
+            ..Default::default()
+        };
+        srv.finalize()?;
+
+        // Part A: Live otp-actor DragonflyL2Backend telemetry + K-10 secret redaction
+        let l2_cfg = L2CacheConfig {
+            enabled: true,
+            url: "rediss://svc_user@dragonfly.internal:6379/0?auth_token=QUERY_SECRET_TOKEN_999"
+                .to_string(),
+            password_file: Some(pw_path.to_string_lossy().into_owned()),
+            key_prefix: "praeco_admin".to_string(),
+            write_queue_capacity: 128,
+            max_write_queue_bytes: 4 * 1024 * 1024,
+            ..Default::default()
+        };
+        let global_cfg = GlobalCacheConfig {
+            enabled: true,
+            max_bytes: 2 * 1024 * 1024,
+            default_ttl_seconds: 60,
+            max_entry_bytes: 64 * 1024,
+            l2: Some(l2_cfg),
+            ..Default::default()
+        };
+
+        reconcile_global_l2_cache(Some(&global_cfg)).await;
+        let _ = tokio::fs::remove_file(&pw_path).await;
+
+        ServerMetrics::inc_cache_l2_hit("l2_admin_srv");
+        ServerMetrics::inc_cache_l2_miss("l2_admin_srv");
+        ServerMetrics::inc_cache_l2_error("l2_admin_srv");
+        ServerMetrics::inc_cache_l2_write_dropped("l2_admin_srv");
+
+        let status_uri: Uri = "https://127.0.0.1:8443/api/GetPraecoStatus".parse()?;
+        let status_resp = handle_admin_request_with_prefix(
+            &status_uri,
+            &Method::GET,
+            &HeaderMap::new(),
+            Some(&srv),
+            Some("/api/GetPraecoStatus"),
+        );
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_raw = status_resp.into_body().collect().await.unwrap().to_bytes();
+        let status_text = String::from_utf8(status_raw.to_vec())?;
+        let status_json: serde_json::Value = serde_json::from_str(&status_text)?;
+
+        assert_eq!(status_json["cache"]["l2"]["enabled"], true);
+        assert_eq!(
+            status_json["cache"]["l2"]["endpoint_redacted"],
+            "rediss://dragonfly.internal:6379/0"
+        );
+        assert_eq!(status_json["cache"]["l2"]["circuit_state"], "Closed");
+        assert_eq!(status_json["cache"]["l2"]["writer_queue"]["capacity"], 128);
+        assert_eq!(
+            status_json["cache"]["l2"]["writer_queue"]["max_bytes"],
+            4 * 1024 * 1024
+        );
+        assert!(matches!(
+            status_json["cache"]["l2"]["actor_health"].as_str(),
+            Some("ok" | "degraded")
+        ));
+        assert!(status_json["cache"]["total_hits_l2"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(status_json["servers"][0]["cache"]["hits_l2"], 1);
+        assert_eq!(status_json["servers"][0]["cache"]["misses_l2"], 1);
+        assert_eq!(status_json["servers"][0]["cache"]["errors_l2"], 1);
+        assert_eq!(status_json["servers"][0]["cache"]["writes_dropped_l2"], 1);
+
+        let metrics_uri: Uri = "https://127.0.0.1:8443/api/GetPraecoStatus/metrics".parse()?;
+        let metrics_resp = handle_admin_request_with_prefix(
+            &metrics_uri,
+            &Method::GET,
+            &HeaderMap::new(),
+            Some(&srv),
+            Some("/api/GetPraecoStatus"),
+        );
+        assert_eq!(metrics_resp.status(), StatusCode::OK);
+        let metrics_raw = metrics_resp.into_body().collect().await.unwrap().to_bytes();
+        let metrics_text = String::from_utf8(metrics_raw.to_vec())?;
+
+        assert!(metrics_text.contains(
+            "praeco_server_cache_requests_total{server=\"l2_admin_srv\",outcome=\"hit_l2\"} 1"
+        ));
+        assert!(metrics_text.contains("praeco_cache_l2_state 1\n"));
+        assert!(metrics_text.contains("praeco_cache_l2_writer_queue_len "));
+        assert!(metrics_text.contains("praeco_cache_l2_writer_queue_capacity 128\n"));
+        assert!(metrics_text.contains("praeco_cache_l2_writer_queue_bytes "));
+        assert!(metrics_text.contains("praeco_cache_l2_writes_dropped_total "));
+        assert!(metrics_text.contains("praeco_cache_l2_invalidation_connected "));
+
+        // Negative secret assertions (K-10)
+        for leaked in [
+            "SUPER_SECRET_L2_PW_DO_NOT_LEAK",
+            "QUERY_SECRET_TOKEN_999",
+            "svc_user",
+            "praeco_admin_l2_secret",
+        ] {
+            assert!(
+                !status_text.contains(leaked),
+                "secret or credential '{leaked}' must never appear in /status JSON"
+            );
+            assert!(
+                !metrics_text.contains(leaked),
+                "secret or credential '{leaked}' must never appear in /metrics"
+            );
+        }
+
+        // Part B: Cluster-wide purge_cache propagation & circuit Open/Disabled reporting
+        let cluster = InMemoryL2Cluster::new();
+        let node_a_holder = std::sync::Arc::new(std::sync::OnceLock::new());
+        let cluster_for_a = Arc::clone(&cluster);
+        let holder_for_a = Arc::clone(&node_a_holder);
+
+        let cluster_cfg = GlobalCacheConfig {
+            enabled: true,
+            max_bytes: 2 * 1024 * 1024,
+            default_ttl_seconds: 60,
+            max_entry_bytes: 64 * 1024,
+            l2: Some(L2CacheConfig {
+                enabled: true,
+                url: "redis://cluster.internal:6379/0".to_string(),
+                key_prefix: "praeco_cluster".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        reconcile_global_l2_cache_with(Some(&cluster_cfg), move |_cfg, on_inv| {
+            let backend = cluster_for_a.connect_node(
+                "praeco_cluster",
+                Duration::from_secs(30),
+                Duration::from_millis(200),
+                1024,
+                4 * 1024 * 1024,
+                on_inv,
+            );
+            let _ = holder_for_a.set(Arc::clone(&backend));
+            async move { Ok(backend as Arc<dyn L2CacheBackend>) }
+        })
+        .await
+        .expect("attach InMemoryL2Backend node A");
+
+        let node_a_cache = global_response_cache();
+        let peer_cache = SharedResponseCache::new_with_l2_factory(cluster_cfg, |on_inv| {
+            cluster.connect_node(
+                "praeco_cluster",
+                Duration::from_secs(30),
+                Duration::from_millis(200),
+                1024,
+                4 * 1024 * 1024,
+                on_inv,
+            )
+        });
+
+        let make_key = |cache: &SharedResponseCache, ns: &str, path: &str| CacheKey {
+            namespace: Arc::from(ns),
+            generation: cache.current_generation(ns),
+            scope: CacheScope::Public,
+            method: "GET",
+            path_and_query: Arc::from(path),
+            vary_values: SmallVec::new(),
+            scope_key: Arc::from(""),
+            body_hash: None,
+            post_encoding: None,
+        };
+        let sample_entry = || {
+            Arc::new(CachedResponse::from_l2_parts(
+                StatusCode::OK,
+                HeaderMap::new(),
+                Bytes::from_static(b"cached-payload"),
+                None,
+                Duration::from_secs(30),
+                Duration::ZERO,
+                None,
+                None,
+            ))
+        };
+
+        let key_shared_a = make_key(&node_a_cache, "shared_ns", "/items");
+        let key_shared_b = make_key(&peer_cache, "shared_ns", "/items");
+        let key_keep_a = make_key(&node_a_cache, "keep_ns", "/other");
+        let key_keep_b = make_key(&peer_cache, "keep_ns", "/other");
+
+        node_a_cache.insert(key_shared_a.clone(), sample_entry());
+        peer_cache.insert(key_shared_b.clone(), sample_entry());
+        node_a_cache.insert(key_keep_a.clone(), sample_entry());
+        peer_cache.insert(key_keep_b.clone(), sample_entry());
+
+        let mut post_headers = HeaderMap::new();
+        post_headers.insert(
+            header::ORIGIN,
+            header::HeaderValue::from_static("https://127.0.0.1:8443"),
+        );
+        post_headers.insert(
+            "sec-fetch-site",
+            header::HeaderValue::from_static("same-origin"),
+        );
+
+        // Namespace purge via Admin propagates through InMemoryL2Cluster to peer_cache
+        let ns_purge_uri: Uri =
+            "https://127.0.0.1:8443/api/GetPraecoStatus?action=purge_cache&namespace=shared_ns"
+                .parse()?;
+        let ns_purge_resp = handle_admin_request_with_prefix(
+            &ns_purge_uri,
+            &Method::POST,
+            &post_headers,
+            Some(&srv),
+            Some("/api/GetPraecoStatus"),
+        );
+        assert_eq!(ns_purge_resp.status(), StatusCode::OK);
+        assert!(node_a_cache.get(&key_shared_a).is_none());
+        assert!(peer_cache.get(&key_shared_b).is_none());
+        assert!(node_a_cache.get(&key_keep_a).is_some());
+        assert!(peer_cache.get(&key_keep_b).is_some());
+
+        // Global purge via Admin propagates to peer_cache as well
+        let all_purge_uri: Uri =
+            "https://127.0.0.1:8443/api/GetPraecoStatus?action=purge_cache".parse()?;
+        let all_purge_resp = handle_admin_request_with_prefix(
+            &all_purge_uri,
+            &Method::POST,
+            &post_headers,
+            Some(&srv),
+            Some("/api/GetPraecoStatus"),
+        );
+        assert_eq!(all_purge_resp.status(), StatusCode::OK);
+        assert!(node_a_cache.get(&key_keep_a).is_none());
+        assert!(peer_cache.get(&key_keep_b).is_none());
+
+        // Open circuit breaker reports Open / code 3 in /status and /metrics
+        let node_a_backend = node_a_holder.get().expect("node A backend stored");
+        for _ in 0..5 {
+            node_a_backend.circuit_breaker().record_failure();
+        }
+        let open_status_resp = handle_admin_request_with_prefix(
+            &status_uri,
+            &Method::GET,
+            &HeaderMap::new(),
+            Some(&srv),
+            Some("/api/GetPraecoStatus"),
+        );
+        let open_json: serde_json::Value = serde_json::from_slice(
+            &open_status_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )?;
+        assert_eq!(open_json["cache"]["l2"]["circuit_state"], "Open");
+
+        let open_metrics_resp = handle_admin_request_with_prefix(
+            &metrics_uri,
+            &Method::GET,
+            &HeaderMap::new(),
+            Some(&srv),
+            Some("/api/GetPraecoStatus"),
+        );
+        let open_metrics_text = String::from_utf8(
+            open_metrics_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )?;
+        assert!(open_metrics_text.contains("praeco_cache_l2_state 3\n"));
+
+        // Shutting down global L2 returns status/metrics cleanly to Disabled / code 0
+        shutdown_global_l2_cache().await;
+        configure_global_response_cache(None);
+
+        let off_status_resp = handle_admin_request_with_prefix(
+            &status_uri,
+            &Method::GET,
+            &HeaderMap::new(),
+            Some(&srv),
+            Some("/api/GetPraecoStatus"),
+        );
+        let off_json: serde_json::Value = serde_json::from_slice(
+            &off_status_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )?;
+        assert_eq!(off_json["cache"]["l2"]["enabled"], false);
+        assert_eq!(off_json["cache"]["l2"]["circuit_state"], "Disabled");
+        assert_eq!(off_json["cache"]["l2"]["actor_health"], "disabled");
+
+        let off_metrics_resp = handle_admin_request_with_prefix(
+            &metrics_uri,
+            &Method::GET,
+            &HeaderMap::new(),
+            Some(&srv),
+            Some("/api/GetPraecoStatus"),
+        );
+        let off_metrics_text = String::from_utf8(
+            off_metrics_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )?;
+        assert!(off_metrics_text.contains("praeco_cache_l2_state 0\n"));
 
         Ok(())
     }

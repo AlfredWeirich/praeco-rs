@@ -426,6 +426,9 @@ pub struct ServerMetrics {
     /// L2 read/circuit-breaker failures handled fail-open.
     #[cfg(feature = "cache-l2-dragonfly")]
     pub cache_l2_errors: std::sync::atomic::AtomicU64,
+    /// L2 write attempts dropped due to open circuit, byte budget, or mailbox backpressure.
+    #[cfg(feature = "cache-l2-dragonfly")]
+    pub cache_l2_writes_dropped: std::sync::atomic::AtomicU64,
     /// Packed microsecond EMA state distinguishing uninitialized from 0 ms (`Q2-08`).
     ema_state: EmaState,
 }
@@ -573,6 +576,15 @@ impl ServerMetrics {
     pub fn inc_cache_l2_error(server_name: &str) {
         Self::for_server(server_name)
             .cache_l2_errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Increments the dropped L2 write counter for `server_name`.
+    #[cfg(feature = "cache-l2-dragonfly")]
+    #[inline]
+    pub fn inc_cache_l2_write_dropped(server_name: &str) {
+        Self::for_server(server_name)
+            .cache_l2_writes_dropped
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 

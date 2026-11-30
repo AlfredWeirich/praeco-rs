@@ -725,6 +725,24 @@ impl L2CircuitState {
             _ => Self::Open,
         }
     }
+
+    /// Canonical string representation for JSON `/status` outputs.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "Disabled",
+            Self::Closed => "Closed",
+            Self::HalfOpen => "HalfOpen",
+            Self::Open => "Open",
+        }
+    }
+
+    /// Numeric code exported as `praeco_cache_l2_state` in Prometheus `/metrics`
+    /// (`0=disabled`, `1=closed`, `2=half_open`, `3=open`).
+    #[inline]
+    pub const fn prometheus_code(self) -> u8 {
+        self as u8
+    }
 }
 
 #[inline]
@@ -905,12 +923,15 @@ pub trait L2CacheBackend: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = L2LookupOutcome> + Send + 'a>>;
 
     /// Enqueues a non-blocking write to L2 (`try_cast` + [`L2WriteBudget`]).
+    ///
+    /// Returns `true` when accepted (or skipped because `entry.ttl < MIN_L2_WRITE_TTL`),
+    /// and `false` when dropped due to open circuit, byte budget, or mailbox backpressure.
     fn enqueue_set(
         &self,
         key: CacheKey,
         entry: Arc<CachedResponse>,
         expected_remote_gen: Option<(u64, u64)>,
-    );
+    ) -> bool;
 
     /// Asynchronously advances the remote generation for `namespace` and broadcasts invalidation.
     fn enqueue_invalidate_namespace(&self, namespace: &str);
@@ -1081,6 +1102,11 @@ impl InMemoryL2Backend {
     pub fn writes_dropped(&self) -> u64 {
         self.writes_dropped.load(Ordering::Relaxed)
     }
+
+    /// Returns the node's L2 circuit breaker.
+    pub fn circuit_breaker(&self) -> &L2CircuitBreaker {
+        &self.circuit_breaker
+    }
 }
 
 impl L2CacheBackend for InMemoryL2Backend {
@@ -1175,13 +1201,17 @@ impl L2CacheBackend for InMemoryL2Backend {
         key: CacheKey,
         entry: Arc<CachedResponse>,
         expected_remote_gen: Option<(u64, u64)>,
-    ) {
+    ) -> bool {
         if entry.ttl < MIN_L2_WRITE_TTL {
-            return;
+            return true;
+        }
+        if self.circuit_breaker.state() == L2CircuitState::Open {
+            self.writes_dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
         }
         let Some(permit) = self.write_budget.try_reserve(entry.byte_weight as usize) else {
             self.writes_dropped.fetch_add(1, Ordering::Relaxed);
-            return;
+            return false;
         };
 
         let cluster = Arc::clone(&self.cluster);
@@ -1189,11 +1219,6 @@ impl L2CacheBackend for InMemoryL2Backend {
         let compress_min_bytes = self.compress_min_bytes;
         let in_flight = Arc::clone(&self.in_flight_writes);
         let notify = Arc::clone(&self.write_notify);
-        let cb_open = self.circuit_breaker.state() == L2CircuitState::Open;
-        if cb_open {
-            drop(permit);
-            return;
-        }
 
         in_flight.fetch_add(1, Ordering::AcqRel);
         tokio::spawn(async move {
@@ -1236,6 +1261,7 @@ impl L2CacheBackend for InMemoryL2Backend {
                 notify.notify_waiters();
             }
         });
+        true
     }
 
     fn enqueue_invalidate_namespace(&self, namespace: &str) {
@@ -1292,7 +1318,7 @@ impl L2CacheBackend for InMemoryL2Backend {
             writer_queue_max_bytes: self.write_budget.max_bytes(),
             writes_dropped: self.writes_dropped.load(Ordering::Relaxed),
             invalidation_connected: true,
-            actor_health: "Healthy",
+            actor_health: otp_actor::HealthState::Healthy.as_str(),
         }
     }
 
