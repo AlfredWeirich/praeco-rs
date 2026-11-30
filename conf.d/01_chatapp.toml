@@ -9,8 +9,6 @@
 # Main API Gateway (Internal - mTLS Required)
 # =============================================================================
     name = "wurzelwerk" 
-    ip = "0.0.0.0"
-    port = 1336
     enabled = true
     protocol = "https"
     authentication = "ClientCert"
@@ -20,6 +18,15 @@
     # This acts as the root for interpreting client certificate extensions and JWT claims.
     # Private Enterprise Number (PEN)
     pki_base_oid = "1.3.6.1.4.1.65111"
+
+    [Server.tunnel]
+    target_url = "tls://localhost:7001"
+    sni_domain = "wurzelwerk.api.aweirich.eu"
+    client_cert_path = "server_certs/self_signed/praeco_client.pem"
+    client_key_path = "server_certs/self_signed/praeco_client.key"
+    ca_cert_path = "server_certs/self_signed/relay_ca.pem"
+    max_yamux_streams = 4096
+    proxy_protocol = true
 
     [Server.Layers]
     enabled = ["TraceId", "Logger", "IpFilter", "Decompression", "MaxPayload", "Inspection", "RateLimiter:TokenBucket", "Cache", "ConcurrencyLimit"]
@@ -33,8 +40,8 @@
     max_decompressed_bytes = 10485760  # 10 MB limit
 
     [Server.server_certs]
-    ssl_certificate = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/fullchain12.pem"
-    ssl_certificate_key = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/privkey12.pem"
+    ssl_certificate = "server_certs/api/fullchain.pem"
+    ssl_certificate_key = "server_certs/api/privkey.pem"
 
     [[Server.client_certs]]
     ssl_client_ca = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/ca.pem"
@@ -126,6 +133,9 @@
     ssl_client_key = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/proxy-client.key"
     ssl_root_certificate = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/ca.pem"
 
+    [Server.Layers.RateLimiter]
+    requests_per_second = 500000
+
     [Server.Layers.TokenBucketRateLimiter]
     max_capacity = 1000     
     refill = 50           
@@ -192,16 +202,22 @@
 # Onboarding Server (Public - no mTLS)
 # =============================================================================
     name = "wurzelwerk_onboarding"
-    ip = "0.0.0.0"
-    port = 1337
     protocol = "https"
     service = "Router"
     enabled = true
     authentication = "None"
+    [Server.tunnel]
+    target_url = "tls://localhost:7001"
+    sni_domain = "wurzelwerk.onboarding.aweirich.eu"
+    client_cert_path = "server_certs/self_signed/praeco_client.pem"
+    client_key_path = "server_certs/self_signed/praeco_client.key"
+    ca_cert_path = "server_certs/self_signed/relay_ca.pem"
+    max_yamux_streams = 4096
+    proxy_protocol = true
 
     [Server.server_certs]
-    ssl_certificate = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/fullchain12.pem"
-    ssl_certificate_key = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/privkey12.pem"
+    ssl_certificate = "server_certs/onboarding/fullchain.pem"
+    ssl_certificate_key = "server_certs/onboarding/privkey.pem"
 
     [Server.Layers]
     enabled = ["TraceId", "Logger", "IpFilter", "MaxPayload", "Inspection", "RateLimiter:TokenBucket", "ConcurrencyLimit"]
@@ -250,23 +266,29 @@
 # Management & Admin Server (Port 1338 /admin & gRPC-Web)
 # =============================================================================
     name = "wurzelwerk_admin"
-    ip = "0.0.0.0"
-    port = 1338
     protocol = "https"
     authentication = "None"
     service = "Router"
     enabled = true
+    [Server.tunnel]
+    target_url = "tls://localhost:7001"
+    sni_domain = "wurzelwerk.admin.aweirich.eu"
+    client_cert_path = "server_certs/self_signed/praeco_client.pem"
+    client_key_path = "server_certs/self_signed/praeco_client.key"
+    ca_cert_path = "server_certs/self_signed/relay_ca.pem"
+    max_yamux_streams = 4096
+    proxy_protocol = true
     
     [Server.server_certs]
-        ssl_certificate = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/fullchain12.pem"
-        ssl_certificate_key = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/privkey12.pem"
+        ssl_certificate = "server_certs/admin/fullchain.pem"
+        ssl_certificate_key = "server_certs/admin/privkey.pem"
 
     [Server.oid_mapping]
         "1" = "Admin"
         "2" = "Seller"
     
     [Server.Layers]
-        enabled = ["TraceId", "Logger", "SecurityHeaders", "IpFilter", "Decompression", "MaxPayload", "Inspection", "JwtAuth", "Rbac", "RateLimiter:TokenBucket", "Cache", "ConcurrencyLimit"]
+        enabled = ["TraceId", "Logger", "IpFilter", "Decompression", "MaxPayload", "Inspection", "JwtAuth", "Rbac", "RateLimiter:TokenBucket", "Cache", "ConcurrencyLimit"]
 
     [Server.Layers.IpFilter]
         allow_cidrs = []
@@ -276,7 +298,7 @@
     [Server.Layers.JWT]
         jwt_public_keys = ["/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/idp_public.pem"]
         cookie_fallback = "admin-jwt"
-        redirect_on_failure = "https://192.168.178.45:1339/auth/login_page?aud=admin-dashboard"
+        redirect_on_failure = "https://wurzelwerk.idp.aweirich.eu/auth/login_page?aud=admin-dashboard"
         expected_issuer = "praeco-idp"
         expected_audience = "admin-dashboard"
         revoke_on_paths = ["/api/Logout"]
@@ -472,20 +494,28 @@
 # Identity Provider (IdP) for Admin Dashboard (Port 1339)
 # =============================================================================
     name = "wurzelwerk_idp"
-    ip = "0.0.0.0"
-    port = 1339
     protocol = "https"
     authentication = "OptionalClientCert"
     service = "Idp"
     enabled = true
+
     # The Base Object Identifier (OID) used for security validation.
     # This acts as the root for interpreting client certificate extensions and JWT claims.
     # Private Enterprise Number (PEN)
     pki_base_oid = "1.3.6.1.4.1.65111"
+
+    [Server.tunnel]
+    target_url = "tls://localhost:7001"
+    sni_domain = "wurzelwerk.idp.aweirich.eu"
+    client_cert_path = "server_certs/self_signed/praeco_client.pem"
+    client_key_path = "server_certs/self_signed/praeco_client.key"
+    ca_cert_path = "server_certs/self_signed/relay_ca.pem"
+    max_yamux_streams = 4096
+    proxy_protocol = true
     
     [Server.server_certs]
-        ssl_certificate = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/fullchain12.pem"
-        ssl_certificate_key = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/privkey12.pem"
+        ssl_certificate = "server_certs/idp/fullchain.pem"
+        ssl_certificate_key = "server_certs/idp/privkey.pem"
         
     [[Server.client_certs]]
         ssl_client_ca = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/ca.pem"
@@ -497,9 +527,9 @@
         token_expiry_seconds = 3600 # 1 hour (shortened from 8 hours for security)
         session_ttl_seconds = 120
         cookie_name = "admin-jwt"
-        cookie_domain = "192.168.178.45"
-        redirect_after_login = "https://192.168.178.45:1338/admin"
-        allowed_audiences = ["admin-dashboard"]
+        cookie_domain = ".aweirich.eu"
+        redirect_after_login = "https://wurzelwerk.admin.aweirich.eu/admin"
+        allowed_audiences = ["admin-dashboard", "praeco-admin"]
 
         # --- NEW: Claims Webhook (Dynamic Role Resolution) ---
         # If configured, the IdP queries this URL to dynamically resolve user roles
@@ -508,8 +538,6 @@
         claims_webhook_timeout_ms = 3000
         # Fail-closed security: abort login if claims webhook fails
         on_webhook_failure = "reject"
-        # für Tests:
-        #on_webhook_failure = "fallback_to_cert"
         
         # We reuse the existing proxy-client certs to authenticate the webhook request
         # against the internal gRPC/API server on port 50053, which requires mTLS.
