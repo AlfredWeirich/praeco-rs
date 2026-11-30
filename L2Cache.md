@@ -1,7 +1,7 @@
 # L2-Response-Cache-Konzept: Dragonfly + `otp-actor` für `praeco-rs`
 
-**Stand:** 28.11.2026  
-**Status:** In Umsetzung auf Branch `feat/l2-cache-dragonfly` (**Schritte 1–5 abgeschlossen**)  
+**Stand:** 30.11.2026  
+**Status:** In Umsetzung auf Branch `feat/l2-cache-dragonfly` (**Schritte 1–6 abgeschlossen**)  
 **Bezug:**  
 - L1-Implementierung: [server/src/middleware/cache.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/middleware/cache.rs)  
 - Konfiguration & Metriken: [server/src/configuration/mod.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/configuration/mod.rs)  
@@ -439,10 +439,12 @@ l2 = true   # Optional<bool>: Default = true für `public`, false für `per_role
   - 1-RTT Read-Pipeline (`GET gen:global`, `GET gen:ns:{ns_tag}`, `GET entry_key`, `PTTL entry_key`) inkl. Generationsabgleich (`K-01`).
 - **Verifiziert:** 8 Unit-/Actor-Tests (`cache-l2-dragonfly`) + Chaos-Recovery-Test (`cache-l2-chaos`, `simulate_crash`), `cargo clippy --all-targets --features cache-l2-dragonfly -- -D warnings`, `cargo clippy --all-targets --features cache-l2-chaos -- -D warnings`, Default-Build sowie `cargo tree -e features -i rustls` grün.
 
-### Schritt 6: Server-Lifecycle (`Startup`, `SIGHUP`, `Shutdown`)
-- **Dateien:** [server/src/middleware/cache.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/middleware/cache.rs), [server/src/server.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/server.rs)
-- `reconcile_global_l2_cache` und `shutdown_global_l2_cache` implementieren und im Startup-, `SIGHUP`- und Shutdown-Pfad von `server.rs` aufrufen.
-- **Abnahme-Gate:** Reload-Test bestätigt, dass unveränderte `[cache.l2]`-Konfiguration denselben Supervisor behält und geänderte Konfiguration den alten Supervisor sauber beendet.
+### Schritt 6: Server-Lifecycle (`Startup`, `SIGHUP`, `Shutdown`) — ✅ Abgeschlossen (30.11.2026)
+- **Dateien:** [server/src/middleware/cache.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/middleware/cache.rs), [server/src/middleware/mod.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/middleware/mod.rs), [server/src/lib.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/lib.rs), [server/src/server.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/server.rs)
+- Implementiert (strikt hinter `#[cfg(feature = "cache-l2-dragonfly")]` gemäß Option B):
+  - `validate_l2_cache_reload`, `reconcile_global_l2_cache` (inkl. `GLOBAL_L2_STATE`-Tracking, L2-Erhalt beim synchronen `max_bytes`-Rebuild in `configure_global_response_cache` & dynamischer `on_invalidation`-Auflösung auf `global_response_cache()`) sowie `shutdown_global_l2_cache` in `cache.rs` mit Re-Exports in `middleware/mod.rs` und `lib.rs`.
+  - Verdrahtung in `server.rs` (`main_async`): Initialisierung beim Startup, `validate_l2_cache_reload` im `SIGHUP`-Dry-Run-Pass, `reconcile_global_l2_cache` im `SIGHUP`-Apply-Pass sowie `shutdown_global_l2_cache` beim Graceful Shutdown.
+- **Verifiziert:** `test_global_l2_lifecycle_sighup_preserves_replaces_disables_and_shuts_down` (Startup, Erhalt bei unverändertem `[cache.l2]`, Dry-Run-Reject bei fehlendem Secret, geordneter Austausch & Shutdown bei geänderter/deaktivierter Config, `shutdown_global_l2_cache`, dynamisches `on_invalidation` nach `max_bytes`-Rebuild), vollständige `middleware::cache::tests`-Suite sowie `cargo clippy --all-targets` (Default, `cache-l2-dragonfly`, `cache-l2-chaos`) grün.
 
 ### Schritt 7: Admin `/status`, Prometheus `/metrics` & Dokumentation
 - **Dateien:** [server/src/configuration/mod.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/configuration/mod.rs), [server/src/middleware/admin.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/middleware/admin.rs), [Config.md](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/Config.md)

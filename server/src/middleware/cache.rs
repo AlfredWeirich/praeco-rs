@@ -926,15 +926,17 @@ pub fn configure_global_response_cache(cfg: Option<&GlobalCacheConfig>) {
         return;
     }
 
+    #[cfg(feature = "cache-l2-dragonfly")]
+    let preserved_l2 = if next_cfg.l2.as_ref().is_some_and(|c| c.enabled)
+        && current.config.enabled
+        && current.config.l2 == next_cfg.l2
+    {
+        current.l2.clone()
+    } else {
+        None
+    };
+
     if current.config.enabled && current.config.max_bytes == next_cfg.max_bytes {
-        #[cfg(feature = "cache-l2-dragonfly")]
-        let preserved_l2 = if next_cfg.l2.as_ref().is_some_and(|c| c.enabled)
-            && current.config.l2 == next_cfg.l2
-        {
-            current.l2.clone()
-        } else {
-            None
-        };
         let preserved = Arc::new(SharedResponseCache {
             store: current.store.clone(),
             singleflight: current.singleflight.clone(),
@@ -946,7 +948,188 @@ pub fn configure_global_response_cache(cfg: Option<&GlobalCacheConfig>) {
         });
         holder.store(preserved);
     } else {
-        holder.store(SharedResponseCache::new(next_cfg));
+        #[cfg(feature = "cache-l2-dragonfly")]
+        {
+            holder.store(SharedResponseCache::new(next_cfg).with_l2_backend(preserved_l2));
+        }
+        #[cfg(not(feature = "cache-l2-dragonfly"))]
+        {
+            holder.store(SharedResponseCache::new(next_cfg));
+        }
+    }
+}
+
+#[cfg(feature = "cache-l2-dragonfly")]
+struct ActiveGlobalL2State {
+    config: crate::configuration::L2CacheConfig,
+    backend: Arc<dyn crate::middleware::cache_l2::L2CacheBackend>,
+}
+
+#[cfg(feature = "cache-l2-dragonfly")]
+static GLOBAL_L2_STATE: OnceLock<tokio::sync::Mutex<Option<ActiveGlobalL2State>>> = OnceLock::new();
+
+#[cfg(feature = "cache-l2-dragonfly")]
+fn global_l2_state() -> &'static tokio::sync::Mutex<Option<ActiveGlobalL2State>> {
+    GLOBAL_L2_STATE.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+#[cfg(feature = "cache-l2-dragonfly")]
+fn desired_l2_config(
+    cfg: Option<&GlobalCacheConfig>,
+) -> Option<crate::configuration::L2CacheConfig> {
+    cfg.filter(|c| c.enabled)
+        .and_then(|c| c.l2.as_ref())
+        .filter(|l2| l2.enabled)
+        .cloned()
+}
+
+/// Dry-run validates runtime L2 credentials (`password_env` / `password_file`) and TLS/mTLS
+/// PEM files (`tls_ca_file`, `tls_cert_file`, `tls_key_file`) before `SIGHUP` applies a reload.
+#[cfg(feature = "cache-l2-dragonfly")]
+#[tracing::instrument(skip(cfg), err)]
+pub async fn validate_l2_cache_reload(
+    cfg: Option<&GlobalCacheConfig>,
+) -> Result<(), crate::middleware::cache_l2_dragonfly::DragonflyL2Error> {
+    if let Some(l2_cfg) = desired_l2_config(cfg) {
+        let _ = crate::middleware::cache_l2_dragonfly::build_redis_client(&l2_cfg).await?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cache-l2-dragonfly")]
+async fn reconcile_global_l2_cache_with<F, Fut>(
+    cfg: Option<&GlobalCacheConfig>,
+    build_backend: F,
+) -> Result<(), crate::middleware::cache_l2_dragonfly::DragonflyL2Error>
+where
+    F: FnOnce(
+        crate::configuration::L2CacheConfig,
+        Arc<dyn Fn(crate::middleware::cache_l2::L2InvalidationEvent) + Send + Sync>,
+    ) -> Fut,
+    Fut: std::future::Future<
+        Output = Result<
+            Arc<dyn crate::middleware::cache_l2::L2CacheBackend>,
+            crate::middleware::cache_l2_dragonfly::DragonflyL2Error,
+        >,
+    >,
+{
+    let mut state_guard = global_l2_state().lock().await;
+    let next_global = cfg.cloned().unwrap_or_default();
+    let holder = global_cache_holder();
+    if holder.load().config != next_global {
+        configure_global_response_cache(cfg);
+    }
+
+    let Some(next_l2_cfg) = desired_l2_config(cfg) else {
+        if holder.load().l2.is_some() {
+            holder.store(holder.load_full().with_l2_backend(None));
+        }
+        if let Some(old_active) = state_guard.take() {
+            tracing::info!(
+                endpoint = %old_active.config.redacted_url(),
+                "Disabling global Dragonfly L2 cache supervisor"
+            );
+            old_active.backend.shutdown().await;
+        }
+        return Ok(());
+    };
+
+    if let Some(existing) = state_guard.as_ref()
+        && existing.config == next_l2_cfg
+    {
+        let current_cache = holder.load_full();
+        let already_attached = current_cache
+            .l2
+            .as_ref()
+            .is_some_and(|attached| Arc::ptr_eq(attached, &existing.backend));
+        if !already_attached {
+            holder.store(current_cache.with_l2_backend(Some(Arc::clone(&existing.backend))));
+        }
+        return Ok(());
+    }
+
+    // Dynamic lookup keeps Pub/Sub invalidation working across subsequent L1 `max_bytes` rebuilds.
+    let on_invalidation: Arc<
+        dyn Fn(crate::middleware::cache_l2::L2InvalidationEvent) + Send + Sync,
+    > = Arc::new(|ev| match ev {
+        crate::middleware::cache_l2::L2InvalidationEvent::All => {
+            global_response_cache().invalidate_all_local();
+        }
+        crate::middleware::cache_l2::L2InvalidationEvent::Namespace(ns) => {
+            global_response_cache().invalidate_namespace_local(&ns);
+        }
+    });
+
+    match build_backend(next_l2_cfg.clone(), on_invalidation).await {
+        Ok(new_backend) => {
+            holder.store(holder.load_full().with_l2_backend(Some(Arc::clone(&new_backend))));
+            let prev = state_guard.replace(ActiveGlobalL2State {
+                config: next_l2_cfg.clone(),
+                backend: new_backend,
+            });
+            tracing::info!(
+                endpoint = %next_l2_cfg.redacted_url(),
+                replaced_existing = prev.is_some(),
+                "Activated global Dragonfly L2 cache supervisor"
+            );
+            if let Some(old_active) = prev {
+                old_active.backend.shutdown().await;
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if holder.load().l2.is_some() {
+                holder.store(holder.load_full().with_l2_backend(None));
+            }
+            if let Some(old_active) = state_guard.take() {
+                old_active.backend.shutdown().await;
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Reconciles the process-wide Dragonfly L2 cache supervisor on startup or `SIGHUP` reload.
+///
+/// Preserves the running supervisor across `SIGHUP` when `[cache.l2]` is unchanged, swaps and
+/// gracefully shuts down superseded supervisors when `[cache.l2]` changes or disables, and fails
+/// open to L1-only operation if Dragonfly L2 initialization fails.
+#[cfg(feature = "cache-l2-dragonfly")]
+#[tracing::instrument(skip(cfg))]
+pub async fn reconcile_global_l2_cache(cfg: Option<&GlobalCacheConfig>) {
+    let res = reconcile_global_l2_cache_with(cfg, |l2_cfg, on_invalidation| async move {
+        let backend =
+            crate::middleware::cache_l2_dragonfly::DragonflyL2Backend::connect(l2_cfg, on_invalidation)
+                .await?;
+        Ok(backend as Arc<dyn crate::middleware::cache_l2::L2CacheBackend>)
+    })
+    .await;
+
+    if let Err(err) = res {
+        tracing::error!(
+            error = %err,
+            "Failed to initialize Dragonfly L2 cache backend; continuing in L1-only fail-open mode"
+        );
+    }
+}
+
+/// Detaches the global L2 backend from `GLOBAL_RESPONSE_CACHE` and gracefully shuts down the
+/// running `otp-actor` supervision tree (flushing pending writer batches on `on_stop`).
+#[cfg(feature = "cache-l2-dragonfly")]
+#[tracing::instrument]
+pub async fn shutdown_global_l2_cache() {
+    let mut state_guard = global_l2_state().lock().await;
+    let holder = global_cache_holder();
+    let current = holder.load_full();
+    if current.l2.is_some() {
+        holder.store(current.with_l2_backend(None));
+    }
+    if let Some(old_active) = state_guard.take() {
+        tracing::info!(
+            endpoint = %old_active.config.redacted_url(),
+            "Shutting down global Dragonfly L2 cache supervisor"
+        );
+        old_active.backend.shutdown().await;
     }
 }
 
@@ -3119,6 +3302,8 @@ mod tests {
     use tokio::sync::Notify;
     use tower::ServiceExt;
 
+    static GLOBAL_CACHE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn empty_req(uri: &str) -> Request<SrvBody> {
         Request::builder()
             .method(Method::GET)
@@ -3813,6 +3998,7 @@ mod tests {
 
     #[test]
     fn test_configure_global_response_cache_preserves_entries_on_same_max_bytes_and_clears_on_change() {
+        let _serial = GLOBAL_CACHE_TEST_LOCK.blocking_lock();
         let key = CacheKey {
             namespace: Arc::from("reload_test_ns"),
             generation: (0, 0),
@@ -6079,6 +6265,191 @@ mod tests {
                 .cache_l2_errors
                 .load(Ordering::Relaxed);
             assert!(err_after >= err_before + 2);
+        }
+
+        #[tokio::test]
+        async fn test_global_l2_lifecycle_sighup_preserves_replaces_disables_and_shuts_down() {
+            let _serial = GLOBAL_CACHE_TEST_LOCK.lock().await;
+            shutdown_global_l2_cache().await;
+            configure_global_response_cache(None);
+
+            let pw_path = std::env::temp_dir()
+                .join(format!("praeco_l2_reload_{}.secret", uuid::Uuid::new_v4()));
+            tokio::fs::write(&pw_path, "reload-secret\n")
+                .await
+                .unwrap();
+
+            let make_l2 = |prefix: &str, url: &str| crate::configuration::L2CacheConfig {
+                enabled: true,
+                url: url.to_string(),
+                password_file: Some(pw_path.to_string_lossy().into_owned()),
+                key_prefix: prefix.to_string(),
+                ..Default::default()
+            };
+
+            let cfg_v1 = GlobalCacheConfig {
+                enabled: true,
+                max_bytes: 2 * 1024 * 1024,
+                default_ttl_seconds: 60,
+                max_entry_bytes: 64 * 1024,
+                l2: Some(make_l2("praeco_v1", "redis://127.0.0.1:16379/0")),
+                ..Default::default()
+            };
+
+            // 1. Startup spawns DragonflyL2Backend supervisor
+            reconcile_global_l2_cache(Some(&cfg_v1)).await;
+            let l2_v1 = Arc::clone(
+                global_response_cache()
+                    .l2_backend()
+                    .expect("L2 backend must be active after startup"),
+            );
+            assert_ne!(
+                l2_v1.status_snapshot().actor_health,
+                otp_actor::HealthState::Unavailable.as_str()
+            );
+
+            // 2. SIGHUP with identical [cache.l2] preserves exact supervisor (even on L1 max_bytes change)
+            let cfg_v1_resized = GlobalCacheConfig {
+                max_bytes: 4 * 1024 * 1024,
+                expose_cache_header: true,
+                ..cfg_v1.clone()
+            };
+            configure_global_response_cache(Some(&cfg_v1_resized));
+            reconcile_global_l2_cache(Some(&cfg_v1_resized)).await;
+            let l2_after_unchanged = Arc::clone(
+                global_response_cache()
+                    .l2_backend()
+                    .expect("unchanged L2 config must keep backend attached"),
+            );
+            assert!(
+                Arc::ptr_eq(&l2_v1, &l2_after_unchanged),
+                "unchanged [cache.l2] on SIGHUP must preserve the running supervisor"
+            );
+
+            // 3. Dry-run SIGHUP validation rejects missing secrets without affecting live L2
+            let mut bad_l2 = make_l2("praeco_bad", "redis://127.0.0.1:16379/0");
+            bad_l2.password_file = Some("/nonexistent/praeco/l2_secret.txt".to_string());
+            let bad_cfg = GlobalCacheConfig {
+                l2: Some(bad_l2),
+                ..cfg_v1.clone()
+            };
+            assert!(validate_l2_cache_reload(Some(&bad_cfg)).await.is_err());
+            assert!(Arc::ptr_eq(
+                &l2_v1,
+                global_response_cache().l2_backend().unwrap()
+            ));
+
+            // 4. SIGHUP with changed [cache.l2] starts replacement and shuts down old supervisor
+            let cfg_v2 = GlobalCacheConfig {
+                l2: Some(make_l2("praeco_v2", "redis://127.0.0.1:16380/0")),
+                ..cfg_v1_resized.clone()
+            };
+            configure_global_response_cache(Some(&cfg_v2));
+            reconcile_global_l2_cache(Some(&cfg_v2)).await;
+            let l2_v2 = Arc::clone(
+                global_response_cache()
+                    .l2_backend()
+                    .expect("new L2 backend must be active after config change"),
+            );
+            assert!(!Arc::ptr_eq(&l2_v1, &l2_v2));
+            assert_ne!(
+                l2_v2.status_snapshot().actor_health,
+                otp_actor::HealthState::Unavailable.as_str()
+            );
+            assert_eq!(
+                l2_v1.status_snapshot().actor_health,
+                otp_actor::HealthState::Unavailable.as_str()
+            );
+
+            // 5. SIGHUP disabling L2 swaps l2 = None and shuts down supervisor
+            let mut disabled_l2 = cfg_v2.l2.clone().unwrap();
+            disabled_l2.enabled = false;
+            let cfg_disabled = GlobalCacheConfig {
+                l2: Some(disabled_l2),
+                ..cfg_v2.clone()
+            };
+            configure_global_response_cache(Some(&cfg_disabled));
+            reconcile_global_l2_cache(Some(&cfg_disabled)).await;
+            assert!(global_response_cache().l2_backend().is_none());
+            assert_eq!(
+                l2_v2.status_snapshot().actor_health,
+                otp_actor::HealthState::Unavailable.as_str()
+            );
+
+            // 6. Re-enable & explicit graceful shutdown via shutdown_global_l2_cache
+            configure_global_response_cache(Some(&cfg_v1));
+            reconcile_global_l2_cache(Some(&cfg_v1)).await;
+            let l2_v3 = Arc::clone(global_response_cache().l2_backend().unwrap());
+            shutdown_global_l2_cache().await;
+            assert!(global_response_cache().l2_backend().is_none());
+            assert_eq!(
+                l2_v3.status_snapshot().actor_health,
+                otp_actor::HealthState::Unavailable.as_str()
+            );
+
+            // 7. Dynamic on_invalidation survives L1 max_bytes rebuilds while keeping same L2 backend
+            let cluster = InMemoryL2Cluster::new();
+            let node_b = cluster.connect_node(
+                "praeco",
+                Duration::from_secs(15),
+                Duration::from_millis(50),
+                128,
+                1024 * 1024,
+                Arc::new(|_| {}),
+            );
+            let cluster_for_factory = Arc::clone(&cluster);
+            reconcile_global_l2_cache_with(Some(&cfg_v1), move |_l2_cfg, on_inv| async move {
+                let backend = cluster_for_factory.connect_node(
+                    "praeco",
+                    Duration::from_secs(15),
+                    Duration::from_millis(50),
+                    128,
+                    1024 * 1024,
+                    on_inv,
+                );
+                Ok(backend as Arc<dyn L2CacheBackend>)
+            })
+            .await
+            .unwrap();
+
+            // Rebuild L1 store via max_bytes change while L2 config remains identical
+            configure_global_response_cache(Some(&cfg_v1_resized));
+            reconcile_global_l2_cache(Some(&cfg_v1_resized)).await;
+
+            let cache_now = global_response_cache();
+            let gen_before = cache_now.current_generation("reload_dyn_ns");
+            let test_key = CacheKey {
+                namespace: Arc::from("reload_dyn_ns"),
+                generation: gen_before,
+                scope: CacheScope::Public,
+                method: "GET",
+                path_and_query: Arc::from("/dynamic"),
+                vary_values: SmallVec::new(),
+                scope_key: Arc::from(""),
+                body_hash: None,
+                post_encoding: None,
+            };
+            cache_now.insert(
+                test_key.clone(),
+                Arc::new(CachedResponse::new_for_test(
+                    StatusCode::OK,
+                    HeaderMap::new(),
+                    Bytes::from_static(b"alive"),
+                    None,
+                    Duration::from_secs(60),
+                )),
+            );
+            assert!(cache_now.get(&test_key).is_some());
+
+            node_b.enqueue_invalidate_namespace("reload_dyn_ns");
+            assert!(
+                global_response_cache().get(&test_key).is_none(),
+                "dynamic on_invalidation must invalidate rebuilt global L1 store"
+            );
+
+            shutdown_global_l2_cache().await;
+            configure_global_response_cache(None);
+            let _ = tokio::fs::remove_file(&pw_path).await;
         }
     }
 }

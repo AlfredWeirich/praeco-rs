@@ -90,6 +90,10 @@ pub use cache::{
     Singleflight, configure_global_response_cache, global_response_cache,
 };
 #[cfg(feature = "cache-l2-dragonfly")]
+pub use cache::{
+    reconcile_global_l2_cache, shutdown_global_l2_cache, validate_l2_cache_reload,
+};
+#[cfg(feature = "cache-l2-dragonfly")]
 pub use cache_l2::{
     InMemoryL2Backend, InMemoryL2Cluster, L2CacheBackend, L2CircuitBreaker, L2CircuitState,
     L2InvalidationEvent, L2LookupOutcome, L2StatusSnapshot, L2WireError, L2WriteBudget,

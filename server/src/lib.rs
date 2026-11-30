@@ -65,6 +65,10 @@ pub use middleware::{
     CacheBypass, CacheLayer, CachedResponse, FlightAborted, SharedResponseCache, Singleflight,
     configure_global_response_cache, global_response_cache,
 };
+#[cfg(feature = "cache-l2-dragonfly")]
+pub use middleware::{
+    reconcile_global_l2_cache, shutdown_global_l2_cache, validate_l2_cache_reload,
+};
 pub use runner::{
     CONNECTION_DRAIN_TIMEOUT, DualStackHandles, ServerReloadUpdate, run_dual_stack, run_servers,
     run_tunnel, run_tunnel_with_timeout, run_tunnel_with_timeout_and_base_oid, spawn_dual_stack,

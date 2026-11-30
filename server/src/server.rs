@@ -151,6 +151,9 @@ fn spawn_server(
 /// Asynchronous mission-control loop managing server tasks, `SIGHUP` hot-reloads,
 /// and `Ctrl-C` graceful shutdown.
 async fn main_async(config: Arc<Config>, config_path: String) -> Result<(), Error> {
+    #[cfg(feature = "cache-l2-dragonfly")]
+    praeco_rs::reconcile_global_l2_cache(config.cache.as_ref()).await;
+
     let mut server_join_set = tokio::task::JoinSet::new();
 
     // Map: server name -> running instance
@@ -295,6 +298,12 @@ async fn main_async(config: Arc<Config>, config_path: String) -> Result<(), Erro
                     }
                 }
 
+                #[cfg(feature = "cache-l2-dragonfly")]
+                if let Err(e) = praeco_rs::validate_l2_cache_reload(new_config.cache.as_ref()).await {
+                    error!("[cache.l2]: FAILED dry-run validation: {:?}", e);
+                    reload_errors.push(("[cache.l2]".to_string(), e.to_string()));
+                }
+
                 if !reload_errors.is_empty() {
                     error!(
                         "Hot-reload aborted! {} server(s) failed to build their service stacks:",
@@ -310,6 +319,8 @@ async fn main_async(config: Arc<Config>, config_path: String) -> Result<(), Erro
                 // 3. APPLY PASS: Atomic config swap and diff/manage listeners.
                 info!("Dry-run passed. Applying new configuration...");
                 Config::update_global(new_config.clone());
+                #[cfg(feature = "cache-l2-dragonfly")]
+                praeco_rs::reconcile_global_l2_cache(new_config.cache.as_ref()).await;
                 let mut next_active_servers = HashMap::new();
 
                 for (name, (server_config_arc, service_stack, built_tls, built_resumption)) in
@@ -406,6 +417,9 @@ async fn main_async(config: Arc<Config>, config_path: String) -> Result<(), Erro
             error!("Server task panicked or failed prematurely: {:?}", e);
         }
     }
+
+    #[cfg(feature = "cache-l2-dragonfly")]
+    praeco_rs::shutdown_global_l2_cache().await;
 
     info!("All servers shut down cleanly.");
     Ok(())
