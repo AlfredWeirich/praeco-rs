@@ -607,6 +607,13 @@ pub struct ConnectionHandler {
 
     /// The raw OID suffixes extracted from the client certificate.
     client_oids: Arc<Vec<String>>,
+
+    /// Optional negotiated TLS SNI (or configured tunnel `sni_domain`) for this connection.
+    ///
+    /// When `Some`, [`ConnectionHandler::handle`] enforces RFC 9113 §8.3.1 / §9.1.2 and
+    /// RFC 9114 §4.3.1 authority-to-SNI binding and rejects coalesced or misdirected
+    /// requests for other hosts with `421 Misdirected Request` before middleware dispatch.
+    expected_sni: Option<Arc<str>>,
 }
 
 impl ConnectionHandler {
@@ -652,6 +659,7 @@ impl ConnectionHandler {
             encoded_pem_header,
             client_cert_san: client_cert_san.map(Arc::<str>::from),
             client_oids: Arc::new(oids),
+            expected_sni: None,
         }
     }
 
@@ -679,6 +687,7 @@ impl ConnectionHandler {
             encoded_pem_header,
             client_cert_san: client_cert_san.map(Arc::<str>::from),
             client_oids: Arc::new(oids),
+            expected_sni: None,
         }
     }
 
@@ -717,6 +726,7 @@ impl ConnectionHandler {
             encoded_pem_header,
             client_cert_san: client_cert_san.map(Arc::<str>::from),
             client_oids: Arc::new(oids),
+            expected_sni: None,
         }
     }
 
@@ -752,6 +762,7 @@ impl ConnectionHandler {
             encoded_pem_header,
             client_cert_san: client_cert_san.map(Arc::<str>::from),
             client_oids,
+            expected_sni: None,
         }
     }
 
@@ -799,7 +810,20 @@ impl ConnectionHandler {
             encoded_pem_header,
             client_cert_san,
             client_oids,
+            expected_sni: None,
         }
+    }
+
+    /// Binds this connection handler to a negotiated TLS SNI (or tunnel `sni_domain`).
+    ///
+    /// When `expected_sni` is `Some`, every HTTP request whose `:authority` / `Host`
+    /// does not match `expected_sni` (ASCII case-insensitively, ignoring an optional
+    /// `:port` and trailing DNS `.`) is immediately answered with
+    /// `421 Misdirected Request` (`Cache-Control: no-store`).
+    #[must_use]
+    pub fn with_expected_sni(mut self, expected_sni: Option<Arc<str>>) -> Self {
+        self.expected_sni = expected_sni;
+        self
     }
 
     /// Processes a single HTTP request through the full middleware pipeline.
@@ -835,6 +859,28 @@ impl ConnectionHandler {
         self,
         mut req: Request<SrvBody>,
     ) -> Result<Response<ServiceRespBody>, SrvError> {
+        // 0. RFC 9113 §8.3.1 / §9.1.2 & RFC 9114 §4.3.1: enforce SNI-to-authority binding
+        // before entering the middleware pipeline so coalesced connections open a dedicated
+        // TLS connection with the matching SNI instead of hitting another server's 403 rules.
+        if let Some(ref sni) = self.expected_sni {
+            let expected_host = normalize_sni_host(sni);
+            if !expected_host.is_empty() {
+                let matches_sni = extract_effective_request_host(&req)
+                    .is_some_and(|req_host| req_host.eq_ignore_ascii_case(expected_host));
+                if !matches_sni {
+                    tracing::warn!(
+                        client_addr = %self.client_addr,
+                        tls_sni = %expected_host,
+                        method = %req.method(),
+                        uri = %req.uri(),
+                        host_header = ?req.headers().get(hyper::header::HOST),
+                        "421 Misdirected Request: request target host does not match negotiated TLS SNI"
+                    );
+                    return Ok(build_misdirected_request_response());
+                }
+            }
+        }
+
         req.extensions_mut().insert(self.client_addr);
 
         // 2. Zero-cost injection on the hot path (`Arc::ptr_eq` check when dynamic OIDs are used).
@@ -921,6 +967,113 @@ impl ConnectionHandler {
 
         Ok(resp)
     }
+}
+
+/// Normalizes a hostname or SNI value by trimming surrounding ASCII whitespace
+/// and stripping a single optional trailing DNS root dot (`.`).
+#[inline]
+pub(crate) fn normalize_sni_host(sni: &str) -> &str {
+    let trimmed = sni.trim();
+    trimmed.strip_suffix('.').unwrap_or(trimmed)
+}
+
+/// Extracts and normalizes the host portion of an HTTP `Host` header or URI `:authority`.
+///
+/// Handles IPv6 bracketed literals (`[::1]:8443` -> `[::1]`), `host:port`,
+/// and a single optional trailing DNS dot (`example.com.:443` -> `example.com`).
+/// Returns `None` for empty strings, invalid ports, userinfo (`@`), paths, or whitespace.
+#[inline]
+pub(crate) fn parse_authority_host(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\' | b' ' | b'\t'))
+    {
+        return None;
+    }
+
+    if trimmed.starts_with('[') {
+        let close = trimmed.find(']')?;
+        let host_part = &trimmed[..=close];
+        if host_part.len() <= 2 {
+            return None;
+        }
+        let rest = &trimmed[close + 1..];
+        if !rest.is_empty() {
+            let port_str = rest.strip_prefix(':')?;
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return None;
+            }
+        }
+        return Some(host_part);
+    }
+
+    let host_part = if let Some((h, port_str)) = trimmed.split_once(':') {
+        if h.is_empty() || h.contains(':') || port_str.is_empty() || port_str.parse::<u16>().is_err()
+        {
+            return None;
+        }
+        h
+    } else {
+        trimmed
+    };
+
+    let host = host_part.strip_suffix('.').unwrap_or(host_part);
+    if host.is_empty() { None } else { Some(host) }
+}
+
+/// Resolves the effective request target host from the HTTP request's URI `:authority`
+/// and `Host` header(s).
+///
+/// Returns `None` when neither `:authority` nor `Host` is present, multiple `Host`
+/// headers are present (RFC 9112 §3.2), either value is syntactically invalid or
+/// non-ASCII, or `:authority` and `Host` disagree on the host name.
+fn extract_effective_request_host(req: &Request<SrvBody>) -> Option<&str> {
+    let mut host_headers = req.headers().get_all(hyper::header::HOST).iter();
+    let header_host = match host_headers.next() {
+        Some(first) => {
+            if host_headers.next().is_some() {
+                return None;
+            }
+            Some(parse_authority_host(first.to_str().ok()?)?)
+        }
+        None => None,
+    };
+
+    let uri_host = match req.uri().authority() {
+        Some(auth) => Some(parse_authority_host(auth.as_str())?),
+        None => None,
+    };
+
+    match (uri_host, header_host) {
+        (Some(u), Some(h)) => {
+            if u.eq_ignore_ascii_case(h) {
+                Some(u)
+            } else {
+                None
+            }
+        }
+        (Some(u), None) => Some(u),
+        (None, Some(h)) => Some(h),
+        (None, None) => None,
+    }
+}
+
+/// Builds a `421 Misdirected Request` response with `Cache-Control: no-store`.
+fn build_misdirected_request_response() -> Response<ServiceRespBody> {
+    let body: ServiceRespBody = http_body_util::Full::new(Bytes::from_static(b"Misdirected Request"))
+        .map_err(SrvError::from)
+        .boxed();
+    let mut resp = Response::new(body);
+    *resp.status_mut() = hyper::StatusCode::MISDIRECTED_REQUEST;
+    resp.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert(hyper::header::CACHE_CONTROL, CACHE_CTL_VALUE);
+    resp
 }
 
 /// Returns `true` if `content_type` designates a native gRPC-over-HTTP/2 stream
@@ -1057,6 +1210,7 @@ impl Clone for ConnectionHandler {
             encoded_pem_header: self.encoded_pem_header.clone(),
             client_cert_san: self.client_cert_san.clone(),
             client_oids: self.client_oids.clone(),
+            expected_sni: self.expected_sni.clone(),
         }
     }
 }
@@ -1386,5 +1540,105 @@ mod tests {
         assert!(r_grpc.headers().get(hyper::header::CACHE_CONTROL).is_none());
 
         Ok(())
+    }
+
+    #[test]
+    fn test_parse_authority_host_and_normalize_sni_host() {
+        assert_eq!(normalize_sni_host(" wurzelwerk.idp.aweirich.eu. "), "wurzelwerk.idp.aweirich.eu");
+        assert_eq!(parse_authority_host("wurzelwerk.idp.aweirich.eu"), Some("wurzelwerk.idp.aweirich.eu"));
+        assert_eq!(parse_authority_host("WURZELWERK.IDP.AWEIRICH.EU.:443"), Some("WURZELWERK.IDP.AWEIRICH.EU"));
+        assert_eq!(parse_authority_host("[::1]:8443"), Some("[::1]"));
+        assert_eq!(parse_authority_host("[::1]"), Some("[::1]"));
+        assert_eq!(parse_authority_host(""), None);
+        assert_eq!(parse_authority_host("."), None);
+        assert_eq!(parse_authority_host("user@wurzelwerk.idp.aweirich.eu"), None);
+        assert_eq!(parse_authority_host("wurzelwerk.idp.aweirich.eu:notaport"), None);
+        assert_eq!(parse_authority_host("127.0.0.1:80:90"), None);
+    }
+
+    #[tokio::test]
+    async fn test_connection_handler_expected_sni_returns_421_on_mismatch() {
+        let echo_svc = service_fn(|_req: Request<SrvBody>| async move {
+            let body = Full::new(Bytes::from_static(b"ok")).map_err(SrvError::from).boxed();
+            Ok::<Response<ServiceRespBody>, SrvError>(Response::new(body))
+        })
+        .boxed_clone_sync();
+
+        let peer: SocketAddr = "127.0.0.1:50001".parse().unwrap();
+        let sni_handler = ConnectionHandler::new(
+            echo_svc.clone(),
+            peer,
+            vec![],
+            None,
+            None,
+            Arc::new(HashMap::new()),
+        )
+        .with_expected_sni(Some(Arc::from("wurzelwerk.idp.aweirich.eu")));
+
+        // 1. Matching :authority (with uppercase, port, trailing dot) succeeds
+        let ok_req = Request::builder()
+            .uri("https://WURZELWERK.IDP.AWEIRICH.EU.:443/auth/login_page")
+            .body(Full::new(Bytes::new()).map_err(SrvError::from).boxed())
+            .unwrap();
+        let ok_resp = sni_handler.clone().handle(ok_req).await.unwrap();
+        assert_eq!(ok_resp.status(), hyper::StatusCode::OK);
+
+        // 2. Mismatched coalesced :authority returns 421 Misdirected Request with no-store
+        let mismatch_req = Request::builder()
+            .uri("https://wurzelwerk.admin.aweirich.eu/admin")
+            .body(Full::new(Bytes::new()).map_err(SrvError::from).boxed())
+            .unwrap();
+        let mismatch_resp = sni_handler.clone().handle(mismatch_req).await.unwrap();
+        assert_eq!(mismatch_resp.status(), hyper::StatusCode::MISDIRECTED_REQUEST);
+        assert_eq!(
+            mismatch_resp
+                .headers()
+                .get(hyper::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        // 3. Conflicting :authority and Host header -> 421 Misdirected Request
+        let conflict_req = Request::builder()
+            .uri("https://wurzelwerk.idp.aweirich.eu/auth/login_page")
+            .header(hyper::header::HOST, "wurzelwerk.admin.aweirich.eu")
+            .body(Full::new(Bytes::new()).map_err(SrvError::from).boxed())
+            .unwrap();
+        let conflict_resp = sni_handler.clone().handle(conflict_req).await.unwrap();
+        assert_eq!(conflict_resp.status(), hyper::StatusCode::MISDIRECTED_REQUEST);
+
+        // 4. Duplicate Host header -> 421 Misdirected Request
+        let dup_host_req = Request::builder()
+            .uri("/auth/login_page")
+            .header(hyper::header::HOST, "wurzelwerk.idp.aweirich.eu")
+            .header(hyper::header::HOST, "wurzelwerk.admin.aweirich.eu")
+            .body(Full::new(Bytes::new()).map_err(SrvError::from).boxed())
+            .unwrap();
+        let dup_host_resp = sni_handler.clone().handle(dup_host_req).await.unwrap();
+        assert_eq!(dup_host_resp.status(), hyper::StatusCode::MISDIRECTED_REQUEST);
+
+        // 5. Missing Host/:authority on SNI-bound connection -> 421 Misdirected Request
+        let missing_host_req = Request::builder()
+            .uri("/auth/login_page")
+            .body(Full::new(Bytes::new()).map_err(SrvError::from).boxed())
+            .unwrap();
+        let missing_host_resp = sni_handler.clone().handle(missing_host_req).await.unwrap();
+        assert_eq!(missing_host_resp.status(), hyper::StatusCode::MISDIRECTED_REQUEST);
+
+        // 6. Plain connection without expected_sni (None) remains permissive
+        let plain_handler = ConnectionHandler::new(
+            echo_svc,
+            peer,
+            vec![],
+            None,
+            None,
+            Arc::new(HashMap::new()),
+        );
+        let plain_req = Request::builder()
+            .uri("/anything")
+            .body(Full::new(Bytes::new()).map_err(SrvError::from).boxed())
+            .unwrap();
+        let plain_resp = plain_handler.handle(plain_req).await.unwrap();
+        assert_eq!(plain_resp.status(), hyper::StatusCode::OK);
     }
 }

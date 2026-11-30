@@ -1427,6 +1427,7 @@ async fn run_tcp_accept_loop(
                                 conn_token,
                                 server_name,
                                 pki_base_oid.as_deref(),
+                                None,
                             )
                             .await;
                         });
@@ -1625,6 +1626,11 @@ async fn handle_h3_connection(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let connection = connecting.await?;
     let peer_addr = connection.remote_address();
+    let negotiated_sni: Option<Arc<str>> = connection.handshake_data().and_then(|hd| {
+        hd.downcast_ref::<quinn::crypto::rustls::HandshakeData>()
+            .and_then(|d| d.server_name.as_deref())
+            .map(Arc::<str>::from)
+    });
 
     let client_meta = {
         let peer_identity = connection.peer_identity();
@@ -1684,6 +1690,7 @@ async fn handle_h3_connection(
                     let req_cert_pem = client_cert_pem.clone();
                     let req_encoded_pem_hdr = encoded_pem_header.clone();
                     let req_cert_san = client_cert_san.clone();
+                    let req_expected_sni = negotiated_sni.clone();
 
                     stream_tasks.spawn(async move {
                         const H3_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1705,7 +1712,8 @@ async fn handle_h3_connection(
                                     req_encoded_pem_hdr,
                                     req_cert_san,
                                     shared_oids_for_req,
-                                );
+                                )
+                                .with_expected_sni(req_expected_sni);
 
                                 let (parts, _) = req.into_parts();
                                 let body = H3Body::new(receiver);

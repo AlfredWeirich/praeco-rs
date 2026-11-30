@@ -295,6 +295,31 @@ async fn test_e2e_praeco_gateway_and_relay_server_full_tunnel_pipeline() {
             Some("gzip")
         );
         let _ = resp.into_body().collect().await.unwrap();
+
+        // Coalesced HTTP/2 request for another domain over the `wurzelwerk.api.aweirich.eu` tunnel
+        // must be rejected with `421 Misdirected Request` before Inspection/Rbac layers.
+        let misdirected_req = Request::builder()
+            .method(Method::GET)
+            .uri("https://wurzelwerk.admin.aweirich.eu/admin")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let misdirected_resp = h2_sender
+            .send_request(misdirected_req)
+            .await
+            .expect("Coalesced H2 request over tunnel");
+        assert_eq!(misdirected_resp.status(), StatusCode::MISDIRECTED_REQUEST);
+
+        // Connection remains usable for requests matching the tunnel's registered `sni_domain`.
+        let followup_req = Request::builder()
+            .method(Method::GET)
+            .uri("https://wurzelwerk.api.aweirich.eu/health")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let followup_resp = h2_sender
+            .send_request(followup_req)
+            .await
+            .expect("Follow-up GET /health over H2 tunnel");
+        assert_eq!(followup_resp.status(), StatusCode::OK);
     }
 
     // ── 5. Scenario B: Blocked External Client IP via PROXY v2 -> 403 ────────
