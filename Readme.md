@@ -108,10 +108,9 @@ Measured A/B comparison with identical minimal gateway configurations (without c
 ## 3. Disadvantages of `praeco-rs`
 
 > [!WARNING]
-> **Where it falls short**: `praeco-rs` is an incredibly feature-rich API Gateway, but differs from edge-tier CDNs in a few specific areas.
+> **Where it falls short**: `praeco-rs` is a feature-rich Zero-Trust API Gateway, but has a few current limitations to keep in mind.
 
-- **No Multi-Region Edge CDN POPs (Single-Region Cache & Local Default)**: Since `v0.8.1`, `praeco-rs` provides a process-wide W-TinyLFU in-memory response cache (`CacheLayer` + `Singleflight`), and since `v0.8.3` an optional shared Dragonfly/Redis L2 tier (`--features cache-l2-dragonfly`) with Pub/Sub invalidation. However, default builds remain local-only, and global multi-region CDN POP replication or per-sub-target `aggregate` caching are not included yet.
-- **No Per-Client Audience Authorization in the IdP**: The JWT `aud` claim only marks the target application (`?aud=...` is mandatory since `v0.8.3` and validated against `allowed_audiences`). The IdP does not restrict *which* client certificate may obtain *which* audience: every holder of a valid, non-revoked client certificate can request any listed audience. Effective permissions are still governed by roles (`oids`) and the target service's RBAC. See open point 3 on the roadmap.
+- **No Per-Client Audience Authorization in the IdP**: The JWT `aud` claim only marks the target application (`?aud=...` is mandatory since `v0.8.3` and validated against `allowed_audiences`). The IdP does not restrict *which* client certificate may obtain *which* audience: every holder of a valid, non-revoked client certificate can request any listed audience. Effective permissions are still governed by roles (`oids`) and the target service's RBAC. See open point 2 on the roadmap.
 - **Community & Maturity**: Pingora is backed by Cloudflare processing trillions of requests. `praeco-rs` is currently a bespoke, highly specialized enterprise solution. While its core leverages production-ready crates (`hyper`, `tower`), the proxy itself lacks the widespread community testing of older proxies.
 
 ---
@@ -120,15 +119,12 @@ Measured A/B comparison with identical minimal gateway configurations (without c
 
 To elevate `praeco-rs` even further, the following points remain on the roadmap:
 
-### 1. Aggregator Sub-Target Caching (Distributed Dragonfly L2 Shipped in `v0.8.3`)
-Process-wide W-TinyLFU L1 caching (`v0.8.1`) and the optional shared Dragonfly/Redis L2 cache with Pub/Sub invalidation, `PRC2` wire framing, `otp-actor` supervision, circuit breaking, and cluster `purge_cache` ([L2Cache.md](L2Cache.md), `v0.8.3`, `--features cache-l2-dragonfly`) are now implemented. Remaining work: per-sub-target caching inside `aggregate` fan-out routes.
-
-### 2. Pluggable End-Services (Beyond Routing)
+### 1. Pluggable End-Services (Beyond Routing)
 Currently, `praeco-rs` terminates the middleware pipeline into a `Router` (for proxying and `aggregate` fan-out routes), an `Idp` (Identity Provider), a `StaticFiles` service, an `Admin` telemetry service, or an `Echo` service (for testing). Due to the modular `tower::Service` architecture, future roadmap items include adding new native end-services, such as:
 - **Redirect Service**: Simple port-to-port or HTTP-to-HTTPS redirects at the edge.
 - **Mock / Stub Service**: Returning predefined JSON responses for specific routes, allowing frontend teams to develop against the gateway before backend APIs are finished.
 
-### 3. Per-Client Audience Restriction via Claims Webhook (IdP)
+### 2. Per-Client Audience Restriction via Claims Webhook (IdP)
 Today any valid client certificate may request any audience listed in `[Server.IdpParams].allowed_audiences`. Planned solution: extend the Claims Webhook (`claims_webhook_url`) so that, besides `oids`, it returns the audiences the authenticated subject (`sub`) is allowed to obtain, e.g. request `{"sub": "...", "cert_oids": [...], "requested_aud": "admin-dashboard"}` → response `{"oids": ["1"], "allowed_audiences": ["admin-dashboard"]}`. The IdP would then intersect the result with the global `allowed_audiences` and reject non-permitted requests with `403 Forbidden` (fail-closed on webhook errors, consistent with `on_webhook_failure`). Alternative without a webhook: a static SAN/CN → audiences mapping in `IdpParams`.
 
 ---
