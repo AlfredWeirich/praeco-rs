@@ -950,6 +950,7 @@ where
     match tls_result {
         Ok(Ok(tls_stream)) => {
             let (_, session) = tls_stream.get_ref();
+            let negotiated_sni: Option<Arc<str>> = session.server_name().map(Arc::from);
             let client_meta =
                 extract_client_metadata_with_base(session.peer_certificates(), pki_base_oid);
 
@@ -960,7 +961,8 @@ where
                 client_meta.pem,
                 client_meta.san,
                 oid_mapping.clone(),
-            );
+            )
+            .with_expected_sni(negotiated_sni);
 
             serve_http_connection(tls_stream, handler, cancel_token).await;
             Ok(())
@@ -979,6 +981,9 @@ where
 /// Like [`serve_tls_connection_with_base_oid`], but accepts a live [`ArcSwap`]
 /// OID-to-role map so long-lived HTTP/1.1, HTTP/2, and tunneled TLS connections
 /// automatically pick up both service-stack and `oid_mapping` updates per request.
+///
+/// When `tunnel_sni_domain` is `Some`, both the TLS handshake SNI (if present) and
+/// every subsequent HTTP `:authority` / `Host` must match the configured tunnel `sni_domain`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_tls_connection_with_dynamic_oids<S>(
     stream: S,
@@ -989,6 +994,7 @@ pub(crate) async fn serve_tls_connection_with_dynamic_oids<S>(
     cancel_token: CancellationToken,
     server_name: &'static str,
     pki_base_oid: Option<&[u64]>,
+    tunnel_sni_domain: Option<Arc<str>>,
 ) -> Result<(), SrvError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -998,6 +1004,25 @@ where
     match tls_result {
         Ok(Ok(tls_stream)) => {
             let (_, session) = tls_stream.get_ref();
+            let tls_sni = session.server_name();
+            let expected_sni = if let Some(tunnel_sni) = tunnel_sni_domain {
+                if let Some(actual_sni) = tls_sni
+                    && !crate::normalize_sni_host(actual_sni)
+                        .eq_ignore_ascii_case(crate::normalize_sni_host(&tunnel_sni))
+                {
+                    warn!(
+                        "{}: Tunneled TLS SNI '{}' does not match configured tunnel sni_domain '{}' from {}",
+                        server_name, actual_sni, tunnel_sni, peer_addr
+                    );
+                    return Err(SrvError::Other(format!(
+                        "TLS SNI '{actual_sni}' does not match tunnel sni_domain '{tunnel_sni}'"
+                    )));
+                }
+                Some(tunnel_sni)
+            } else {
+                tls_sni.map(Arc::<str>::from)
+            };
+
             let client_meta =
                 extract_client_metadata_with_base(session.peer_certificates(), pki_base_oid);
 
@@ -1008,7 +1033,8 @@ where
                 client_meta.pem,
                 client_meta.san,
                 oid_mapping.clone(),
-            );
+            )
+            .with_expected_sni(expected_sni);
 
             serve_http_connection(tls_stream, handler, cancel_token).await;
             Ok(())
@@ -1194,6 +1220,7 @@ where
 
     let use_proxy_protocol = tunnel.proxy_protocol;
     let sni_domain = tunnel.sni_domain.clone();
+    let expected_tunnel_sni: Arc<str> = Arc::from(tunnel.sni_domain.as_str());
     let stream_token = cancel_token.child_token();
     let mut conn_tasks: JoinSet<()> = JoinSet::new();
 
@@ -1230,6 +1257,7 @@ where
                         let oid_mapping = live_oid_mapping.clone();
                         let conn_token = stream_token.clone();
                         let span_sni = sni_domain.clone();
+                        let expected_tunnel_sni = expected_tunnel_sni.clone();
                         let pki_base_oid = (**live_pki_base_oid.load()).clone();
 
                         conn_tasks.spawn(async move {
@@ -1266,6 +1294,7 @@ where
                                 conn_token,
                                 server_name,
                                 pki_base_oid.as_deref(),
+                                Some(expected_tunnel_sni),
                             )
                             .await;
                         }.instrument(tracing::info_span!("tunneled_connection", server = %server_name, sni = %span_sni)));

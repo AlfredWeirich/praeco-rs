@@ -1224,8 +1224,30 @@ async fn test_run_dual_stack_http2_and_http3_quic_end_to_end() {
         chunk.advance(chunk.remaining());
     }
     assert!(!h3_body.is_empty());
-
     drop(h3_req_stream);
+
+    // Coalesced HTTP/3 request targeting a different host than the QUIC SNI
+    // (`wurzelwerk.api.aweirich.eu`) must return `421 Misdirected Request` (RFC 9114 §4.3.1).
+    let coalesced_h3_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://wurzelwerk.admin.aweirich.eu/coalesced")
+        .body(())
+        .unwrap();
+    let mut coalesced_h3_stream = h3_send_req
+        .send_request(coalesced_h3_req)
+        .await
+        .expect("H3 coalesced send_request");
+    coalesced_h3_stream
+        .finish()
+        .await
+        .expect("H3 coalesced finish");
+    let coalesced_h3_resp = coalesced_h3_stream
+        .recv_response()
+        .await
+        .expect("H3 coalesced recv_response");
+    assert_eq!(coalesced_h3_resp.status(), StatusCode::MISDIRECTED_REQUEST);
+
+    drop(coalesced_h3_stream);
     drop(h3_send_req);
     token.cancel();
     client_endpoint.close(0u32.into(), b"done");
@@ -2484,4 +2506,205 @@ async fn test_aggregate_degraded_response_bypasses_cache_via_cache_bypass()
     cancel_user.cancel();
     cancel_notes.cancel();
     Ok(())
+}
+
+/// Verifies RFC 9113 §8.3.1 / §9.1.2 `421 Misdirected Request` across HTTP/2 and HTTP/1.1 TLS:
+/// When a client negotiates TLS SNI for one domain (e.g. `wurzelwerk.idp.aweirich.eu`) on a
+/// multi-SAN certificate and sends a coalesced HTTP request for another domain (e.g.
+/// `wurzelwerk.admin.aweirich.eu`), Praeco responds with `421 Misdirected Request` before
+/// `InspectionLayer` would reject the foreign path with `403 Forbidden`, while matching requests
+/// (including case-insensitive, trailing-dot, and `:port` variants) continue succeeding.
+#[tokio::test]
+async fn test_tls_http2_and_http1_connection_coalescing_returns_421_misdirected_request() {
+    let pki = common::test_pki::TestPki::new();
+    let idp_toml = format!(
+        r#"
+        [[Server]]
+        name = "CoalescingIdpServer"
+        ip = "127.0.0.1"
+        port = 8443
+        protocol = "https"
+        service = "Echo"
+        authentication = "None"
+
+        [Server.server_certs]
+        ssl_certificate = "{pub_cert}"
+        ssl_certificate_key = "{pub_key}"
+
+        [Server.AllowedPathes.GET]
+        "/name" = ["^/name$"]
+
+        [Server.Layers]
+        enabled = ["TraceId", "Inspection"]
+    "#,
+        pub_cert = pki.praeco_public_pem.display(),
+        pub_key = pki.praeco_public_key.display(),
+    );
+
+    let cfg = parse_server_config(&idp_toml);
+    let rustls_cfg = Arc::new(build_rustls_config(&cfg).expect("build_rustls_config"));
+    let acceptor = tokio_rustls::TlsAcceptor::from(rustls_cfg);
+    let dynamic_stack = Arc::new(ArcSwap::from_pointee(
+        build_service_stack(&cfg).expect("build_service_stack"),
+    ));
+    let oid_mapping = Arc::new(cfg.oid_mapping.clone());
+    let static_name = cfg.static_name.unwrap();
+
+    // --- Part A: HTTP/2 coalescing over multi-SAN TLS ---
+    {
+        let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+        let token = CancellationToken::new();
+        let srv_token = token.clone();
+        let srv_acceptor = acceptor.clone();
+        let srv_stack = dynamic_stack.clone();
+        let srv_oids = oid_mapping.clone();
+
+        tokio::spawn(async move {
+            let peer: SocketAddr = "198.51.100.10:55560".parse().unwrap();
+            let _ = serve_tls_connection(
+                server_io,
+                peer,
+                &srv_acceptor,
+                &srv_stack,
+                &srv_oids,
+                srv_token,
+                static_name,
+            )
+            .await;
+        });
+
+        let connector = build_public_tls_connector(&pki, vec![b"h2".to_vec()]);
+        let sni = ServerName::try_from("wurzelwerk.idp.aweirich.eu".to_string()).unwrap();
+        let tls_client = connector
+            .connect(sni, client_io)
+            .await
+            .expect("TLS H2 connect");
+        let (mut sender, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls_client))
+                .await
+                .expect("H2 handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let ok_req = Request::builder()
+            .method(Method::GET)
+            .uri("https://wurzelwerk.idp.aweirich.eu/name")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let ok_resp = sender.send_request(ok_req).await.unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        let norm_req = Request::builder()
+            .method(Method::GET)
+            .uri("https://WURZELWERK.IDP.AWEIRICH.EU.:443/name")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let norm_resp = sender.send_request(norm_req).await.unwrap();
+        assert_eq!(norm_resp.status(), StatusCode::OK);
+
+        // Same-SNI disallowed path hits InspectionLayer -> 403 Forbidden
+        let same_host_forbidden_req = Request::builder()
+            .method(Method::GET)
+            .uri("https://wurzelwerk.idp.aweirich.eu/admin")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let same_host_forbidden_resp = sender.send_request(same_host_forbidden_req).await.unwrap();
+        assert_eq!(same_host_forbidden_resp.status(), StatusCode::FORBIDDEN);
+
+        // Coalesced foreign-host request hits SNI check first -> 421 Misdirected Request
+        let coalesced_req = Request::builder()
+            .method(Method::GET)
+            .uri("https://wurzelwerk.admin.aweirich.eu/admin")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let coalesced_resp = sender.send_request(coalesced_req).await.unwrap();
+        assert_eq!(coalesced_resp.status(), StatusCode::MISDIRECTED_REQUEST);
+        assert_eq!(
+            coalesced_resp
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let coalesced_body = coalesced_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&coalesced_body[..], b"Misdirected Request");
+
+        let followup_req = Request::builder()
+            .method(Method::GET)
+            .uri("https://wurzelwerk.idp.aweirich.eu/name")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let followup_resp = sender.send_request(followup_req).await.unwrap();
+        assert_eq!(followup_resp.status(), StatusCode::OK);
+
+        token.cancel();
+    }
+
+    // --- Part B: HTTP/1.1 TLS Host mismatch & conflicting Host vs URI authority ---
+    {
+        let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+        let token = CancellationToken::new();
+        let srv_token = token.clone();
+        let srv_acceptor = acceptor;
+        let srv_stack = dynamic_stack;
+        let srv_oids = oid_mapping;
+
+        tokio::spawn(async move {
+            let peer: SocketAddr = "198.51.100.10:55561".parse().unwrap();
+            let _ = serve_tls_connection(
+                server_io,
+                peer,
+                &srv_acceptor,
+                &srv_stack,
+                &srv_oids,
+                srv_token,
+                static_name,
+            )
+            .await;
+        });
+
+        let connector = build_public_tls_connector(&pki, vec![b"http/1.1".to_vec()]);
+        let sni = ServerName::try_from("wurzelwerk.idp.aweirich.eu".to_string()).unwrap();
+        let tls_client = connector
+            .connect(sni, client_io)
+            .await
+            .expect("TLS H1 connect");
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(tls_client))
+                .await
+                .expect("H1 handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let mismatch_req = Request::builder()
+            .method(Method::GET)
+            .uri("/admin")
+            .header("host", "wurzelwerk.admin.aweirich.eu")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let mismatch_resp = sender.send_request(mismatch_req).await.unwrap();
+        assert_eq!(mismatch_resp.status(), StatusCode::MISDIRECTED_REQUEST);
+
+        let conflict_req = Request::builder()
+            .method(Method::GET)
+            .uri("https://wurzelwerk.idp.aweirich.eu/name")
+            .header("host", "wurzelwerk.admin.aweirich.eu")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let conflict_resp = sender.send_request(conflict_req).await.unwrap();
+        assert_eq!(conflict_resp.status(), StatusCode::MISDIRECTED_REQUEST);
+
+        let ok_req = Request::builder()
+            .method(Method::GET)
+            .uri("/name")
+            .header("host", "wurzelwerk.idp.aweirich.eu:443")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let ok_resp = sender.send_request(ok_req).await.unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        token.cancel();
+    }
 }
