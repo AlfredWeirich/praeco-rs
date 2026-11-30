@@ -36,18 +36,16 @@ use redis::{ConnectionAddr, IntoConnectionInfo as _};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{
-    configuration::L2CacheConfig,
-    middleware::{
-        cache::CacheKey,
-        cache_l2::{
-            L2CacheBackend, L2CircuitBreaker, L2CircuitState, L2InvalidationEvent,
-            L2LookupOutcome, L2StatusSnapshot, L2WriteBudget, L2WritePermit,
-            MIN_L2_HIT_REMAINING_TTL, MIN_L2_WRITE_TTL, decode_wire_v1, encode_l2_entry_key,
-            encode_l2_global_gen_key, encode_l2_inv_channel, encode_l2_ns_gen_key, encode_wire_v1,
-        },
+use super::{
+    CacheKey,
+    l2::{
+        L2CacheBackend, L2CircuitBreaker, L2CircuitState, L2InvalidationEvent,
+        L2LookupOutcome, L2StatusSnapshot, L2WriteBudget, L2WritePermit,
+        MIN_L2_HIT_REMAINING_TTL, MIN_L2_WRITE_TTL, decode_wire_v1, encode_l2_entry_key,
+        encode_l2_global_gen_key, encode_l2_inv_channel, encode_l2_ns_gen_key, encode_wire_v1,
     },
 };
+use crate::configuration::L2CacheConfig;
 
 /// Maximum tracked namespace entries in [`RemoteGenBookkeeper`] (`K-07`, matches `cache.rs`).
 const MAX_TRACKED_NAMESPACES: usize = 4096;

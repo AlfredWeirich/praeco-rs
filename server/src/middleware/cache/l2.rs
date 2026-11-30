@@ -39,13 +39,11 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::io::AsyncReadExt as _;
 
-use crate::{
-    configuration::CacheScope,
-    middleware::cache::{
-        CacheKey, CachedResponse, entry_eligible_for_precompression,
-        has_non_identity_content_encoding,
-    },
+use super::{
+    CacheKey, CachedResponse, entry_eligible_for_precompression,
+    has_non_identity_content_encoding,
 };
+use crate::configuration::CacheScope;
 
 /// Magic bytes identifying a `praeco-rs` L2 cache wire frame (`PRC2`).
 pub const WIRE_MAGIC: [u8; 4] = *b"PRC2";

@@ -146,8 +146,8 @@ impl Default for AdminCacheL2Status {
         Self {
             enabled: false,
             endpoint_redacted: None,
-            circuit_state: crate::middleware::cache_l2::L2CircuitState::Disabled.as_str(),
-            circuit_state_code: crate::middleware::cache_l2::L2CircuitState::Disabled
+            circuit_state: crate::middleware::cache::l2::L2CircuitState::Disabled.as_str(),
+            circuit_state_code: crate::middleware::cache::l2::L2CircuitState::Disabled
                 .prometheus_code(),
             writer_queue: AdminL2WriterQueueStatus::default(),
             invalidation_connected: false,
@@ -2119,7 +2119,7 @@ mod tests {
             global_response_cache, reconcile_global_l2_cache, reconcile_global_l2_cache_with,
             shutdown_global_l2_cache,
         };
-        use crate::middleware::cache_l2::{InMemoryL2Cluster, L2CacheBackend};
+        use crate::middleware::cache::l2::{InMemoryL2Cluster, L2CacheBackend};
         use smallvec::SmallVec;
         use std::sync::Arc;
         use std::time::Duration;

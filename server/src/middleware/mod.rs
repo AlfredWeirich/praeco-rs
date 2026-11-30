@@ -14,8 +14,7 @@
 //! | Module | Layer | Purpose |
 //! |--------|-------|---------|
 //! | [`alt_svc`] | [`AltSvcLayer`] | Injects the `Alt-Svc` header to advertise HTTP/3. |
-//! | [`cache`] | [`CacheLayer`] | Process-wide W-TinyLFU HTTP response cache with cancellation-safe [`Singleflight`]. |
-//! | [`cache_l2`] | [`L2CacheBackend`] | Optional L2 wire codec (`PRC2`), bounded write budget, circuit breaker & in-memory test cluster. |
+//! | [`cache`] | [`CacheLayer`] | Process-wide W-TinyLFU HTTP response cache with cancellation-safe [`Singleflight`] and optional Dragonfly L2 (`cache::l2`, `cache::dragonfly`). |
 //! | [`compression`] | [`SrvCompressionLayer`] / [`SrvDecompressionLayer`] | Gzip/Brotli response compression and request decompression with bomb protection. |
 //! | [`counter`] | [`CountingLayer`] | Atomic request counter with periodic logging. |
 //! | [`delay`] | [`DelayLayer`] | Artificial latency injection (testing / simulation). |
@@ -37,14 +36,8 @@
 pub mod admin;
 /// Injects the `Alt-Svc` HTTP header to advertise HTTP/3 support.
 pub mod alt_svc;
-/// Process-wide W-TinyLFU HTTP response cache and cancellation-safe Singleflight.
+/// Process-wide W-TinyLFU HTTP response cache, cancellation-safe Singleflight, and optional Dragonfly L2 backend.
 pub mod cache;
-/// Optional L2 response cache backend abstractions, `PRC2` wire codec, and test cluster.
-#[cfg(feature = "cache-l2-dragonfly")]
-pub mod cache_l2;
-/// Supervised Dragonfly/Redis L2 backend powered by `otp-actor`.
-#[cfg(feature = "cache-l2-dragonfly")]
-pub mod cache_l2_dragonfly;
 /// Gzip / Brotli response compression and request decompression.
 pub mod compression;
 /// Atomic request counter with periodic log output.
@@ -94,13 +87,13 @@ pub use cache::{
     reconcile_global_l2_cache, shutdown_global_l2_cache, validate_l2_cache_reload,
 };
 #[cfg(feature = "cache-l2-dragonfly")]
-pub use cache_l2::{
+pub use cache::l2::{
     InMemoryL2Backend, InMemoryL2Cluster, L2CacheBackend, L2CircuitBreaker, L2CircuitState,
     L2InvalidationEvent, L2LookupOutcome, L2StatusSnapshot, L2WireError, L2WriteBudget,
     L2WritePermit,
 };
 #[cfg(feature = "cache-l2-dragonfly")]
-pub use cache_l2_dragonfly::{DragonflyL2Backend, DragonflyL2Error};
+pub use cache::dragonfly::{DragonflyL2Backend, DragonflyL2Error};
 pub use counter::CountingLayer;
 pub use delay::DelayLayer;
 pub use echo::EchoService;

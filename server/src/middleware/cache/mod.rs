@@ -25,6 +25,13 @@
 //!   containing `_errors`), `Set-Cookie`, `Cache-Control: no-store`, `Vary: *`, uncovered
 //!   `Vary` headers, or payloads larger than `max_entry_bytes` are never stored in the cache.
 
+/// Optional L2 response cache backend abstractions, `PRC2` wire codec, and test cluster.
+#[cfg(feature = "cache-l2-dragonfly")]
+pub mod l2;
+/// Supervised Dragonfly/Redis L2 backend powered by `otp-actor`.
+#[cfg(feature = "cache-l2-dragonfly")]
+pub mod dragonfly;
+
 use std::{
     borrow::Cow,
     collections::VecDeque,
@@ -681,7 +688,7 @@ pub struct SharedResponseCache {
     namespace_generations: Arc<DashMap<String, AtomicU64>>,
     config: GlobalCacheConfig,
     #[cfg(feature = "cache-l2-dragonfly")]
-    l2: Option<Arc<dyn crate::middleware::cache_l2::L2CacheBackend>>,
+    l2: Option<Arc<dyn l2::L2CacheBackend>>,
 }
 
 impl SharedResponseCache {
@@ -707,8 +714,8 @@ impl SharedResponseCache {
     pub fn new_with_l2_factory<F>(config: GlobalCacheConfig, build_l2: F) -> Arc<Self>
     where
         F: FnOnce(
-            Arc<dyn Fn(crate::middleware::cache_l2::L2InvalidationEvent) + Send + Sync>,
-        ) -> Arc<dyn crate::middleware::cache_l2::L2CacheBackend>,
+            Arc<dyn Fn(l2::L2InvalidationEvent) + Send + Sync>,
+        ) -> Arc<dyn l2::L2CacheBackend>,
     {
         let store = Self::build_store(config.max_bytes);
         let global_generation = Arc::new(AtomicU64::new(0));
@@ -718,13 +725,13 @@ impl SharedResponseCache {
         let global_cb = Arc::clone(&global_generation);
         let ns_cb = Arc::clone(&namespace_generations);
         let on_invalidation: Arc<
-            dyn Fn(crate::middleware::cache_l2::L2InvalidationEvent) + Send + Sync,
+            dyn Fn(l2::L2InvalidationEvent) + Send + Sync,
         > = Arc::new(move |ev| match ev {
-            crate::middleware::cache_l2::L2InvalidationEvent::All => {
+            l2::L2InvalidationEvent::All => {
                 global_cb.fetch_add(1, Ordering::AcqRel);
                 store_cb.invalidate_all();
             }
-            crate::middleware::cache_l2::L2InvalidationEvent::Namespace(ns) => {
+            l2::L2InvalidationEvent::Namespace(ns) => {
                 invalidate_namespace_in_maps(&ns, &ns_cb, &global_cb);
             }
         });
@@ -745,7 +752,7 @@ impl SharedResponseCache {
     #[cfg(feature = "cache-l2-dragonfly")]
     pub fn with_l2_backend(
         &self,
-        l2: Option<Arc<dyn crate::middleware::cache_l2::L2CacheBackend>>,
+        l2: Option<Arc<dyn l2::L2CacheBackend>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             store: self.store.clone(),
@@ -757,13 +764,13 @@ impl SharedResponseCache {
         })
     }
 
-    /// Creates an isolated [`SharedResponseCache`] wired to its own [`DragonflyL2Backend`](crate::middleware::cache_l2_dragonfly::DragonflyL2Backend)
+    /// Creates an isolated [`SharedResponseCache`] wired to its own [`DragonflyL2Backend`](dragonfly::DragonflyL2Backend)
     /// supervision tree (`OneForOne`), routing incoming Pub/Sub invalidations directly to
     /// this instance's local generation fences and Moka store.
     ///
     /// # Errors
     ///
-    /// Returns [`DragonflyL2Error`](crate::middleware::cache_l2_dragonfly::DragonflyL2Error)
+    /// Returns [`DragonflyL2Error`](dragonfly::DragonflyL2Error)
     /// if client/TLS initialization or actor spawning fails.
     #[cfg(feature = "cache-l2-dragonfly")]
     pub async fn connect_with_dragonfly_l2(
@@ -772,9 +779,9 @@ impl SharedResponseCache {
     ) -> Result<
         (
             Arc<Self>,
-            Arc<crate::middleware::cache_l2_dragonfly::DragonflyL2Backend>,
+            Arc<dragonfly::DragonflyL2Backend>,
         ),
-        crate::middleware::cache_l2_dragonfly::DragonflyL2Error,
+        dragonfly::DragonflyL2Error,
     > {
         let store = Self::build_store(config.max_bytes);
         let global_generation = Arc::new(AtomicU64::new(0));
@@ -784,24 +791,24 @@ impl SharedResponseCache {
         let global_cb = Arc::clone(&global_generation);
         let ns_cb = Arc::clone(&namespace_generations);
         let on_invalidation: Arc<
-            dyn Fn(crate::middleware::cache_l2::L2InvalidationEvent) + Send + Sync,
+            dyn Fn(l2::L2InvalidationEvent) + Send + Sync,
         > = Arc::new(move |ev| match ev {
-            crate::middleware::cache_l2::L2InvalidationEvent::All => {
+            l2::L2InvalidationEvent::All => {
                 global_cb.fetch_add(1, Ordering::AcqRel);
                 store_cb.invalidate_all();
             }
-            crate::middleware::cache_l2::L2InvalidationEvent::Namespace(ns) => {
+            l2::L2InvalidationEvent::Namespace(ns) => {
                 invalidate_namespace_in_maps(&ns, &ns_cb, &global_cb);
             }
         });
 
-        let backend = crate::middleware::cache_l2_dragonfly::DragonflyL2Backend::connect(
+        let backend = dragonfly::DragonflyL2Backend::connect(
             l2_cfg,
             on_invalidation,
         )
         .await?;
-        let l2_dyn: Arc<dyn crate::middleware::cache_l2::L2CacheBackend> =
-            Arc::clone(&backend) as Arc<dyn crate::middleware::cache_l2::L2CacheBackend>;
+        let l2_dyn: Arc<dyn l2::L2CacheBackend> =
+            Arc::clone(&backend) as Arc<dyn l2::L2CacheBackend>;
 
         let cache = Arc::new(Self {
             store,
@@ -817,7 +824,7 @@ impl SharedResponseCache {
     /// Returns the attached L2 cache backend, if configured and active.
     #[cfg(feature = "cache-l2-dragonfly")]
     #[inline]
-    pub fn l2_backend(&self) -> Option<&Arc<dyn crate::middleware::cache_l2::L2CacheBackend>> {
+    pub fn l2_backend(&self) -> Option<&Arc<dyn l2::L2CacheBackend>> {
         self.l2.as_ref()
     }
 
@@ -1019,7 +1026,7 @@ pub fn configure_global_response_cache(cfg: Option<&GlobalCacheConfig>) {
 #[cfg(feature = "cache-l2-dragonfly")]
 struct ActiveGlobalL2State {
     config: crate::configuration::L2CacheConfig,
-    backend: Arc<dyn crate::middleware::cache_l2::L2CacheBackend>,
+    backend: Arc<dyn l2::L2CacheBackend>,
 }
 
 #[cfg(feature = "cache-l2-dragonfly")]
@@ -1046,9 +1053,9 @@ fn desired_l2_config(
 #[tracing::instrument(skip(cfg), err)]
 pub async fn validate_l2_cache_reload(
     cfg: Option<&GlobalCacheConfig>,
-) -> Result<(), crate::middleware::cache_l2_dragonfly::DragonflyL2Error> {
+) -> Result<(), dragonfly::DragonflyL2Error> {
     if let Some(l2_cfg) = desired_l2_config(cfg) {
-        let _ = crate::middleware::cache_l2_dragonfly::build_redis_client(&l2_cfg).await?;
+        let _ = dragonfly::build_redis_client(&l2_cfg).await?;
     }
     Ok(())
 }
@@ -1057,16 +1064,16 @@ pub async fn validate_l2_cache_reload(
 pub(crate) async fn reconcile_global_l2_cache_with<F, Fut>(
     cfg: Option<&GlobalCacheConfig>,
     build_backend: F,
-) -> Result<(), crate::middleware::cache_l2_dragonfly::DragonflyL2Error>
+) -> Result<(), dragonfly::DragonflyL2Error>
 where
     F: FnOnce(
         crate::configuration::L2CacheConfig,
-        Arc<dyn Fn(crate::middleware::cache_l2::L2InvalidationEvent) + Send + Sync>,
+        Arc<dyn Fn(l2::L2InvalidationEvent) + Send + Sync>,
     ) -> Fut,
     Fut: std::future::Future<
         Output = Result<
-            Arc<dyn crate::middleware::cache_l2::L2CacheBackend>,
-            crate::middleware::cache_l2_dragonfly::DragonflyL2Error,
+            Arc<dyn l2::L2CacheBackend>,
+            dragonfly::DragonflyL2Error,
         >,
     >,
 {
@@ -1107,12 +1114,12 @@ where
 
     // Dynamic lookup keeps Pub/Sub invalidation working across subsequent L1 `max_bytes` rebuilds.
     let on_invalidation: Arc<
-        dyn Fn(crate::middleware::cache_l2::L2InvalidationEvent) + Send + Sync,
+        dyn Fn(l2::L2InvalidationEvent) + Send + Sync,
     > = Arc::new(|ev| match ev {
-        crate::middleware::cache_l2::L2InvalidationEvent::All => {
+        l2::L2InvalidationEvent::All => {
             global_response_cache().invalidate_all_local();
         }
-        crate::middleware::cache_l2::L2InvalidationEvent::Namespace(ns) => {
+        l2::L2InvalidationEvent::Namespace(ns) => {
             global_response_cache().invalidate_namespace_local(&ns);
         }
     });
@@ -1156,9 +1163,9 @@ where
 pub async fn reconcile_global_l2_cache(cfg: Option<&GlobalCacheConfig>) {
     let res = reconcile_global_l2_cache_with(cfg, |l2_cfg, on_invalidation| async move {
         let backend =
-            crate::middleware::cache_l2_dragonfly::DragonflyL2Backend::connect(l2_cfg, on_invalidation)
+            dragonfly::DragonflyL2Backend::connect(l2_cfg, on_invalidation)
                 .await?;
-        Ok(backend as Arc<dyn crate::middleware::cache_l2::L2CacheBackend>)
+        Ok(backend as Arc<dyn l2::L2CacheBackend>)
     })
     .await;
 
@@ -2751,7 +2758,7 @@ where
                 && let Some(l2_backend) = cache_for_worker.l2_backend()
             {
                 match l2_backend.get(&lookup_key, max_entry_bytes).await {
-                    crate::middleware::cache_l2::L2LookupOutcome::Hit { entry, .. } => {
+                    l2::L2LookupOutcome::Hit { entry, .. } => {
                         if l2_entry_passes_local_policy(
                             &entry,
                             &rule_for_worker,
@@ -2772,13 +2779,13 @@ where
                         }
                         ServerMetrics::inc_cache_l2_miss(server_name);
                     }
-                    crate::middleware::cache_l2::L2LookupOutcome::Miss {
+                    l2::L2LookupOutcome::Miss {
                         observed_remote_gen,
                     } => {
                         ServerMetrics::inc_cache_l2_miss(server_name);
                         l2_observed_gen = observed_remote_gen;
                     }
-                    crate::middleware::cache_l2::L2LookupOutcome::Unavailable => {
+                    l2::L2LookupOutcome::Unavailable => {
                         ServerMetrics::inc_cache_l2_error(server_name);
                     }
                 }
@@ -2825,7 +2832,7 @@ where
                     #[cfg(feature = "cache-l2-dragonfly")]
                     if inserted_l1
                         && l2_allowed
-                        && entry.ttl >= crate::middleware::cache_l2::MIN_L2_WRITE_TTL
+                        && entry.ttl >= l2::MIN_L2_WRITE_TTL
                         && let Some(l2_backend) = cache_for_worker.l2_backend()
                         && !l2_backend.enqueue_set(lookup_key, Arc::clone(&entry), l2_observed_gen)
                     {
@@ -3269,7 +3276,7 @@ where
                 return CacheFuture::Coalesce {
                     fut: Box::pin(async move {
                         match l2_backend.get(&key, max_entry_bytes).await {
-                            crate::middleware::cache_l2::L2LookupOutcome::Hit { entry, .. }
+                            l2::L2LookupOutcome::Hit { entry, .. }
                                 if l2_entry_passes_local_policy(
                                     &entry,
                                     &rule_cloned,
@@ -3291,7 +3298,7 @@ where
                                     PrecompressAlgo::None,
                                 ))
                             }
-                            crate::middleware::cache_l2::L2LookupOutcome::Unavailable => {
+                            l2::L2LookupOutcome::Unavailable => {
                                 ServerMetrics::inc_cache_l2_error(server_name);
                                 ServerMetrics::inc_cache_bypass(server_name);
                                 let mut resp = ready_and_call(&mut inner, req).await?;
@@ -5733,7 +5740,7 @@ mod tests {
     #[cfg(feature = "cache-l2-dragonfly")]
     mod l2_integration_tests {
         use super::*;
-        use crate::middleware::cache_l2::{InMemoryL2Backend, InMemoryL2Cluster, L2CacheBackend};
+        use l2::{InMemoryL2Backend, InMemoryL2Cluster, L2CacheBackend};
 
         fn build_node_cache(
             cluster: &Arc<InMemoryL2Cluster>,
