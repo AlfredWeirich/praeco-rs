@@ -210,6 +210,30 @@ pub fn build_service_stack_with_base(
         server_config,
         base_service,
         GrpcStreamPolicy::AllowAnyGrpcContentType,
+        #[cfg(feature = "cache-l2-dragonfly")]
+        None,
+    )
+}
+
+/// Like [`build_service_stack_with_base`], but binds every configured `Cache` layer
+/// in the stack to an explicit [`SharedResponseCache`](crate::SharedResponseCache)
+/// instead of the process-wide global cache singleton (useful for multi-node L1+L2 tests).
+///
+/// # Errors
+///
+/// Returns [`SrvError::Other`] if the configuration is not finalized or any layer fails.
+#[cfg(feature = "cache-l2-dragonfly")]
+#[tracing::instrument(skip_all, fields(server = %server_config.name), err)]
+pub fn build_service_stack_with_base_and_cache(
+    server_config: &Arc<ServerConfig>,
+    base_service: BoxedCloneService,
+    custom_cache: Arc<crate::SharedResponseCache>,
+) -> Result<BoxedCloneService, SrvError> {
+    build_service_stack_internal(
+        server_config,
+        base_service,
+        GrpcStreamPolicy::AllowAnyGrpcContentType,
+        Some(custom_cache),
     )
 }
 
@@ -217,6 +241,7 @@ fn build_service_stack_internal(
     server_config: &Arc<ServerConfig>,
     base_service: BoxedCloneService,
     grpc_stream_policy: GrpcStreamPolicy,
+    #[cfg(feature = "cache-l2-dragonfly")] custom_cache: Option<Arc<crate::SharedResponseCache>>,
 ) -> Result<BoxedCloneService, SrvError> {
     let layers = server_config
         .layers
@@ -248,6 +273,8 @@ fn build_service_stack_internal(
         &grpc_stream_policy,
         server_config.compiled_rbac.clone(),
         matches!(server_config.authentication, AuthenticationMethod::OptionalJwt),
+        #[cfg(feature = "cache-l2-dragonfly")]
+        custom_cache,
     )?;
 
     // Security: Enforce RFC 3986 path canonicalization and reject traversal/illegal encodings
@@ -340,32 +367,16 @@ fn derive_grpc_stream_policy(server_config: &ServerConfig) -> GrpcStreamPolicy {
     }
 }
 
-/// Builds the complete `tower::Service` stack for a single server instance.
-///
-/// This function takes a finalized [`ServerConfig`] and constructs a [`BoxedCloneService`]
-/// by instantiating the built-in base service selected by `server_config.service`
-/// (`Echo`, `Router`, `Admin`, `Idp`, or `StaticFiles`) and delegating to
-/// [`build_service_stack_with_base`], which wraps it with all configured middleware layers
-/// via [`apply_layers`], enforces RFC 3986 path canonicalization via [`PathSanitizerLayer`],
-/// and attaches OpenTelemetry request tracing and [`ServerMetrics`] telemetry.
-///
-/// # Errors
-///
-/// Returns [`SrvError::Other`] if the configuration is not finalized (e.g. missing
-/// `compiled_allowed_pathes` or `static_name`) or if any middleware/service fails to
-/// initialize.
-#[tracing::instrument(skip_all, fields(server = %server_config.name), err)]
-pub fn build_service_stack(server_config: &Arc<ServerConfig>) -> Result<BoxedCloneService, SrvError> {
-    let static_name = server_config
-        .static_name
-        .ok_or_else(|| SrvError::Other(format!("{}: static_name missing", server_config.name)))?;
-
-    let base_service = match server_config.service {
-        ServiceType::Echo => EchoService::new(static_name).boxed_clone_sync(),
+fn build_builtin_base_service(
+    server_config: &Arc<ServerConfig>,
+    static_name: &'static str,
+) -> Result<BoxedCloneService, SrvError> {
+    match server_config.service {
+        ServiceType::Echo => Ok(EchoService::new(static_name).boxed_clone_sync()),
         ServiceType::Router => RouterService::new(server_config.clone())
-            .map_err(|e| SrvError::Other(e.to_string()))?
-            .boxed_clone_sync(),
-        ServiceType::Admin => AdminService::new(Some(server_config.clone())).boxed_clone_sync(),
+            .map_err(|e| SrvError::Other(e.to_string()))
+            .map(|r| r.boxed_clone_sync()),
+        ServiceType::Admin => Ok(AdminService::new(Some(server_config.clone())).boxed_clone_sync()),
         ServiceType::Idp => {
             let params = server_config
                 .idp_params
@@ -374,7 +385,7 @@ pub fn build_service_stack(server_config: &Arc<ServerConfig>) -> Result<BoxedClo
                 .clone();
             let idp_service = IdpService::new(params, static_name)
                 .map_err(|e| SrvError::Other(e.to_string()))?;
-            BoxCloneSyncService::new(idp_service)
+            Ok(BoxCloneSyncService::new(idp_service))
         }
         ServiceType::StaticFiles => {
             let params = server_config
@@ -401,15 +412,69 @@ pub fn build_service_stack(server_config: &Arc<ServerConfig>) -> Result<BoxedClo
                 let index_path = format!("{}/index.html", params.root.trim_end_matches('/'));
                 let fallback =
                     serve_dir.fallback(tower_http::services::ServeFile::new(index_path));
-                wrap_serve_dir(fallback)
+                Ok(wrap_serve_dir(fallback))
             } else {
-                wrap_serve_dir(serve_dir)
+                Ok(wrap_serve_dir(serve_dir))
             }
         }
-    };
+    }
+}
 
+/// Builds the complete `tower::Service` stack for a single server instance.
+///
+/// This function takes a finalized [`ServerConfig`] and constructs a [`BoxedCloneService`]
+/// by instantiating the built-in base service selected by `server_config.service`
+/// (`Echo`, `Router`, `Admin`, `Idp`, or `StaticFiles`) and delegating to
+/// [`build_service_stack_with_base`], which wraps it with all configured middleware layers
+/// via [`apply_layers`], enforces RFC 3986 path canonicalization via [`PathSanitizerLayer`],
+/// and attaches OpenTelemetry request tracing and [`ServerMetrics`] telemetry.
+///
+/// # Errors
+///
+/// Returns [`SrvError::Other`] if the configuration is not finalized (e.g. missing
+/// `compiled_allowed_pathes` or `static_name`) or if any middleware/service fails to
+/// initialize.
+#[tracing::instrument(skip_all, fields(server = %server_config.name), err)]
+pub fn build_service_stack(server_config: &Arc<ServerConfig>) -> Result<BoxedCloneService, SrvError> {
+    let static_name = server_config
+        .static_name
+        .ok_or_else(|| SrvError::Other(format!("{}: static_name missing", server_config.name)))?;
+
+    let base_service = build_builtin_base_service(server_config, static_name)?;
     let grpc_stream_policy = derive_grpc_stream_policy(server_config);
-    build_service_stack_internal(server_config, base_service, grpc_stream_policy)
+    build_service_stack_internal(
+        server_config,
+        base_service,
+        grpc_stream_policy,
+        #[cfg(feature = "cache-l2-dragonfly")]
+        None,
+    )
+}
+
+/// Like [`build_service_stack`], but binds every configured `Cache` layer in the stack
+/// to `custom_cache` instead of the process-wide singleton (useful for multi-node L1+L2 tests).
+///
+/// # Errors
+///
+/// Returns [`SrvError::Other`] if the configuration is not finalized or any layer fails.
+#[cfg(feature = "cache-l2-dragonfly")]
+#[tracing::instrument(skip_all, fields(server = %server_config.name), err)]
+pub fn build_service_stack_with_cache(
+    server_config: &Arc<ServerConfig>,
+    custom_cache: Arc<crate::SharedResponseCache>,
+) -> Result<BoxedCloneService, SrvError> {
+    let static_name = server_config
+        .static_name
+        .ok_or_else(|| SrvError::Other(format!("{}: static_name missing", server_config.name)))?;
+
+    let base_service = build_builtin_base_service(server_config, static_name)?;
+    let grpc_stream_policy = derive_grpc_stream_policy(server_config);
+    build_service_stack_internal(
+        server_config,
+        base_service,
+        grpc_stream_policy,
+        Some(custom_cache),
+    )
 }
 
 /// Applies the configured middleware layers to the base service.
@@ -443,6 +508,8 @@ pub fn apply_layers(
         &GrpcStreamPolicy::AllowAnyGrpcContentType,
         compiled_rbac,
         false,
+        #[cfg(feature = "cache-l2-dragonfly")]
+        None,
     )
 }
 
@@ -457,6 +524,7 @@ fn apply_layers_internal(
     grpc_stream_policy: &GrpcStreamPolicy,
     compiled_rbac: Option<Arc<CompiledRbac>>,
     optional_jwt: bool,
+    #[cfg(feature = "cache-l2-dragonfly")] custom_cache: Option<Arc<crate::SharedResponseCache>>,
 ) -> Result<BoxedCloneService, SrvError> {
     let compression_enabled = layers
         .iter()
@@ -678,10 +746,16 @@ fn apply_layers_internal(
                 .with_trusted_proxy_hops(cfg.trusted_proxy_hops);
                 layer.layer(svc).boxed_clone_sync()
             }
-            MiddlewareLayer::Cache(rules) => CacheLayer::new(rules, server_name)
-                .with_precompression(compression_enabled)
-                .layer(svc)
-                .boxed_clone_sync(),
+            MiddlewareLayer::Cache(rules) => {
+                let layer = CacheLayer::new(rules, server_name)
+                    .with_precompression(compression_enabled);
+                #[cfg(feature = "cache-l2-dragonfly")]
+                let layer = match custom_cache.clone() {
+                    Some(c) => layer.with_cache(c),
+                    None => layer,
+                };
+                layer.layer(svc).boxed_clone_sync()
+            }
         };
     }
     Ok(svc)

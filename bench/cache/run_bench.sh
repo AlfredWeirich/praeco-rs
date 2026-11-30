@@ -10,6 +10,29 @@ CONNECTIONS="${CONNECTIONS:-32}"
 THREADS="${THREADS:-4}"
 DB_DELAY_MS="${DB_DELAY_MS:-10}"
 STAMPEDE_CONCURRENCY="${STAMPEDE_CONCURRENCY:-32}"
+ENABLE_L2="${ENABLE_L2:-0}"
+DRAGONFLY_URL="${DRAGONFLY_URL:-redis://127.0.0.1:6379/0}"
+BUILD_BIN=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --build)
+            BUILD_BIN=1
+            ;;
+        --l2)
+            ENABLE_L2=1
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--build] [--l2]"
+            echo "Env: DURATION=10s CONNECTIONS=32 THREADS=4 DB_DELAY_MS=10 ENABLE_L2=0|1 DRAGONFLY_URL=redis://127.0.0.1:6379/0"
+            exit 0
+            ;;
+        *)
+            echo "Unknown argument: $arg" >&2
+            exit 1
+            ;;
+    esac
+done
 
 GW_URL="http://127.0.0.1:18080"
 ADMIN_URL="http://127.0.0.1:18090"
@@ -55,9 +78,35 @@ for port in 18080 18081 18090; do
     fi
 done
 
-if [[ "${1:-}" == "--build" || ! -x "$PRAECO_BIN" ]]; then
-    echo "Building praeco-rs release binary..."
-    cargo build --release -p praeco-rs --manifest-path "$REPO_ROOT/Cargo.toml"
+if [[ "$BUILD_BIN" -eq 1 || ! -x "$PRAECO_BIN" ]]; then
+    if [[ "$ENABLE_L2" -eq 1 ]]; then
+        echo "Building praeco-rs release binary (with cache-l2-dragonfly)..."
+        cargo build --release -p praeco-rs --features cache-l2-dragonfly --manifest-path "$REPO_ROOT/Cargo.toml"
+    else
+        echo "Building praeco-rs release binary..."
+        cargo build --release -p praeco-rs --manifest-path "$REPO_ROOT/Cargo.toml"
+    fi
+fi
+
+if [[ "$ENABLE_L2" -eq 1 ]]; then
+    if ! python3 - "$DRAGONFLY_URL" <<'PY'
+import socket, sys, urllib.parse
+u = urllib.parse.urlparse(sys.argv[1])
+host = u.hostname or "127.0.0.1"
+port = u.port or 6379
+s = socket.socket()
+s.settimeout(2.0)
+try:
+    s.connect((host, port))
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+    then
+        echo "Error: Dragonfly is not reachable at $DRAGONFLY_URL (run './start_dragonfly.sh start' first)." >&2
+        exit 1
+    fi
 fi
 
 wait_for_http() {
@@ -200,6 +249,63 @@ warmup_and_verify_cache "POST query" POST "/api/query" "" '{"category":"fruit","
 run_wrk_scenario "$TMP_DIR/yes_post.json" "$GW_URL/api/query" -s "$SCRIPT_DIR/wrk_post.lua"
 
 # ---------------------------------------------------------------------------
+# Phase 2b (optional --l2): WITH L1 + Dragonfly L2 + Cold-L1 Restart Check
+# ---------------------------------------------------------------------------
+if [[ "$ENABLE_L2" -eq 1 ]]; then
+    L2_PREFIX="praeco_bench_$$"
+    L2_CFG="$TMP_DIR/config_with_cache_l2.toml"
+    python3 - "$SCRIPT_DIR/config_with_cache_l2.toml" "$L2_CFG" "$DRAGONFLY_URL" "$L2_PREFIX" <<'PY'
+import sys
+src, dst, url, prefix = sys.argv[1:5]
+txt = open(src).read()
+txt = txt.replace('url = "redis://127.0.0.1:6379/0"', f'url = "{url}"', 1)
+txt = txt.replace('key_prefix = "praeco_bench"', f'key_prefix = "{prefix}"', 1)
+open(dst, "w").write(txt)
+PY
+
+    echo
+    echo ">>> Phase 2b: WITH L1 + Dragonfly L2 ($DRAGONFLY_URL, prefix=$L2_PREFIX)"
+    start_praeco "$L2_CFG" "$TMP_DIR/praeco_cache_l2_warm.log"
+
+    # Wait briefly for Dragonfly connection & populate all 3 benchmark slots into L2
+    sleep 0.25
+    warmup_and_verify_cache "L2 populate plain" GET "/api/products?category=fruit&limit=25"
+    warmup_and_verify_cache "L2 populate gzip" GET "/api/products?category=fruit&limit=25" "Accept-Encoding: gzip"
+    warmup_and_verify_cache "L2 populate POST" POST "/api/query" "" '{"category":"fruit","limit":25}'
+    sleep 0.15
+
+    # Restart praeco-rs so L1 RAM is completely cold while Dragonfly L2 stays warm
+    start_praeco "$L2_CFG" "$TMP_DIR/praeco_cache_l2.log"
+    sleep 0.25
+    reset_backend_stats
+
+    CURL_L2_HDR1="$TMP_DIR/l2_cold_1.hdr"
+    CURL_L2_HDR2="$TMP_DIR/l2_cold_2.hdr"
+    curl -sS -D "$CURL_L2_HDR1" -o /dev/null "$GW_URL/api/products?category=fruit&limit=25"
+    curl -sS -D "$CURL_L2_HDR2" -o /dev/null "$GW_URL/api/products?category=fruit&limit=25"
+    L2_C1=$(grep -i '^x-praeco-cache:' "$CURL_L2_HDR1" | awk '{print $2}' | tr -d '\r' || true)
+    L2_C2=$(grep -i '^x-praeco-cache:' "$CURL_L2_HDR2" | awk '{print $2}' | tr -d '\r' || true)
+    COLD_DB_Q="$(read_db_queries)"
+    echo "  Cold-L1 restart check: call1=${L2_C1:-none}, call2=${L2_C2:-none}, db_queries=${COLD_DB_Q}"
+    if [[ "$L2_C1" != "HIT-L2" || "$L2_C2" != "HIT" || "$COLD_DB_Q" != "0" ]]; then
+        echo "Expected cold-L1 restart HIT-L2 -> HIT with 0 db_queries, got '$L2_C1' -> '$L2_C2' (db_queries=$COLD_DB_Q)" >&2
+        exit 1
+    fi
+
+    echo "[1/3] L1+L2 GET /api/products?category=fruit&limit=25 (plain)"
+    reset_backend_stats
+    run_wrk_scenario "$TMP_DIR/l2_get_plain.json" "$GW_URL/api/products?category=fruit&limit=25"
+
+    echo "[2/3] L1+L2 GET /api/products?category=fruit&limit=25 (Accept-Encoding: gzip)"
+    reset_backend_stats
+    run_wrk_scenario "$TMP_DIR/l2_get_gzip.json" "$GW_URL/api/products?category=fruit&limit=25" -H "Accept-Encoding: gzip"
+
+    echo "[3/3] L1+L2 POST /api/query (JSON query)"
+    reset_backend_stats
+    run_wrk_scenario "$TMP_DIR/l2_post.json" "$GW_URL/api/query" -s "$SCRIPT_DIR/wrk_post.lua"
+fi
+
+# ---------------------------------------------------------------------------
 # Phase 3: Mutation Invalidation + Singleflight Stampede Check
 # ---------------------------------------------------------------------------
 echo
@@ -220,8 +326,27 @@ echo "Concurrent callers: $STAMPEDE_CONCURRENCY | Backend DB queries executed: $
 echo "Cache outcomes: $STAMPEDE_HITS"
 
 echo
-echo ">>> Summary Comparison (No Cache vs. With Cache)"
-python3 - "$TMP_DIR" <<'PY'
+if [[ "$ENABLE_L2" -eq 1 ]]; then
+    echo ">>> Summary Comparison (No Cache vs. L1 Only vs. L1 + Dragonfly L2)"
+    python3 - "$TMP_DIR" <<'PY'
+import json, os, sys
+d = sys.argv[1]
+cases = [
+    ("GET plain", "no_get_plain.json", "yes_get_plain.json", "l2_get_plain.json"),
+    ("GET gzip",  "no_get_gzip.json",  "yes_get_gzip.json",  "l2_get_gzip.json"),
+    ("POST json", "no_post.json",      "yes_post.json",      "l2_post.json"),
+]
+print(f"{'Scenario':<12} | {'NoCache RPS':>11} | {'L1 RPS':>11} | {'L1+L2 RPS':>11} | {'L1 AvgLat':>9} | {'L1+L2 AvgLat':>12} | {'L1+L2 DB Queries':>16}")
+print("-" * 102)
+for label, nf, yf, lf in cases:
+    no = json.load(open(os.path.join(d, nf)))
+    ye = json.load(open(os.path.join(d, yf)))
+    l2 = json.load(open(os.path.join(d, lf)))
+    print(f"{label:<12} | {no['rps']:>11.1f} | {ye['rps']:>11.1f} | {l2['rps']:>11.1f} | {ye['avg_lat']:>9} | {l2['avg_lat']:>12} | {l2['db_queries']:>16}")
+PY
+else
+    echo ">>> Summary Comparison (No Cache vs. With Cache)"
+    python3 - "$TMP_DIR" <<'PY'
 import json, os, sys
 d = sys.argv[1]
 cases = [
@@ -240,7 +365,8 @@ for label, nf, yf in cases:
     dbq = f"{no['db_queries']} -> {ye['db_queries']}"
     print(f"{label:<12} | {no['rps']:>11.1f} | {ye['rps']:>11.1f} | {spd:>7.1f}x | {avg:>23} | {p99:>21} | {dbq:>24}")
 PY
+fi
 
 echo
 echo ">>> Praeco Cache Prometheus Metrics ($ADMIN_URL/metrics)"
-curl -sf "$ADMIN_URL/metrics" | grep -E '^praeco_(server_)?cache_' || true
+curl -sf "$ADMIN_URL/metrics" | grep -E '^praeco_((server_)?cache_|cache_l2_)' || true

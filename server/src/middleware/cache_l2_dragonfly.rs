@@ -541,6 +541,8 @@ struct PendingWrite {
 }
 
 struct L2WriterActor<T: DragonflyTransport> {
+    instance_id: usize,
+    running_instance: Arc<AtomicUsize>,
     transport: Arc<T>,
     conn_client: ResourceClient<T::Conn, String>,
     circuit_breaker: Arc<L2CircuitBreaker>,
@@ -697,6 +699,12 @@ impl<T: DragonflyTransport> StatefulActor for L2WriterActor<T> {
     type Response = ();
     type Error = String;
 
+    async fn on_start(&mut self, ctx: &mut ActorContext<Self>) -> Result<(), Self::Error> {
+        self.running_instance
+            .store(ctx.instance_id(), Ordering::Release);
+        Ok(())
+    }
+
     async fn handle(
         &mut self,
         msg: Self::Message,
@@ -765,6 +773,17 @@ impl<T: DragonflyTransport> StatefulActor for L2WriterActor<T> {
             let drain_timeout = self.write_timeout.min(Duration::from_secs(1));
             self.flush_batch(drain_timeout).await;
         }
+    }
+}
+
+impl<T: DragonflyTransport> Drop for L2WriterActor<T> {
+    fn drop(&mut self) {
+        let _ = self.running_instance.compare_exchange(
+            self.instance_id,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 }
 
@@ -1152,6 +1171,7 @@ struct DragonflyL2BackendInner<T: DragonflyTransport> {
     writes_dropped: AtomicU64,
     last_refresh_ms: Arc<AtomicU64>,
     remote_gens: Arc<RemoteGenBookkeeper>,
+    writer_running_instance: Arc<AtomicUsize>,
     pubsub_connected_instance: Arc<AtomicUsize>,
     endpoint_redacted: String,
     key_prefix: String,
@@ -1184,6 +1204,7 @@ impl<T: DragonflyTransport> DragonflyL2BackendInner<T> {
         ));
         let last_refresh_ms = Arc::new(AtomicU64::new(0));
         let remote_gens = Arc::new(RemoteGenBookkeeper::default());
+        let writer_running_instance = Arc::new(AtomicUsize::new(0));
         let pubsub_connected_instance = Arc::new(AtomicUsize::new(0));
 
         let child_restart_policy = RestartPolicy::new(20, Duration::from_secs(60))
@@ -1226,8 +1247,11 @@ impl<T: DragonflyTransport> DragonflyL2BackendInner<T> {
         let write_batch_size = cfg.write_batch_size;
         let write_batch_max_bytes = cfg.write_batch_max_bytes;
         let write_flush_delay = Duration::from_millis(cfg.write_flush_ms);
+        let writer_running_for_actor = Arc::clone(&writer_running_instance);
 
-        let writer_client = StatefulActorBuilder::new("l2-writer", move |_inst_id| L2WriterActor {
+        let writer_client = StatefulActorBuilder::new("l2-writer", move |inst_id| L2WriterActor {
+            instance_id: inst_id,
+            running_instance: Arc::clone(&writer_running_for_actor),
             transport: Arc::clone(&t_writer),
             conn_client: conn_for_writer.clone(),
             circuit_breaker: Arc::clone(&cb_for_writer),
@@ -1304,6 +1328,7 @@ impl<T: DragonflyTransport> DragonflyL2BackendInner<T> {
             writes_dropped: AtomicU64::new(0),
             last_refresh_ms,
             remote_gens,
+            writer_running_instance,
             pubsub_connected_instance,
             endpoint_redacted,
             key_prefix,
@@ -1475,15 +1500,14 @@ impl<T: DragonflyTransport> L2CacheBackend for DragonflyL2BackendInner<T> {
 
     fn status_snapshot(&self) -> L2StatusSnapshot {
         let writer_qs = self.writer_client.queue_stats();
-        let inv_qs = self.inv_client.queue_stats();
+        let writer_running = self.writer_running_instance.load(Ordering::Acquire) != 0;
         let invalidation_connected = self.pubsub_connected_instance.load(Ordering::Acquire) != 0;
         let circuit_state = self.circuit_breaker.state();
         let node_health = self.monitor.health();
 
         let actor_health = if !node_health.alive {
             otp_actor::HealthState::Unavailable.as_str()
-        } else if writer_qs.is_closed
-            || inv_qs.is_closed
+        } else if !writer_running
             || circuit_state != L2CircuitState::Closed
             || !invalidation_connected
             || !connection_cache_is_ready(self.conn_client.cache_state())
@@ -1497,7 +1521,7 @@ impl<T: DragonflyTransport> L2CacheBackend for DragonflyL2BackendInner<T> {
             enabled: true,
             endpoint_redacted: self.endpoint_redacted.clone(),
             circuit_state,
-            writer_queue_len: writer_qs.queued,
+            writer_queue_len: if writer_qs.is_closed { 0 } else { writer_qs.queued },
             writer_queue_capacity: writer_qs.max_capacity,
             writer_queue_bytes: self.write_budget.used_bytes(),
             writer_queue_max_bytes: self.write_budget.max_bytes(),

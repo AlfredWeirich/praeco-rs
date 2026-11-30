@@ -82,6 +82,8 @@ pub use stack::{
     run_tunnel_over_stream_with_drain_timeout_and_base_oid, serve_http_connection,
     serve_tls_connection, serve_tls_connection_with_base_oid, wrap_serve_dir, wrap_tonic_routes,
 };
+#[cfg(feature = "cache-l2-dragonfly")]
+pub use stack::{build_service_stack_with_base_and_cache, build_service_stack_with_cache};
 
 // ── Type Aliases ─────────────────────────────────────────────────────────────
 

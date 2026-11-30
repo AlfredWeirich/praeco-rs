@@ -757,6 +757,63 @@ impl SharedResponseCache {
         })
     }
 
+    /// Creates an isolated [`SharedResponseCache`] wired to its own [`DragonflyL2Backend`](crate::middleware::cache_l2_dragonfly::DragonflyL2Backend)
+    /// supervision tree (`OneForOne`), routing incoming Pub/Sub invalidations directly to
+    /// this instance's local generation fences and Moka store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DragonflyL2Error`](crate::middleware::cache_l2_dragonfly::DragonflyL2Error)
+    /// if client/TLS initialization or actor spawning fails.
+    #[cfg(feature = "cache-l2-dragonfly")]
+    pub async fn connect_with_dragonfly_l2(
+        config: GlobalCacheConfig,
+        l2_cfg: crate::configuration::L2CacheConfig,
+    ) -> Result<
+        (
+            Arc<Self>,
+            Arc<crate::middleware::cache_l2_dragonfly::DragonflyL2Backend>,
+        ),
+        crate::middleware::cache_l2_dragonfly::DragonflyL2Error,
+    > {
+        let store = Self::build_store(config.max_bytes);
+        let global_generation = Arc::new(AtomicU64::new(0));
+        let namespace_generations = Arc::new(DashMap::new());
+
+        let store_cb = store.clone();
+        let global_cb = Arc::clone(&global_generation);
+        let ns_cb = Arc::clone(&namespace_generations);
+        let on_invalidation: Arc<
+            dyn Fn(crate::middleware::cache_l2::L2InvalidationEvent) + Send + Sync,
+        > = Arc::new(move |ev| match ev {
+            crate::middleware::cache_l2::L2InvalidationEvent::All => {
+                global_cb.fetch_add(1, Ordering::AcqRel);
+                store_cb.invalidate_all();
+            }
+            crate::middleware::cache_l2::L2InvalidationEvent::Namespace(ns) => {
+                invalidate_namespace_in_maps(&ns, &ns_cb, &global_cb);
+            }
+        });
+
+        let backend = crate::middleware::cache_l2_dragonfly::DragonflyL2Backend::connect(
+            l2_cfg,
+            on_invalidation,
+        )
+        .await?;
+        let l2_dyn: Arc<dyn crate::middleware::cache_l2::L2CacheBackend> =
+            Arc::clone(&backend) as Arc<dyn crate::middleware::cache_l2::L2CacheBackend>;
+
+        let cache = Arc::new(Self {
+            store,
+            singleflight: Singleflight::new(),
+            global_generation,
+            namespace_generations,
+            config,
+            l2: Some(l2_dyn),
+        });
+        Ok((cache, backend))
+    }
+
     /// Returns the attached L2 cache backend, if configured and active.
     #[cfg(feature = "cache-l2-dragonfly")]
     #[inline]

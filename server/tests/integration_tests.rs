@@ -2708,3 +2708,364 @@ async fn test_tls_http2_and_http1_connection_coalescing_returns_421_misdirected_
         token.cancel();
     }
 }
+
+/// Full-Stack Multi-Node L1+L2 Integration Test over `tokio::io::duplex` (L2Cache.md Abschnitt 10.6):
+/// - Independent Praeco stacks (`TraceId` + `Compression` + `Cache` + custom `base_service`)
+///   with separate L1 caches sharing one `InMemoryL2Cluster`.
+/// - Verifies HTTP/1.1 (`gzip`) and HTTP/2 (`br`) `MISS -> HIT-L2 -> HIT` with zero-copy
+///   precompression warmup and `Vary`/`Content-Encoding` fidelity.
+/// - Verifies HTTP/2 Unary `application/grpc` and `application/grpc-web+proto` over L2 with
+///   preserved trailers (`grpc-status: 0`) and strict exclusion of HTTP compression (`G-02`).
+#[cfg(feature = "cache-l2-dragonfly")]
+#[tokio::test]
+async fn test_full_stack_l2_duplex_compression_http1_http2_grpc_and_grpc_web()
+-> Result<(), Box<dyn std::error::Error>> {
+    use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder};
+    use hyper::Response;
+    use hyper::body::Frame;
+    use praeco_rs::{
+        BoxCloneSyncServiceExt, BoxedCloneService, ServiceRespBody, SharedResponseCache, SrvBody,
+        SrvError, build_service_stack_with_base_and_cache,
+        configuration::GlobalCacheConfig,
+        middleware::{InMemoryL2Cluster, L2CacheBackend},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt;
+
+    ensure_crypto_provider();
+    let cluster = InMemoryL2Cluster::new();
+    let mut global_cfg = GlobalCacheConfig::default();
+    global_cfg.enabled = true;
+    global_cfg.max_bytes = 4 * 1024 * 1024;
+    global_cfg.default_ttl_seconds = 60;
+    global_cfg.max_entry_bytes = 1024 * 1024;
+    global_cfg.max_request_body_bytes = 64 * 1024;
+    global_cfg.respect_cache_control = true;
+    global_cfg.expose_cache_header = true;
+
+    let node_a_handle = std::sync::Arc::new(std::sync::OnceLock::new());
+    let cluster_a = Arc::clone(&cluster);
+    let handle_a_ref = Arc::clone(&node_a_handle);
+    let cache_a = SharedResponseCache::new_with_l2_factory(global_cfg.clone(), move |on_inv| {
+        let backend = cluster_a.connect_node(
+            "duplex_l2",
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_millis(200),
+            64,
+            4 * 1024 * 1024,
+            on_inv,
+        );
+        let _ = handle_a_ref.set(Arc::clone(&backend));
+        backend as Arc<dyn L2CacheBackend>
+    });
+
+    let cache_b = SharedResponseCache::new_with_l2_factory(global_cfg, move |on_inv| {
+        cluster.connect_node(
+            "duplex_l2",
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_millis(200),
+            64,
+            4 * 1024 * 1024,
+            on_inv,
+        ) as Arc<dyn L2CacheBackend>
+    });
+    let node_a = node_a_handle.get().expect("node A handle captured");
+
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let catalog_payload = serde_json::json!({
+        "catalog": vec!["praeco-l2-item"; 64],
+    })
+    .to_string();
+    let expected_catalog_bytes = Bytes::from(catalog_payload.into_bytes());
+
+    let make_base = |hits: Arc<AtomicUsize>, catalog: Bytes| -> BoxedCloneService {
+        tower::service_fn(move |req: Request<SrvBody>| {
+            let hits = Arc::clone(&hits);
+            let catalog = catalog.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let path = req.uri().path().to_string();
+                let _req_body = req.into_body().collect().await.unwrap().to_bytes();
+                match path.as_str() {
+                    "/api/catalog" => Ok::<Response<ServiceRespBody>, SrvError>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(hyper::header::CONTENT_TYPE, "application/json")
+                            .body(Full::new(catalog).map_err(SrvError::from).boxed())
+                            .unwrap(),
+                    ),
+                    "/chat.ChatService/GetItems" => {
+                        let mut frame = Vec::with_capacity(13);
+                        frame.push(0);
+                        frame.extend_from_slice(&8u32.to_be_bytes());
+                        frame.extend_from_slice(b"grpc-ok!");
+                        let mut trailers = hyper::HeaderMap::new();
+                        trailers.insert("grpc-status", hyper::header::HeaderValue::from_static("0"));
+                        trailers.insert("x-grpc-tag", hyper::header::HeaderValue::from_static("ok"));
+                        let stream = futures_util::stream::iter(vec![
+                            Ok::<_, SrvError>(Frame::data(Bytes::from(frame))),
+                            Ok::<_, SrvError>(Frame::trailers(trailers)),
+                        ]);
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .header(hyper::header::CONTENT_TYPE, "application/grpc")
+                            .body(http_body_util::StreamBody::new(stream).boxed())
+                            .unwrap())
+                    }
+                    "/rpc/GrpcWebItems" => {
+                        let mut frame = Vec::new();
+                        frame.push(0x00);
+                        frame.extend_from_slice(&4u32.to_be_bytes());
+                        frame.extend_from_slice(b"web!");
+                        let tr = b"grpc-status: 0\r\n";
+                        frame.push(0x80);
+                        frame.extend_from_slice(&(tr.len() as u32).to_be_bytes());
+                        frame.extend_from_slice(tr);
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .header(hyper::header::CONTENT_TYPE, "application/grpc-web+proto")
+                            .body(Full::new(Bytes::from(frame)).map_err(SrvError::from).boxed())
+                            .unwrap())
+                    }
+                    _ => Ok(Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Empty::<Bytes>::new().map_err(SrvError::from).boxed())
+                        .unwrap()),
+                }
+            }
+        })
+        .boxed_clone_sync()
+    };
+
+    let make_cfg = |name: &str| -> Arc<ServerConfig> {
+        parse_server_config(&format!(
+            r#"
+            [[Server]]
+            name = "{name}"
+            ip = "127.0.0.1"
+            port = 8080
+            protocol = "http"
+            service = "Echo"
+            authentication = "None"
+
+            [Server.Layers]
+            enabled = ["TraceId", "Compression", "Cache"]
+
+            [Server.Layers.Cache]
+            namespace = "duplex_l2_ns"
+
+            [Server.Layers.Cache.rules."/api/catalog"]
+            ttl_seconds = 60
+            scope = "public"
+            vary_headers = ["accept-language"]
+
+            [Server.Layers.Cache.rules."POST /chat.ChatService/GetItems"]
+            ttl_seconds = 60
+            scope = "public"
+
+            [Server.Layers.Cache.rules."POST /rpc/GrpcWebItems"]
+            ttl_seconds = 60
+            scope = "public"
+        "#
+        ))
+    };
+
+    let cfg_a = make_cfg("duplex_node_a");
+    let cfg_b = make_cfg("duplex_node_b");
+    let stack_a = build_service_stack_with_base_and_cache(
+        &cfg_a,
+        make_base(Arc::clone(&upstream_hits), expected_catalog_bytes.clone()),
+        cache_a,
+    )?;
+    let stack_b = build_service_stack_with_base_and_cache(
+        &cfg_b,
+        make_base(Arc::clone(&upstream_hits), expected_catalog_bytes.clone()),
+        cache_b,
+    )?;
+
+    let oids = Arc::new(cfg_a.oid_mapping.clone());
+    let peer: SocketAddr = "127.0.0.1:41000".parse()?;
+    let cancel = CancellationToken::new();
+
+    let send_h1 = |stack: BoxedCloneService, req: Request<Full<Bytes>>| {
+        let oids = Arc::clone(&oids);
+        let tok = cancel.clone();
+        async move {
+            let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+            let h = ConnectionHandler::new(stack, peer, vec![], None, None, oids);
+            let srv_task = tokio::spawn(serve_http_connection(server_io, h, tok));
+            let (mut sender, conn) =
+                hyper::client::conn::http1::handshake(TokioIo::new(client_io)).await?;
+            let conn_task = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let resp = sender.send_request(req).await?;
+            let (parts, body) = resp.into_parts();
+            let col = body.collect().await?;
+            let bytes = col.to_bytes();
+            drop(sender);
+            let _ = conn_task.await;
+            srv_task.abort();
+            Ok::<_, Box<dyn std::error::Error>>((parts, bytes))
+        }
+    };
+
+    let send_h2 = |stack: BoxedCloneService, req: Request<Full<Bytes>>| {
+        let oids = Arc::clone(&oids);
+        let tok = cancel.clone();
+        async move {
+            let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+            let h = ConnectionHandler::new(stack, peer, vec![], None, None, oids);
+            let srv_task = tokio::spawn(serve_http_connection(server_io, h, tok));
+            let (mut sender, conn) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(client_io))
+                    .await?;
+            let conn_task = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let resp = sender.send_request(req).await?;
+            let (parts, body) = resp.into_parts();
+            let col = body.collect().await?;
+            let trailers = col.trailers().cloned();
+            let bytes = col.to_bytes();
+            drop(sender);
+            let _ = conn_task.await;
+            srv_task.abort();
+            Ok::<_, Box<dyn std::error::Error>>((parts, bytes, trailers))
+        }
+    };
+
+    // 1. HTTP/1.1 gzip: Node A MISS -> Node B HIT-L2 -> Node B HIT
+    let req_gz = || {
+        Request::builder()
+            .method(Method::GET)
+            .uri("/api/catalog")
+            .header(hyper::header::HOST, "gateway.example")
+            .header(hyper::header::ACCEPT_LANGUAGE, "de")
+            .header(hyper::header::ACCEPT_ENCODING, "gzip")
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    };
+    let (p1, b1) = send_h1(stack_a.clone(), req_gz()).await?;
+    assert_eq!(p1.status, StatusCode::OK);
+    assert_eq!(p1.headers.get("x-praeco-cache").unwrap(), "MISS");
+    assert_eq!(p1.headers.get(hyper::header::CONTENT_ENCODING).unwrap(), "gzip");
+    node_a.flush_writes().await;
+
+    let (p2, b2) = send_h1(stack_b.clone(), req_gz()).await?;
+    assert_eq!(p2.status, StatusCode::OK);
+    assert_eq!(p2.headers.get("x-praeco-cache").unwrap(), "HIT-L2");
+    assert_eq!(p2.headers.get(hyper::header::CONTENT_ENCODING).unwrap(), "gzip");
+    assert!(
+        p2.headers
+            .get_all(hyper::header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.to_ascii_lowercase().contains("accept-encoding"))
+    );
+    let mut dec_gz = Vec::new();
+    GzipDecoder::new(std::io::Cursor::new(&b2))
+        .read_to_end(&mut dec_gz)
+        .await?;
+    assert_eq!(Bytes::from(dec_gz), expected_catalog_bytes);
+    assert_eq!(b1, b2);
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+    let (p3, _) = send_h1(stack_b.clone(), req_gz()).await?;
+    assert_eq!(p3.headers.get("x-praeco-cache").unwrap(), "HIT");
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+    // 2. HTTP/2 brotli: Node A MISS -> Node B HIT-L2
+    let req_br = || {
+        Request::builder()
+            .method(Method::GET)
+            .uri("https://gateway.example/api/catalog")
+            .header(hyper::header::ACCEPT_LANGUAGE, "en")
+            .header(hyper::header::ACCEPT_ENCODING, "br")
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    };
+    let (h2_p1, _, _) = send_h2(stack_a.clone(), req_br()).await?;
+    assert_eq!(h2_p1.status, StatusCode::OK);
+    assert_eq!(h2_p1.headers.get("x-praeco-cache").unwrap(), "MISS");
+    assert_eq!(h2_p1.headers.get(hyper::header::CONTENT_ENCODING).unwrap(), "br");
+    node_a.flush_writes().await;
+
+    let (h2_p2, h2_b2, _) = send_h2(stack_b.clone(), req_br()).await?;
+    assert_eq!(h2_p2.status, StatusCode::OK);
+    assert_eq!(h2_p2.headers.get("x-praeco-cache").unwrap(), "HIT-L2");
+    assert_eq!(h2_p2.headers.get(hyper::header::CONTENT_ENCODING).unwrap(), "br");
+    let mut dec_br = Vec::new();
+    BrotliDecoder::new(std::io::Cursor::new(&h2_b2))
+        .read_to_end(&mut dec_br)
+        .await?;
+    assert_eq!(Bytes::from(dec_br), expected_catalog_bytes);
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 2);
+
+    // 3. HTTP/2 Unary gRPC: trailer replay + zero HTTP compression even with Accept-Encoding: gzip (G-02)
+    let req_grpc = || {
+        let mut frame = Vec::with_capacity(9);
+        frame.push(0);
+        frame.extend_from_slice(&4u32.to_be_bytes());
+        frame.extend_from_slice(b"ping");
+        Request::builder()
+            .method(Method::POST)
+            .uri("https://gateway.example/chat.ChatService/GetItems")
+            .header(hyper::header::CONTENT_TYPE, "application/grpc")
+            .header(hyper::header::ACCEPT_ENCODING, "gzip")
+            .body(Full::new(Bytes::from(frame)))
+            .unwrap()
+    };
+    let (g_p1, g_b1, g_t1) = send_h2(stack_a.clone(), req_grpc()).await?;
+    assert_eq!(g_p1.status, StatusCode::OK);
+    assert_eq!(g_p1.headers.get("x-praeco-cache").unwrap(), "MISS");
+    assert!(g_p1.headers.get(hyper::header::CONTENT_ENCODING).is_none());
+    assert_eq!(
+        g_t1.as_ref().and_then(|t| t.get("grpc-status")).unwrap(),
+        "0"
+    );
+    node_a.flush_writes().await;
+
+    let (g_p2, g_b2, g_t2) = send_h2(stack_b.clone(), req_grpc()).await?;
+    assert_eq!(g_p2.status, StatusCode::OK);
+    assert_eq!(g_p2.headers.get("x-praeco-cache").unwrap(), "HIT-L2");
+    assert!(g_p2.headers.get(hyper::header::CONTENT_ENCODING).is_none());
+    assert_eq!(g_b1, g_b2);
+    assert_eq!(
+        g_t2.as_ref().and_then(|t| t.get("grpc-status")).unwrap(),
+        "0"
+    );
+    assert_eq!(
+        g_t2.as_ref().and_then(|t| t.get("x-grpc-tag")).unwrap(),
+        "ok"
+    );
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 3);
+
+    // 4. Binary grpc-web+proto over HTTP/1.1 L2
+    let req_grpc_web = || {
+        let mut frame = vec![0x00];
+        frame.extend_from_slice(&4u32.to_be_bytes());
+        frame.extend_from_slice(b"call");
+        Request::builder()
+            .method(Method::POST)
+            .uri("/rpc/GrpcWebItems")
+            .header(hyper::header::HOST, "gateway.example")
+            .header(hyper::header::CONTENT_TYPE, "application/grpc-web+proto")
+            .body(Full::new(Bytes::from(frame)))
+            .unwrap()
+    };
+    let (w_p1, w_b1) = send_h1(stack_a, req_grpc_web()).await?;
+    assert_eq!(w_p1.status, StatusCode::OK);
+    assert_eq!(w_p1.headers.get("x-praeco-cache").unwrap(), "MISS");
+    node_a.flush_writes().await;
+
+    let (w_p2, w_b2) = send_h1(stack_b, req_grpc_web()).await?;
+    assert_eq!(w_p2.status, StatusCode::OK);
+    assert_eq!(w_p2.headers.get("x-praeco-cache").unwrap(), "HIT-L2");
+    assert_eq!(w_b1, w_b2);
+    assert!(w_b2.windows(b"grpc-status: 0\r\n".len()).any(|w| w == b"grpc-status: 0\r\n"));
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 4);
+
+    cancel.cancel();
+    Ok(())
+}

@@ -1,7 +1,7 @@
 # L2-Response-Cache-Konzept: Dragonfly + `otp-actor` für `praeco-rs`
 
 **Stand:** 30.11.2026  
-**Status:** In Umsetzung auf Branch `feat/l2-cache-dragonfly` (**Schritte 1–7 abgeschlossen**)  
+**Status:** Auf Branch `feat/l2-cache-dragonfly` (**Schritte 1–8 abgeschlossen**)  
 **Bezug:**  
 - L1-Implementierung: [server/src/middleware/cache.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/middleware/cache.rs)  
 - Konfiguration & Metriken: [server/src/configuration/mod.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/configuration/mod.rs)  
@@ -455,13 +455,25 @@ l2 = true   # Optional<bool>: Default = true für `public`, false für `per_role
   - Dokumentation von `[cache.l2]`, Per-Rule-`l2` und L2-Telemetry in `Config.md`.
 - **Verifiziert:** `test_admin_default_build_omits_l2_fields_and_metrics` (Default-Build), `test_admin_l2_status_prometheus_metrics_secret_redaction_and_cluster_purge` (`.cache.l2`, Prometheus-Metriken, `K-10`-Negativprüfung auf Passwort-/Query-/Userinfo-Freiheit, clusterweite `purge_cache`-Invalidierung via `InMemoryL2Cluster`, `Open`/`Disabled`-Zustände) sowie `cargo clippy` (Default, `cache-l2-dragonfly`, `cache-l2-chaos`) grün.
 
-### Schritt 8: E2E-Tests gegen Dragonfly, Chaos-Tests & Benchmarks
-- **Dateien:** Integrationstests + optionaler L2-Modus in [bench/cache/run_bench.sh](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/bench/cache/run_bench.sh)
-- Verifikation gegen echtes Dragonfly (`#[ignore]`-Suite):
-  1. Zwei `praeco-rs`-Instanzen teilen L2 inkl. Live-Pub/Sub-Invalidierung und `POST ?action=purge_cache`.
-  2. L1-HIT-Latenz bleibt unverändert (0 Overhead).
-  3. **Chaos-Test:** Dragonfly während laufender Last stoppen → Circuit Breaker öffnet, `0 %` HTTP-5xx, automatische Erholung nach Dragonfly-Neustart (inkl. Invalidierungs-Resync `K-07`).
-  4. `otp-actor` Crash-Injection (`chaos_test`): Crash von `L2WriterActor` / `L2InvalidationActor` → automatische Supervisor-Recovery ohne Proxy-Ausfall.
+### Schritt 8: E2E-Tests gegen Dragonfly, Chaos-Tests & Benchmarks *(✅ abgeschlossen)*
+- **Dateien:**
+  - Multi-Node-Helfer (`SharedResponseCache::connect_with_dragonfly_l2`, `stack::build_service_stack_with_cache`, `stack::build_service_stack_with_base_and_cache`) in [cache.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/middleware/cache.rs), [stack.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/stack.rs) & [lib.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/lib.rs)
+  - Full-Stack-Duplex-Test in [integration_tests.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/tests/integration_tests.rs) (`test_full_stack_l2_duplex_compression_http1_http2_grpc_and_grpc_web`)
+  - Live-Dragonfly-E2E- & Chaos-Suite in [e2e_l2_dragonfly_tests.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/tests/e2e_l2_dragonfly_tests.rs)
+  - 3-Wege-Benchmark (`NoCache` / `L1` / `L1+L2`) in [run_bench.sh](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/bench/cache/run_bench.sh) (`--l2`) & [config_with_cache_l2.toml](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/bench/cache/config_with_cache_l2.toml)
+  - Fix in [cache_l2_dragonfly.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/middleware/cache_l2_dragonfly.rs): `L2WriterActor` trackt Live-`instance_id` via `on_start`/`Drop`, damit `status_snapshot()` nach `OneForOne`-Crash-Recovery sofort wieder `"ok"` meldet statt auf verzögertes Client-Rebinding zu warten.
+- **Verifiziert:**
+  - Full-Stack-Duplex (`InMemoryL2Cluster` + `tokio::io::duplex`): HTTP/1.1 `gzip`, HTTP/2 `br`, HTTP/2 Unary-gRPC (`G-02`), `grpc-web+proto` grün (`1 passed`).
+  - Live-Dragonfly-E2E- & Chaos-Tests (`cargo test -p praeco-rs --features cache-l2-chaos --test e2e_l2_dragonfly_tests -- --ignored`, `4 passed`):
+    1. Multi-Node-Sharing (`MISS` -> `HIT-L2`), `PTTL`-Prüfung, Live-Pub/Sub-Mutation-Invalidierung & clusterweites `POST /status?action=purge_cache`.
+    2. TLS- & mTLS-Verbindung zu einem In-Process-Mock-TLS-Endpoint mit `TestPki` + `aws-lc-rs`.
+    3. Dragonfly-Ausfall-Simulation via Proxy-Disconnect (Circuit Breaker öffnet, `0 %` HTTP-5xx), Reconnect inkl. `K-07`-Restart-Resync sowie `otp-actor`-Crash-Injection (`simulate_writer_crash` + `simulate_invalidation_crash`) mit automatischer `OneForOne`-Recovery zurück auf `actor_health="ok"`.
+    4. Echter 2-OS-Prozess-Cluster (`test_e2e_dragonfly_two_real_praeco_processes_sharing_pubsub_and_purge`): Zwei separate `praeco-rs`-Prozesse auf eigenen Ports gegen Dragonfly inkl. HTTP `MISS` -> `HIT-L2` -> `HIT`, Prometheus `hit_l2`-Metriken, Live-Pub/Sub-Invalidierung und `POST /_admin/status?action=purge_cache`.
+  - Live-3-Wege-Benchmark (`DURATION=3s ./bench/cache/run_bench.sh --l2` gegen Dragonfly):
+    - Cold-L1-Restart-Check: `call1=HIT-L2`, `call2=HIT`, `db_queries=0`.
+    - `GET plain`: NoCache `1945.7 RPS` vs. L1 `189810.3 RPS` (`154.10us`) vs. L1+L2 `188973.5 RPS` (`156.96us`, `0` DB-Queries).
+    - `GET gzip`: NoCache `1936.2 RPS` vs. L1 `193675.3 RPS` (`152.17us`) vs. L1+L2 `191051.1 RPS` (`153.35us`, `0` DB-Queries).
+    - `POST json`: NoCache `1963.6 RPS` vs. L1 `189998.9 RPS` (`154.86us`) vs. L1+L2 `188070.5 RPS` (`158.02us`, `0` DB-Queries).
 
 ---
 
