@@ -122,16 +122,20 @@ With a local Dragonfly container (`./start_dragonfly.sh start && DURATION=3s ./b
 
 To elevate `praeco-rs` even further, the following points remain on the roadmap:
 
-### 1. Pluggable End-Services (Beyond Routing)
-Currently, `praeco-rs` terminates the middleware pipeline into a `Router` (for proxying and `aggregate` fan-out routes), an `Idp` (Identity Provider), a `StaticFiles` service, an `Admin` telemetry service, or an `Echo` service (for testing). Due to the modular `tower::Service` architecture, future roadmap items include adding new native end-services, such as:
-- **Redirect Service**: Simple port-to-port or HTTP-to-HTTPS redirects at the edge.
-- **Mock / Stub Service**: Returning predefined JSON responses for specific routes, allowing frontend teams to develop against the gateway before backend APIs are finished.
+### 1. Pluggable End-Services & Route Backends (Beyond Proxying)
+Currently, `praeco-rs` terminates the middleware pipeline into a `Router` (for proxying, `admin`, and `aggregate` fan-out routes), an `Idp` (Identity Provider), a `StaticFiles` service, an `Admin` telemetry service, or an `Echo` service (for testing). Due to the modular `tower::Service` architecture, future roadmap items include adding new native end-services and route-level `RouteBackendType` handlers inside `Router` (zero new dependencies):
+- **Route-Level `static_files` Backend**: Mount static assets / SPAs directly under `/` inside a `Router` alongside `/api/*` REST/gRPC upstreams on a single port, TLS cert, SNI tunnel, and shared L1/L2 cache stack.
+- **Redirect Service / Route (`redirect`)**: Simple port-to-port, path, or HTTP-to-HTTPS redirects at the edge.
+- **Mock / Stub Service / Route (`mock`)**: Returning predefined JSON responses for specific routes, allowing frontend teams to develop against the gateway before backend APIs are finished.
 
 ### 2. Per-Client Audience Restriction via Claims Webhook (IdP)
 Today any valid client certificate may request any audience listed in `[Server.IdpParams].allowed_audiences`. Planned solution: extend the Claims Webhook (`claims_webhook_url`) so that, besides `oids`, it returns the audiences the authenticated subject (`sub`) is allowed to obtain, e.g. request `{"sub": "...", "cert_oids": [...], "requested_aud": "admin-dashboard"}` → response `{"oids": ["1"], "allowed_audiences": ["admin-dashboard"]}`. The IdP would then intersect the result with the global `allowed_audiences` and reject non-permitted requests with `403 Forbidden` (fail-closed on webhook errors, consistent with `on_webhook_failure`). Alternative without a webhook: a static SAN/CN → audiences mapping in `IdpParams`.
 
 ### 3. Configurable Stdout Logging Toggle (`log_stdout`)
 Currently, `stdout_layer` is always attached to the `tracing_subscriber::Registry` even when `log_dir` is configured (in both `praeco-rs` and `praeco-relay-server`). Planned enhancement: add an optional global `log_stdout = true` setting so file-only deployments can disable ANSI terminal formatting and stdout I/O completely when `log_dir` is set.
+
+### 4. Hybrid `Config.toml` + Embedded Rust Web Services (`ServiceRegistry`)
+Today, custom Rust endpoints via `praeco_rs::web::WebRouter` require programmatic bootstrapping without `Config.toml` (as in `examples/https_web_server`). Planned enhancement: expose a zero-dependency `ServiceRegistry` and `run_with_config_and_registry(...)` entry point so custom Rust binaries can register named `WebRouter` / `BoxedCloneService` handlers and reference them declaratively via `service = "Web"` (`web_handler = "..."`) or `backend_type = "web"` (`handler = "..."`) inside `Config.toml`—combining native in-process Rust handlers (direct DB/actor state, zero loopback hops) with full `Config.toml`, `includes`, `SIGHUP` hot-reload, relay tunnels, and L1/L2 caching. *(Note: dynamic WebAssembly / `wasi:http` plugins are intentionally deferred unless multi-tenant or non-Rust runtime plugins without recompilation become a concrete requirement.)*
 
 ---
 
