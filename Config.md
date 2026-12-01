@@ -56,6 +56,7 @@ Every parameter includes:
 8. [Lightweight WAF / Inspection Layer (`[Server.AllowedPathes]`)](#lightweight-waf--inspection-layer-serverallowedpathes)
 9. [Middleware Layer Pipeline (`[Server.Layers]`)](#middleware-layer-pipeline-serverlayers)
    - [Ordering Constraints & Execution Model](#ordering-constraints--execution-model)
+   - [Available Layers Overview (`enabled`)](#available-layers-overview-enabled)
    - [Detailed Layer Reference](#detailed-layer-reference)
 10. [Relay Server Configuration (`RelayConfig.toml`)](#relay-server-configuration-relayconfigtoml)
 11. [Appendix: Cryptographic Keys & Certificates Overview](#appendix-cryptographic-keys--certificates-overview)
@@ -113,7 +114,8 @@ Global settings are defined at the root of `Config.toml` (outside any `[[Server]
 | [`tokio_threads`](#tokio-worker-threads-tokio_threads) | Integer | Optional | Available CPU Cores * 2 | Number of async worker OS threads for the Tokio runtime. |
 | [`log_dir`](#log-directory--stdout-interaction-log_dir) | String | Optional | `None` (Stdout only) | Directory for asynchronous, non-blocking rolling log files. |
 | [`pki_base_oid`](#pki-base-object-identifier-pki_base_oid) | String | Optional | `None` | Base Private Enterprise Number (PEN) OID for role mapping. |
-| [`[cache]`](#process-wide-response-cache-cache) | Table | Optional | Defaults (`256 MiB`, `60s`) | Process-wide W-TinyLFU HTTP response cache shared across all servers. |
+| [`[cache]`](#process-wide-response-cache-cache) | Table | Optional | Defaults (`256 MiB`, `60s`) | Process-wide L1 W-TinyLFU HTTP response cache shared across all servers, with optional `[cache.l2]` distributed tier. |
+| [`[cache.l2]`](#optional-distributed-l2-cache-cachel2) | Table | Optional | `None` (Disabled) | Optional distributed Dragonfly/Redis L2 cache tier behind L1 with Pub/Sub invalidation (requires `--features cache-l2-dragonfly`). |
 
 ---
 
@@ -215,7 +217,16 @@ pki_base_oid = "1.3.6.1.4.1.65111"
 
 ### Process-Wide Response Cache (`[cache]`)
 
-Configures the process-wide W-TinyLFU (`moka`) HTTP response cache shared across every enabled `[[Server]]` instance. Caching is activated per server via `"Cache"` in `[Server.Layers].enabled` and opt-in path rules under `[Server.Layers.Cache.rules]`.
+Praeco separates response caching cleanly into **two configuration levels**: a single **process-wide global configuration** (`[cache]` and optional `[cache.l2]`) plus **per-server opt-in configurations** (`[Server.Layers.Cache]` inside individual `[[Server]]` blocks).
+
+| Level | Where Defined | Responsibility |
+| :--- | :--- | :--- |
+| **1. Process-Wide (`[cache]` / `[cache.l2]`)** | **Once** at root of `Config.toml` *(ignored in `includes` files)* | Allocates the single shared L1 W-TinyLFU (`moka`) RAM pool (`max_bytes`), sets global master switches, defaults, and hard caps (`default_ttl_seconds`, `max_entry_bytes`, `max_request_body_bytes`, `respect_cache_control`, `expose_cache_header`), and manages the shared Dragonfly/Redis L2 supervisor (`[cache.l2]`). **Does not cache any routes on its own.** |
+| **2. Per-Server (`[Server.Layers.Cache]`)** | Inside each `[[Server]]` block *(in `Config.toml` or `conf.d/*.toml`)* | Activates `"Cache"` in `[Server.Layers].enabled` for that listener and defines *which* endpoints are cached (`rules`), isolated or shared across servers (`namespace`, `scope`, `l2`), and invalidated on mutations (`invalidations`). See [`[Server.Layers.Cache]`](#serverlayerscache-opt-in-w-tinylfu-response-cache--singleflight). |
+
+> [!NOTE]
+> - **How both levels interact:** Even if `[cache].enabled = true` (the default when `[cache]` is omitted), **zero requests are cached** until a `[[Server]]` enables `"Cache"` in `[Server.Layers].enabled` and defines `[Server.Layers.Cache.rules]`.
+> - **Master kill switch & caps:** Setting `[cache].enabled = false` globally disables `"Cache"` across all servers, and `[cache].max_entry_bytes` / `[cache].max_request_body_bytes` act as hard upper limits for any per-rule overrides. Likewise, per-rule `l2 = true` only writes to Dragonfly/Redis when global `[cache.l2]` is configured and enabled.
 
 | Parameter | Data Type | Requirement | Default Value | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -226,6 +237,7 @@ Configures the process-wide W-TinyLFU (`moka`) HTTP response cache shared across
 | `max_request_body_bytes` | Integer (`usize`) | Optional | `65536` (`64 KiB`) | Maximum request body size in bytes eligible for SHA-256 hashing on opt-in `"POST /exact/path"` cache rules (`> 0`), bounded by a fixed total read deadline and the global 256 MiB router `BufferBudget`. Larger, slow, or budget-exhausted requests stream directly as `BYPASS`. |
 | `respect_cache_control` | Boolean | Optional | `true` | Honors request `Cache-Control: no-store`/`no-cache` and `Pragma: no-cache`, as well as response `no-store`, `no-cache`, `private` (for `scope = "public"`), `s-maxage`, and `max-age`. RFC 9111 `Vary: *` and uncovered response `Vary` headers are always bypassed regardless of this toggle. |
 | `expose_cache_header` | Boolean | Optional | `false` | When `true`, attaches `x-praeco-cache: HIT\|HIT-L2\|MISS\|COALESCED\|BYPASS` (and `age` on hits) to responses. |
+| [`l2`](#optional-distributed-l2-cache-cachel2) | Table (`[cache.l2]`) | Optional | `None` (Disabled) | Optional distributed Dragonfly/Redis L2 cache tier behind local L1 RAM (requires `--features cache-l2-dragonfly`). |
 
 ```toml
 [cache]
@@ -1110,6 +1122,9 @@ upstreams     = ["https://127.0.0.1:50053"]
 
 When `"Inspection"` is active, acts as a zero-allocation WAF allow-list. Unmatched requests are rejected with `403 Forbidden`.
 
+> [!NOTE]
+> **Why "Lightweight WAF"?** `InspectionLayer` intentionally inspects **only `(method, path, query)`** against pre-compiled regex allow-lists—without body/payload parsing or heavy negative-signature rulesets (like ModSecurity/OWASP CRS). Cross-cutting protections such as path-traversal normalization (`"PathSanitizer"`), payload size limits (`"MaxPayload"`), and path/method permissions (`"Rbac"`) are separated into their own dedicated Tower layers (see [`[Server.Layers]`](#middleware-layer-pipeline-serverlayers) and [RBAC](#granular-path-level-rbac-serverrbac-rbac-layer)).
+
 Partitions by HTTP method: `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`.
 
 ```toml
@@ -1141,6 +1156,35 @@ Partitions by HTTP method: `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`.
 3. **`Rbac` After `JwtAuth`:** If both `"Rbac"` and `"JwtAuth"` (or `"JWT"`) are enabled, `"Rbac"` must appear after `"JwtAuth"` so JWT claims and mapped `UserRole`s are populated before role enforcement.
 4. **`Cache` After Security, Auth, RBAC, CORS & Compression (Recommended Before `ConcurrencyLimit`):** If `"Cache"` is enabled, it must appear **after** `"IpFilter"`, `"PathSanitizer"`, `"Decompression"`, `"MaxPayload"`, `"Inspection"`, `"Cors"`, `"JwtAuth"`, `"Rbac"`, `"RateLimiter:*"`, and `"Compression"`. This guarantees cache hits never bypass security/RBAC checks, prevents origin-specific CORS headers from leaking across cached entries, and stores responses uncompressed so `br`/`gzip`/plain clients share the same entry. Placing `"Cache"` **before** `"ConcurrencyLimit"` is recommended so L1 cache HITs do not consume backend concurrency permits while slow clients drain response bodies. `"Cache"` cannot be enabled on `service = "Idp"` or `service = "Admin"`.
 5. **Automatic `SecurityHeaders` Injection:** If omitted from `enabled`, Praeco automatically injects `SecurityHeaders` near the top of the stack so that all early rejection responses (401, 403, 429, 503) carry security headers.
+
+---
+
+### Available Layers Overview (`enabled`)
+
+All 20 middleware layer entries recognized in `[Server.Layers].enabled` (first entry = outermost layer, last entry = closest to the base service). Unknown names fail closed at startup / `SIGHUP`.
+
+| `enabled` Name (Aliases) | Configuration Section | Purpose |
+| :--- | :--- | :--- |
+| `"TraceId"` | *None* | Extracts incoming W3C `traceparent` / `x-trace-id` or generates a new trace ID and attaches it to the tracing span (must be first if enabled). |
+| `"Logger"` | *None* | Structured request/response tracing with client IP, method, URI, status, and mapped roles. |
+| `"Timing"` | *None* | Measures per-request processing duration and emits timing events via `tracing`. |
+| `"Counter"` | *None* | Atomic request counter with periodic request-count logging. |
+| `"AltSvc"` | *None* | Injects the `Alt-Svc` HTTP response header advertising HTTP/3 on the server's port. |
+| `"PathSanitizer"` (`"NormalizePath"`) | *None* | RFC 3986 path canonicalization; rejects directory traversal, null bytes, illegal percent-encodings, and semicolon matrix parameters (`400 Bad Request`). |
+| `"Compression"` | *None* | Negotiates `br` / `gzip` response compression (automatically skips native `application/grpc` responses to preserve HTTP/2 trailers; cooperates with `"Cache"` for lazy precompression). |
+| `"Inspection"` | [`[Server.AllowedPathes]`](#lightweight-waf--inspection-layer-serverallowedpathes) | Zero-allocation regex allow-list on `(method, path, query)` (`403 Forbidden` on mismatch). |
+| `"Rbac"` (`"RBAC"`) | [`[Server.rbac]`](#granular-path-level-rbac-serverrbac-rbac-layer) | Fail-closed method- and path-level Role-Based Access Control (`403 Forbidden` on unauthorized/unmatched requests). |
+| `"IpFilter"` | [`[Server.Layers.IpFilter]`](#serverlayersipfilter-cidr-allowlist--blocklist) | Bitwise IPv4/IPv6 CIDR `deny_cidrs` (first) and `allow_cidrs` filtering. |
+| `"Decompression"` | [`[Server.Layers.Decompression]`](#serverlayersdecompression) | Request body decompression with decompression-bomb byte limit (`413`). |
+| `"MaxPayload"` | [`[Server.Layers.MaxPayload]`](#serverlayersmaxpayload) | Request body byte-size cap (`413 Payload Too Large`). |
+| `"Delay"` | [`[Server.Layers.Delay]`](#serverlayersdelay) | Fixed artificial latency injection in microseconds (testing/simulation). |
+| `"Cors"` | [`[Server.Layers.Cors]`](#serverlayerscors) | CORS response headers and preflight handling (rejects wildcard `*` with `allow_credentials = true`). |
+| `"SecurityHeaders"` | [`[Server.Layers.SecurityHeaders]`](#serverlayerssecurityheaders) | Injects CSP, HSTS, `X-Content-Type-Options`, `X-Frame-Options`, and `Referrer-Policy` (auto-injected with safe defaults when omitted from `enabled`). |
+| `"JwtAuth"` (`"JWT"`) | [`[Server.Layers.JWT]`](#serverlayersjwt) | Ed25519 JWT signature, `iss`/`aud`/`jti`/`exp` verification, cookie fallback, logout revocation, and optional guest fallback. |
+| `"RateLimiter:Simple"` | [`[Server.Layers.RateLimiter]`](#serverlayersratelimiter-simple-fixed-window) | Fixed-window per-identity / per-IP / global rate limiter (`429`). |
+| `"RateLimiter:TokenBucket"` | [`[Server.Layers.TokenBucketRateLimiter]`](#serverlayerstokenbucketratelimiter) | Token-bucket rate limiter with burst capacity (`429`). |
+| `"Cache"` (`"cache"`) | [`[Server.Layers.Cache]`](#serverlayerscache-opt-in-w-tinylfu-response-cache--singleflight) *(alias `[Server.Layers.cache]`)* | Process-wide L1 W-TinyLFU + optional Dragonfly L2 response cache with `Singleflight` and declarative invalidations. |
+| `"ConcurrencyLimit"` | [`[Server.Layers.ConcurrencyLimit]`](#serverlayersconcurrencylimit) | Bounds concurrent in-flight requests with load-shedding or bounded queueing (`503`). |
 
 ---
 
@@ -1177,12 +1221,14 @@ Partitions by HTTP method: `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`.
 | `allow_credentials` | Boolean | Optional | `false` | Whether credentials (cookies, auth headers) are exposed to cross-origin callers. |
 
 #### `[Server.Layers.SecurityHeaders]`
-| Parameter | Data Type | Requirement | Default Value | Description |
+> When `"SecurityHeaders"` is **omitted** from `enabled` (and no `[Server.Layers.SecurityHeaders]` table is defined), Praeco auto-injects the layer with the defaults listed below. When `"SecurityHeaders"` is **explicitly listed** in `enabled`, `[Server.Layers.SecurityHeaders]` must be provided and the first four fields are **mandatory** (`referrer_policy` remains optional).
+
+| Parameter | Data Type | Requirement | Default Value *(Auto-Inject)* | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `content_security_policy` | String | Optional | `"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:"` | CSP header. For APIs, use `"default-src 'none'"`. |
-| `strict_transport_security` | String | Optional | `"max-age=63072000; includeSubDomains; preload"` | HSTS header enforcing HTTPS for 2 years. |
-| `x_content_type_options` | String | Optional | `"nosniff"` | Disables MIME sniffing. |
-| `x_frame_options` | String | Optional | `"DENY"` | Clickjacking protection: `"DENY"` or `"SAMEORIGIN"`. |
+| `content_security_policy` | String | **Mandatory** *(when table set)* | `"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:"` | CSP header. For APIs, use `"default-src 'none'"`. |
+| `strict_transport_security` | String | **Mandatory** *(when table set)* | `"max-age=63072000; includeSubDomains; preload"` | HSTS header enforcing HTTPS for 2 years. |
+| `x_content_type_options` | String | **Mandatory** *(when table set)* | `"nosniff"` | Disables MIME sniffing. |
+| `x_frame_options` | String | **Mandatory** *(when table set)* | `"DENY"` | Clickjacking protection: `"DENY"` or `"SAMEORIGIN"`. |
 | `referrer_policy` | String | Optional | `"strict-origin-when-cross-origin"` | Referrer policy header. |
 
 #### `[Server.Layers.JWT]`
@@ -1241,7 +1287,11 @@ trust_forwarded_headers = false
 ```
 
 #### `[Server.Layers.Cache]` (Opt-In W-TinyLFU Response Cache & Singleflight)
+This is the **per-server configuration half** paired with the global [`[cache]`](#process-wide-response-cache-cache) / [`[cache.l2]`](#optional-distributed-l2-cache-cachel2) tables: `[cache]` provides the shared L1 memory pool, optional L2 Dragonfly connection, default values, and hard size ceilings, while `[Server.Layers.Cache]` defines per-server namespaces, opt-in route rules, and mutation invalidations (and requires global `[cache].enabled = true`).
+
 Enables process-wide W-TinyLFU HTTP & gRPC response caching with cancellation-safe `Singleflight` request coalescing for requests matching `[Server.Layers.Cache.rules]`, as well as declarative cross-server cache invalidations under `[Server.Layers.Cache.invalidations]`. Unprefixed rules (`"/exact"`, `"/prefix*"`) match **only** `GET` and `HEAD`; `POST` RPC caching (JSON-over-POST, binary `application/grpc-web` requiring a valid `0x80` `grpc-status: 0` trailer, and native HTTP/2 Unary gRPC with `grpc-status: 0` trailer preservation) requires an **exact** `"POST /path"` rule (wildcards on `POST` rules are rejected at startup). Streaming requests/responses, `application/grpc-web-text`, and any gRPC response with `grpc-status != 0` bypass automatically. When `"Compression"` is also enabled, `CacheLayer` lazily caches precompressed `gzip`/`br` variants (`>= 64` bytes when smaller) so HITs avoid repeat compression.
+
+- **Distributed L2 (`[cache.l2]`) Integration:** When global `[cache.l2]` is active, rules with `l2 = true` (default for `scope = "public"`) look up L1 misses in Dragonfly/Redis (`HIT-L2`), backfill local L1 RAM capped by `[cache.l2].l1_max_ttl_seconds`, and write fresh `MISS` responses asynchronously to L2. For zero-trust isolation, `per_role` and `per_subject` rules default to `l2 = false` (L1 only) unless explicitly opted in with `l2 = true`. Declarative `[Server.Layers.Cache.invalidations]` automatically broadcast across all connected `praeco-rs` nodes via Dragonfly Pub/Sub.
 
 | Parameter | Data Type | Requirement | Default Value | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -1340,7 +1390,7 @@ The Praeco Relay Server operates as a standalone public TCP/SNI edge router.
 
 ## Complete Production Configuration Examples
 
-### Minimal High-Throughput REST Reverse Proxy (`Config.toml`)
+### Minimal High-Throughput REST Reverse Proxy
 
 ```toml
 tokio_threads = 16
@@ -1397,7 +1447,7 @@ max_retries = 2
 active_health_check_interval = 15
 ```
 
-### Zero-Trust Outbound Tunnel with mTLS, Dynamic Claims & gRPC (`conf.d/api.toml`)
+### Zero-Trust Outbound Tunnel with mTLS, Dynamic Claims & gRPC
 
 ```toml
 [[Server]]
@@ -1487,4 +1537,153 @@ ssl_client_key = "certs/proxy_to_backend.key"
 connect_timeout_seconds = 5
 request_timeout_seconds = 30
 idle_timeout_seconds = 90
+```
+
+### Multi-Node API Gateway with L1 + Dragonfly L2 Response Cache
+
+Requires building `praeco-rs` with `--features cache-l2-dragonfly`. Shows both configuration levels together: **global process-wide** `[cache]` + `[cache.l2]` at root level and **per-server** `[Server.Layers.Cache]` rules/invalidations, plus a local `Admin` listener exposing `.cache.l2` on `/status` and `praeco_cache_l2_*` on `/metrics`.
+
+```toml
+# ---------------------------------------------------------------------------
+# 1. Process-wide cache settings (root of Config.toml, shared across servers)
+# ---------------------------------------------------------------------------
+enable_opentelemetry = false
+pki_base_oid = "1.3.6.1.4.1.65111"
+
+[cache]
+enabled = true
+max_bytes = 268435456            # 256 MiB shared L1 W-TinyLFU RAM pool
+default_ttl_seconds = 60
+max_entry_bytes = 1048576        # 1 MiB hard upper limit per response body
+max_request_body_bytes = 65536   # 64 KiB hard limit for POST RPC body hashing
+respect_cache_control = true
+expose_cache_header = true       # Emits x-praeco-cache: HIT | HIT-L2 | MISS | COALESCED | BYPASS
+
+[cache.l2]
+enabled = true
+url = "rediss://dragonfly.internal:6379/0"
+password_file = "/run/secrets/dragonfly_pw"
+tls_ca_file = "/etc/praeco/dragonfly-ca.pem"
+tls_cert_file = "/etc/praeco/dragonfly-client.pem"
+tls_key_file = "/etc/praeco/dragonfly-client.key"
+key_prefix = "praeco_prod"
+read_timeout_ms = 10             # Fail-open L2 GET timeout
+write_timeout_ms = 50            # Async micro-batch SET timeout
+connect_timeout_ms = 500
+l1_max_ttl_seconds = 15          # Max local L1 TTL when backfilling HIT-L2 entries
+write_queue_capacity = 256
+max_write_queue_bytes = 33554432 # 32 MiB bounded async writer budget
+write_batch_size = 32
+write_batch_max_bytes = 524288   # 512 KiB batch flush threshold
+write_flush_ms = 3
+compress_min_bytes = 1024
+cb_failure_threshold = 5
+cb_open_seconds = 10
+
+# ---------------------------------------------------------------------------
+# 2. Per-server gateway activating "Cache" + rules + cross-node invalidations
+# ---------------------------------------------------------------------------
+[[Server]]
+name = "catalog_gateway"
+ip = "0.0.0.0"
+port = 443
+enabled = true
+protocol = "https"
+authentication = "OptionalJwt"
+service = "Router"
+graceful_shutdown_timeout_seconds = 15
+
+[Server.server_certs]
+ssl_certificate = "certs/fullchain.pem"
+ssl_certificate_key = "certs/privkey.pem"
+
+[Server.Layers]
+enabled = [
+    "TraceId",
+    "Logger",
+    "SecurityHeaders",
+    "PathSanitizer",
+    "JwtAuth",
+    "Rbac",
+    "Compression",
+    "Cache",
+    "ConcurrencyLimit",
+]
+
+[Server.Layers.JWT]
+jwt_public_keys = ["certs/idp_public.pem"]
+expected_issuer = "praeco-idp"
+expected_audience = "catalog-api"
+optional = true
+
+[Server.rbac]
+"GET /api/catalog/*" = ["*"]
+"POST /api/search" = ["*"]
+"POST /api/catalog/*" = ["Admin"]
+"GET /api/orders/*" = ["Admin", "Viewer"]
+"GET /api/inventory/*" = ["Admin", "Seller"]
+"PUT /api/inventory/*" = ["Admin", "Seller"]
+"DELETE /api/inventory/*" = ["Admin"]
+
+[Server.Layers.Cache]
+namespace = "catalog_api"
+
+# Public GET responses: stored in L1 + shared in Dragonfly L2 (default l2 = true for public)
+[Server.Layers.Cache.rules."/api/catalog/*"]
+ttl_seconds = 300
+scope = "public"
+vary_headers = ["accept-language"]
+
+# Exact POST JSON RPC rule with SHA-256 body hashing in L1 + L2
+[Server.Layers.Cache.rules."POST /api/search"]
+ttl_seconds = 60
+scope = "public"
+l2 = true
+
+# Per-role responses kept strictly in local L1 RAM (zero-trust default l2 = false)
+[Server.Layers.Cache.rules."GET /api/orders/*"]
+ttl_seconds = 30
+scope = "per_role"
+l2 = false
+
+# Per-role responses explicitly opted into shared Dragonfly L2 across Praeco nodes
+[Server.Layers.Cache.rules."GET /api/inventory/*"]
+ttl_seconds = 45
+scope = "per_role"
+namespace = "shared_inventory"
+l2 = true
+
+# Mutations invalidate local L1 immediately and broadcast to all nodes via Dragonfly Pub/Sub
+[Server.Layers.Cache.invalidations]
+"POST /api/catalog/*" = ["catalog_api"]
+"PUT /api/inventory/*" = ["shared_inventory"]
+"DELETE /api/inventory/*" = ["shared_inventory"]
+
+[Server.Layers.ConcurrencyLimit]
+max_concurrent_requests = 5000
+load_shed = true
+
+[Server.ReverseRoutes."/"]
+upstreams = ["http://127.0.0.1:8080", "http://127.0.0.1:8081"]
+backend_type = "rest"
+strategy = "RoundRobin"
+
+[Server.RouterParams]
+protocol = "http"
+authentication = "None"
+
+# ---------------------------------------------------------------------------
+# 3. Local Admin & Prometheus telemetry listener (read-only on loopback)
+# ---------------------------------------------------------------------------
+[[Server]]
+name = "admin_telemetry"
+ip = "127.0.0.1"
+port = 9090
+enabled = true
+protocol = "http"
+authentication = "None"
+service = "Admin"
+
+[Server.Layers]
+enabled = []
 ```
