@@ -20,6 +20,7 @@
 //! - [`connection_tracker`] – Global and per-IP connection limits.
 //! - [`error`] – The unified [`SrvError`] error type.
 //! - [`middleware`] – Tower layers (logging, Alt-Svc, JWT, routing, …).
+//! - [`registry`] – Named in-process service registry (`ServiceRegistry`) for hybrid `Config.toml` + Rust handlers.
 //! - [`runner`] – Transport listeners (HTTP/1.1, H2, H3/QUIC), health checks, and tunnel client.
 //! - [`stack`] – Service stack assembly, TLS configuration builders, and stream runners.
 //! - [`tls_conf`] – TLS acceptor construction for `rustls`.
@@ -50,6 +51,8 @@ pub mod connection_tracker;
 pub mod error;
 /// Tower middleware layers (logging, Alt-Svc header injection, routing, …).
 pub mod middleware;
+/// Named in-process service registry for hybrid `Config.toml` + embedded Rust handlers.
+pub mod registry;
 /// Transport listeners, active upstream health checks, and outbound relay tunnel runner.
 pub mod runner;
 /// Service stack assembly, TLS configuration builders, and stream runners.
@@ -61,6 +64,7 @@ pub mod tls_conf;
 pub mod web;
 pub use common::Claims;
 pub use error::SrvError;
+pub use registry::{RegisteredService, ServiceRegistry, ServiceRegistryError};
 pub use middleware::{
     CacheBypass, CacheLayer, CachedResponse, FlightAborted, SharedResponseCache, Singleflight,
     configure_global_response_cache, global_response_cache,
