@@ -81,13 +81,16 @@ pub use runner::{
 };
 pub use stack::{
     apply_layers, build_rustls_config, build_service_stack, build_service_stack_with_base,
-    build_tunnel_tls_connector, resolve_tunnel_peer, run_tunnel_over_stream,
-    run_tunnel_over_stream_with_drain_timeout,
+    build_service_stack_with_registry, build_tunnel_tls_connector, resolve_tunnel_peer,
+    run_tunnel_over_stream, run_tunnel_over_stream_with_drain_timeout,
     run_tunnel_over_stream_with_drain_timeout_and_base_oid, serve_http_connection,
     serve_tls_connection, serve_tls_connection_with_base_oid, wrap_serve_dir, wrap_tonic_routes,
 };
 #[cfg(feature = "cache-l2-dragonfly")]
-pub use stack::{build_service_stack_with_base_and_cache, build_service_stack_with_cache};
+pub use stack::{
+    build_service_stack_with_base_and_cache, build_service_stack_with_cache,
+    build_service_stack_with_registry_and_cache,
+};
 
 // ── Type Aliases ─────────────────────────────────────────────────────────────
 

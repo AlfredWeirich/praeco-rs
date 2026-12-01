@@ -374,10 +374,11 @@ fn derive_grpc_stream_policy(server_config: &ServerConfig) -> GrpcStreamPolicy {
 fn build_builtin_base_service(
     server_config: &Arc<ServerConfig>,
     static_name: &'static str,
+    registry: Option<&crate::ServiceRegistry>,
 ) -> Result<BoxedCloneService, SrvError> {
     match server_config.service {
         ServiceType::Echo => Ok(EchoService::new(static_name).boxed_clone_sync()),
-        ServiceType::Router => RouterService::new(server_config.clone())
+        ServiceType::Router => RouterService::new_with_registry(server_config.clone(), registry)
             .map_err(|e| SrvError::Other(e.to_string()))
             .map(|r| r.boxed_clone_sync()),
         ServiceType::Admin => Ok(AdminService::new(Some(server_config.clone())).boxed_clone_sync()),
@@ -421,11 +422,48 @@ fn build_builtin_base_service(
                 Ok(wrap_serve_dir(serve_dir))
             }
         }
-        ServiceType::Web => Err(SrvError::Other(format!(
-            "{}: Service 'Web' requires a ServiceRegistry (Step 3)",
-            server_config.name
-        ))),
+        ServiceType::Web => {
+            let handler_name = server_config.web_handler.as_deref().ok_or_else(|| {
+                SrvError::Other(format!(
+                    "{}: Service 'Web' requires 'web_handler'",
+                    server_config.name
+                ))
+            })?;
+            let reg = registry.ok_or_else(|| {
+                SrvError::Other(format!(
+                    "{}: Service 'Web' (handler '{}') requires a ServiceRegistry; use build_service_stack_with_registry",
+                    server_config.name, handler_name
+                ))
+            })?;
+            let entry = reg.get(handler_name).ok_or_else(|| {
+                SrvError::Other(format!(
+                    "{}: Web handler '{}' is not registered in ServiceRegistry",
+                    server_config.name, handler_name
+                ))
+            })?;
+            Ok(entry.cloned_service())
+        }
     }
+}
+
+fn build_service_stack_opt_registry(
+    server_config: &Arc<ServerConfig>,
+    registry: Option<&crate::ServiceRegistry>,
+    #[cfg(feature = "cache-l2-dragonfly")] custom_cache: Option<Arc<crate::SharedResponseCache>>,
+) -> Result<BoxedCloneService, SrvError> {
+    let static_name = server_config
+        .static_name
+        .ok_or_else(|| SrvError::Other(format!("{}: static_name missing", server_config.name)))?;
+
+    let base_service = build_builtin_base_service(server_config, static_name, registry)?;
+    let grpc_stream_policy = derive_grpc_stream_policy(server_config);
+    build_service_stack_internal(
+        server_config,
+        base_service,
+        grpc_stream_policy,
+        #[cfg(feature = "cache-l2-dragonfly")]
+        custom_cache,
+    )
 }
 
 /// Builds the complete `tower::Service` stack for a single server instance.
@@ -437,23 +475,43 @@ fn build_builtin_base_service(
 /// via [`apply_layers`], enforces RFC 3986 path canonicalization via [`PathSanitizerLayer`],
 /// and attaches OpenTelemetry request tracing and [`ServerMetrics`] telemetry.
 ///
+/// For `service = "Web"` or `Router` configs containing `backend_type = "web"` routes,
+/// use [`build_service_stack_with_registry`] instead.
+///
 /// # Errors
 ///
 /// Returns [`SrvError::Other`] if the configuration is not finalized (e.g. missing
-/// `compiled_allowed_pathes` or `static_name`) or if any middleware/service fails to
-/// initialize.
+/// `compiled_allowed_pathes` or `static_name`), if `service = "Web"` or a `"web"` route is
+/// used without a registry, or if any middleware/service fails to initialize.
 #[tracing::instrument(skip_all, fields(server = %server_config.name), err)]
 pub fn build_service_stack(server_config: &Arc<ServerConfig>) -> Result<BoxedCloneService, SrvError> {
-    let static_name = server_config
-        .static_name
-        .ok_or_else(|| SrvError::Other(format!("{}: static_name missing", server_config.name)))?;
-
-    let base_service = build_builtin_base_service(server_config, static_name)?;
-    let grpc_stream_policy = derive_grpc_stream_policy(server_config);
-    build_service_stack_internal(
+    build_service_stack_opt_registry(
         server_config,
-        base_service,
-        grpc_stream_policy,
+        None,
+        #[cfg(feature = "cache-l2-dragonfly")]
+        None,
+    )
+}
+
+/// Like [`build_service_stack`], resolving `service = "Web"` handlers and
+/// `backend_type = "web"` routes from the supplied [`ServiceRegistry`](crate::ServiceRegistry).
+///
+/// Registry lookups happen strictly once during stack assembly so request handling
+/// pays zero registry-lookup overhead.
+///
+/// # Errors
+///
+/// Returns [`SrvError::Other`] if the configuration is not finalized, a referenced
+/// handler is missing from `registry` (fail-closed), or any middleware/service fails
+/// to initialize.
+#[tracing::instrument(skip_all, fields(server = %server_config.name), err)]
+pub fn build_service_stack_with_registry(
+    server_config: &Arc<ServerConfig>,
+    registry: &crate::ServiceRegistry,
+) -> Result<BoxedCloneService, SrvError> {
+    build_service_stack_opt_registry(
+        server_config,
+        Some(registry),
         #[cfg(feature = "cache-l2-dragonfly")]
         None,
     )
@@ -471,18 +529,24 @@ pub fn build_service_stack_with_cache(
     server_config: &Arc<ServerConfig>,
     custom_cache: Arc<crate::SharedResponseCache>,
 ) -> Result<BoxedCloneService, SrvError> {
-    let static_name = server_config
-        .static_name
-        .ok_or_else(|| SrvError::Other(format!("{}: static_name missing", server_config.name)))?;
+    build_service_stack_opt_registry(server_config, None, Some(custom_cache))
+}
 
-    let base_service = build_builtin_base_service(server_config, static_name)?;
-    let grpc_stream_policy = derive_grpc_stream_policy(server_config);
-    build_service_stack_internal(
-        server_config,
-        base_service,
-        grpc_stream_policy,
-        Some(custom_cache),
-    )
+/// Like [`build_service_stack_with_registry`], but binds every configured `Cache` layer
+/// in the stack to `custom_cache` instead of the process-wide singleton.
+///
+/// # Errors
+///
+/// Returns [`SrvError::Other`] if the configuration is not finalized, a referenced
+/// handler is missing from `registry`, or any middleware/service fails to initialize.
+#[cfg(feature = "cache-l2-dragonfly")]
+#[tracing::instrument(skip_all, fields(server = %server_config.name), err)]
+pub fn build_service_stack_with_registry_and_cache(
+    server_config: &Arc<ServerConfig>,
+    registry: &crate::ServiceRegistry,
+    custom_cache: Arc<crate::SharedResponseCache>,
+) -> Result<BoxedCloneService, SrvError> {
+    build_service_stack_opt_registry(server_config, Some(registry), Some(custom_cache))
 }
 
 /// Applies the configured middleware layers to the base service.

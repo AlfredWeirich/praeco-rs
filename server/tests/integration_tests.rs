@@ -3069,3 +3069,453 @@ async fn test_full_stack_l2_duplex_compression_http1_http2_grpc_and_grpc_web()
     cancel.cancel();
     Ok(())
 }
+
+/// Verifies Step 3 (`ServiceType::Web` + `build_service_stack_with_registry`):
+/// - `build_service_stack` (without registry) fails closed when `service = "Web"`.
+/// - Inherited WAF (`AllowedPathes`) & `Rbac` rules derived from `WebRouter` protect
+///   the handler without repeating them in `Config.toml`.
+/// - Typed extractors (`Path<u64>`, `Query<T>`, `Json<T>`, `UserRoles`, `TraceId`) work
+///   end-to-end inside `build_service_stack_with_registry`.
+#[cfg(feature = "web")]
+#[tokio::test]
+async fn test_service_type_web_inherits_waf_and_rbac_and_extracts_typed_inputs()
+-> Result<(), Box<dyn std::error::Error>> {
+    use praeco_rs::configuration::{RoleVec, UserRole};
+    use praeco_rs::web::{Json, Path, Query, TraceId, UserRoles, WebRouter};
+    use praeco_rs::{ServiceRegistry, build_service_stack_with_registry};
+    use serde::{Deserialize, Serialize};
+    use tower::ServiceExt;
+
+    #[derive(Deserialize)]
+    struct CurrencyQuery {
+        currency: String,
+    }
+
+    #[derive(Deserialize)]
+    struct CreateOrderReq {
+        item: String,
+        qty: u32,
+    }
+
+    #[derive(Serialize)]
+    struct OrderResp {
+        id: u64,
+        currency: String,
+        viewer: bool,
+        trace_id: Option<String>,
+    }
+
+    ensure_crypto_provider();
+
+    let web_router = WebRouter::new()
+        .get_with_waf_and_roles(
+            "/orders/{id}",
+            "/orders/*",
+            r"^/orders/[0-9]+(?:\?currency=(?:EUR|USD))?$",
+            &["Admin", "Viewer"],
+            |Path(id): Path<u64>,
+             Query(q): Query<CurrencyQuery>,
+             roles: UserRoles,
+             TraceId(trace_id): TraceId| async move {
+                (
+                    StatusCode::OK,
+                    Json(OrderResp {
+                        id,
+                        currency: q.currency,
+                        viewer: roles.has_role("Viewer"),
+                        trace_id,
+                    }),
+                )
+            },
+        )?
+        .post_with_roles(
+            "/orders",
+            &["Admin"],
+            |TraceId(trace_id): TraceId, Json(payload): Json<CreateOrderReq>| async move {
+                (
+                    StatusCode::CREATED,
+                    Json(serde_json::json!({
+                        "created": payload.item,
+                        "qty": payload.qty,
+                        "trace_id": trace_id,
+                    })),
+                )
+            },
+        )?;
+
+    let mut registry = ServiceRegistry::new();
+    registry.register_web("orders_web", web_router)?;
+
+    let toml_cfg = r#"
+        [[Server]]
+        name = "web_orders_service"
+        ip = "127.0.0.1"
+        port = 18090
+        protocol = "http"
+        authentication = "None"
+        service = "Web"
+        web_handler = "orders_web"
+        enabled = true
+
+        [Server.Layers]
+        enabled = ["TraceId", "PathSanitizer", "Inspection", "Rbac"]
+    "#;
+
+    let mut loaded: Config = toml::from_str(toml_cfg)?;
+    for s in loaded.servers.iter_mut() {
+        s.finalize_with_registry(Some(&registry))?;
+    }
+    let srv = Arc::new(
+        loaded
+            .servers
+            .into_iter()
+            .next()
+            .expect("one [[Server]] expected"),
+    );
+
+    // Fail-closed: `build_service_stack` without registry must reject `service = "Web"`
+    let missing_reg_err = build_service_stack(&srv)
+        .err()
+        .expect("build_service_stack without registry must reject service = \"Web\"");
+    assert!(missing_reg_err.to_string().contains("ServiceRegistry"));
+
+    let stack = build_service_stack_with_registry(&srv, &registry)?;
+
+    // 1. Authorized Viewer GET with valid query hits handler and extracts all typed inputs
+    let mut viewer_roles = RoleVec::<6>::new();
+    viewer_roles.push(UserRole("Viewer".to_string()));
+    let viewer_roles = Arc::new(viewer_roles);
+
+    let mut req_ok = Request::builder()
+        .method(Method::GET)
+        .uri("/orders/42?currency=EUR")
+        .body(Empty::<Bytes>::new().map_err(SrvError::from).boxed())?;
+    req_ok.extensions_mut().insert(Arc::clone(&viewer_roles));
+    let resp_ok = stack.clone().oneshot(req_ok).await?;
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+    let ok_json: serde_json::Value =
+        serde_json::from_slice(&resp_ok.into_body().collect().await?.to_bytes())?;
+    assert_eq!(ok_json["id"], 42);
+    assert_eq!(ok_json["currency"], "EUR");
+    assert_eq!(ok_json["viewer"], true);
+    assert!(
+        ok_json["trace_id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("00-"))
+    );
+
+    // 2. Viewer POST /orders rejected 403 Forbidden by inherited Rbac rule (`Admin` required)
+    let mut req_viewer_post = Request::builder()
+        .method(Method::POST)
+        .uri("/orders")
+        .body(
+            Full::new(Bytes::from_static(br#"{"item":"book","qty":2}"#))
+                .map_err(SrvError::from)
+                .boxed(),
+        )?;
+    req_viewer_post.extensions_mut().insert(viewer_roles);
+    let resp_viewer_post = stack.clone().oneshot(req_viewer_post).await?;
+    assert_eq!(resp_viewer_post.status(), StatusCode::FORBIDDEN);
+
+    // 3. Admin POST /orders succeeds (201 Created)
+    let mut admin_roles = RoleVec::<6>::new();
+    admin_roles.push(UserRole("Admin".to_string()));
+    let admin_roles = Arc::new(admin_roles);
+
+    let mut req_admin_post = Request::builder()
+        .method(Method::POST)
+        .uri("/orders")
+        .body(
+            Full::new(Bytes::from_static(br#"{"item":"book","qty":2}"#))
+                .map_err(SrvError::from)
+                .boxed(),
+        )?;
+    req_admin_post
+        .extensions_mut()
+        .insert(Arc::clone(&admin_roles));
+    let resp_admin_post = stack.clone().oneshot(req_admin_post).await?;
+    assert_eq!(resp_admin_post.status(), StatusCode::CREATED);
+    let post_json: serde_json::Value =
+        serde_json::from_slice(&resp_admin_post.into_body().collect().await?.to_bytes())?;
+    assert_eq!(post_json["created"], "book");
+    assert_eq!(post_json["qty"], 2);
+
+    // 4. Disallowed query param & unlisted path blocked 403 Forbidden by inherited Inspection WAF
+    let mut req_bad_query = Request::builder()
+        .method(Method::GET)
+        .uri("/orders/42?currency=CHF")
+        .body(Empty::<Bytes>::new().map_err(SrvError::from).boxed())?;
+    req_bad_query
+        .extensions_mut()
+        .insert(Arc::clone(&admin_roles));
+    assert_eq!(
+        stack.clone().oneshot(req_bad_query).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let mut req_unlisted = Request::builder()
+        .method(Method::GET)
+        .uri("/unlisted")
+        .body(Empty::<Bytes>::new().map_err(SrvError::from).boxed())?;
+    req_unlisted.extensions_mut().insert(admin_roles);
+    assert_eq!(
+        stack.oneshot(req_unlisted).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    Ok(())
+}
+
+/// Verifies Step 3 (`RouterService` + `backend_type = "web"` Strangler-Fig routing):
+/// - Longest-prefix dispatch routes `/api/orders/*` and bare `/api/orders` to `"new_orders"`
+///   in-process (0 upstream network hits) while `/api/*` falls through to legacy `rest` upstream.
+/// - `strip_prefix = true` rewrites `/api/v2/catalog/sku-9?fmt=compact` -> `/sku-9?fmt=compact`
+///   and bare `/api/v2/catalog` -> `/` before invoking the `WebRouter`.
+/// - All Praeco `Extensions` (`Claims`, `SanCertExtension`, `UserRoles`, `TraceId`) and
+///   original headers (`Authorization`) survive into the in-process handler.
+#[cfg(feature = "web")]
+#[tokio::test]
+async fn test_router_strangler_fig_web_backend_longest_prefix_strip_prefix_and_extensions()
+-> Result<(), Box<dyn std::error::Error>> {
+    use praeco_rs::configuration::{RoleVec, UserRole};
+    use praeco_rs::web::{
+        ClientSan, FromRequestParts as _, Json, JwtClaims, Path, Query, TraceId, UserRoles,
+        WebRouter,
+    };
+    use praeco_rs::{Claims, SanCertExtension, ServiceRegistry, build_service_stack_with_registry};
+    use serde::Deserialize;
+    use tower::ServiceExt;
+
+    #[derive(Deserialize)]
+    struct FmtQuery {
+        fmt: Option<String>,
+    }
+
+    ensure_crypto_provider();
+
+    let upstream_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let upstream_hits_ref = Arc::clone(&upstream_hits);
+    let (legacy_addr, cancel_legacy) = spawn_mock_http_backend(move |_n, path| {
+        let hit = upstream_hits_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        (
+            StatusCode::OK,
+            format!(r#"{{"source":"legacy","path":"{path}","hits":{hit}}}"#),
+        )
+    })
+    .await?;
+
+    let new_orders = WebRouter::new()
+        .get("/api/orders", |TraceId(tid): TraceId| async move {
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({"handler": "new_orders_root", "trace_id": tid})),
+            )
+        })?
+        .get("/api/orders/{id}", |Path(id): Path<u64>| async move {
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({"handler": "new_orders", "id": id})),
+            )
+        })?;
+
+    let catalog_v2 = WebRouter::new()
+        .get("/", || async {
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({"handler": "catalog_root"})),
+            )
+        })?
+        .get(
+            "/{sku}",
+            |req: Request<SrvBody>| async move {
+                // Verify original headers and Praeco Extensions were NOT stripped by proxy header sanitization
+                let auth = req
+                    .headers()
+                    .get(hyper::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let Path(sku) = Path::<String>::from_request_parts(&req)
+                    .unwrap_or(Path(String::new()));
+                let Query(q) = Query::<FmtQuery>::from_request_parts(&req)
+                    .unwrap_or(Query(FmtQuery { fmt: None }));
+                let JwtClaims(claims) = JwtClaims::from_request_parts(&req)
+                    .unwrap_or_default();
+                let ClientSan(san) = ClientSan::from_request_parts(&req)
+                    .unwrap_or_default();
+                let roles = UserRoles::from_request_parts(&req)
+                    .unwrap_or_default();
+                let TraceId(trace_id) = TraceId::from_request_parts(&req)
+                    .unwrap_or(TraceId(None));
+
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "handler": "catalog_sku",
+                        "sku": sku,
+                        "fmt": q.fmt,
+                        "auth": auth,
+                        "sub": claims.map(|c| c.sub),
+                        "san": san,
+                        "is_admin": roles.has_role("Admin"),
+                        "trace_id": trace_id,
+                    })),
+                )
+            },
+        )?;
+
+    let mut registry = ServiceRegistry::new();
+    registry.register_web("new_orders", new_orders)?;
+    registry.register_web("catalog_v2", catalog_v2)?;
+
+    let toml_cfg = format!(
+        r#"
+        [[Server]]
+        name = "strangler_portal"
+        ip = "127.0.0.1"
+        port = 18091
+        protocol = "http"
+        authentication = "None"
+        service = "Router"
+        enabled = true
+
+        [Server.Layers]
+        enabled = ["TraceId", "PathSanitizer", "Rbac"]
+
+        [Server.rbac]
+        "GET /api/*" = ["Admin", "Viewer"]
+
+        [Server.ReverseRoutes."/api/orders/"]
+        backend_type = "web"
+        handler = "new_orders"
+        strip_prefix = false
+
+        [Server.ReverseRoutes."/api/v2/catalog/"]
+        backend_type = "web"
+        handler = "catalog_v2"
+        strip_prefix = true
+
+        [Server.ReverseRoutes."/api/"]
+        backend_type = "rest"
+        upstreams = ["http://{legacy_addr}"]
+
+        [Server.RouterParams]
+        protocol = "http"
+        authentication = "None"
+        "#
+    );
+
+    let mut loaded: Config = toml::from_str(&toml_cfg)?;
+    for s in loaded.servers.iter_mut() {
+        s.finalize_with_registry(Some(&registry))?;
+    }
+    let srv = Arc::new(
+        loaded
+            .servers
+            .into_iter()
+            .next()
+            .expect("one [[Server]] expected"),
+    );
+
+    let stack = build_service_stack_with_registry(&srv, &registry)?;
+
+    let mut roles = RoleVec::<6>::new();
+    roles.push(UserRole("Admin".to_string()));
+    let roles = Arc::new(roles);
+
+    let attach_ctx = |req: &mut Request<SrvBody>| {
+        req.extensions_mut().insert(Arc::clone(&roles));
+        req.extensions_mut()
+            .insert(SanCertExtension::from("svc-client.example"));
+        req.extensions_mut().insert(Claims {
+            sub: "user-42".to_string(),
+            iss: "praeco-idp".to_string(),
+            aud: Some("portal".to_string()),
+            exp: usize::MAX,
+            oids: vec!["1".to_string()],
+            jti: None,
+        });
+    };
+
+    // 1a. `/api/orders/77` -> "new_orders" (0 legacy hits)
+    let mut r_order = Request::builder()
+        .method(Method::GET)
+        .uri("/api/orders/77")
+        .body(Empty::<Bytes>::new().map_err(SrvError::from).boxed())?;
+    attach_ctx(&mut r_order);
+    let resp_order = stack.clone().oneshot(r_order).await?;
+    assert_eq!(resp_order.status(), StatusCode::OK);
+    let json_order: serde_json::Value =
+        serde_json::from_slice(&resp_order.into_body().collect().await?.to_bytes())?;
+    assert_eq!(json_order["handler"], "new_orders");
+    assert_eq!(json_order["id"], 77);
+    assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 1b. Bare `/api/orders` (without trailing slash) also hits "new_orders", NOT `/api/`
+    let mut r_orders_root = Request::builder()
+        .method(Method::GET)
+        .uri("/api/orders")
+        .body(Empty::<Bytes>::new().map_err(SrvError::from).boxed())?;
+    attach_ctx(&mut r_orders_root);
+    let resp_orders_root = stack.clone().oneshot(r_orders_root).await?;
+    assert_eq!(resp_orders_root.status(), StatusCode::OK);
+    let json_orders_root: serde_json::Value =
+        serde_json::from_slice(&resp_orders_root.into_body().collect().await?.to_bytes())?;
+    assert_eq!(json_orders_root["handler"], "new_orders_root");
+    assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 2a. `/api/v2/catalog/sku-9?fmt=compact` (strip_prefix=true) -> `/sku-9?fmt=compact` + preserves Auth + Extensions
+    let mut r_cat_sku = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v2/catalog/sku-9?fmt=compact")
+        .header(hyper::header::AUTHORIZATION, "Bearer secret-jwt")
+        .body(Empty::<Bytes>::new().map_err(SrvError::from).boxed())?;
+    attach_ctx(&mut r_cat_sku);
+    let resp_cat_sku = stack.clone().oneshot(r_cat_sku).await?;
+    assert_eq!(resp_cat_sku.status(), StatusCode::OK);
+    let json_sku: serde_json::Value =
+        serde_json::from_slice(&resp_cat_sku.into_body().collect().await?.to_bytes())?;
+    assert_eq!(json_sku["handler"], "catalog_sku");
+    assert_eq!(json_sku["sku"], "sku-9");
+    assert_eq!(json_sku["fmt"], "compact");
+    assert_eq!(json_sku["auth"], "Bearer secret-jwt");
+    assert_eq!(json_sku["sub"], "user-42");
+    assert_eq!(json_sku["san"], "svc-client.example");
+    assert_eq!(json_sku["is_admin"], true);
+    assert!(
+        json_sku["trace_id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("00-"))
+    );
+    assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 2b. Bare `/api/v2/catalog` (strip_prefix=true) -> `/`
+    let mut r_cat_root = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v2/catalog")
+        .body(Empty::<Bytes>::new().map_err(SrvError::from).boxed())?;
+    attach_ctx(&mut r_cat_root);
+    let resp_cat_root = stack.clone().oneshot(r_cat_root).await?;
+    assert_eq!(resp_cat_root.status(), StatusCode::OK);
+    let json_cat_root: serde_json::Value =
+        serde_json::from_slice(&resp_cat_root.into_body().collect().await?.to_bytes())?;
+    assert_eq!(json_cat_root["handler"], "catalog_root");
+    assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 3. `/api/users/5` falls through to legacy `rest` upstream (1 hit)
+    let mut r_legacy = Request::builder()
+        .method(Method::GET)
+        .uri("/api/users/5")
+        .body(Empty::<Bytes>::new().map_err(SrvError::from).boxed())?;
+    attach_ctx(&mut r_legacy);
+    let resp_legacy = stack.oneshot(r_legacy).await?;
+    assert_eq!(resp_legacy.status(), StatusCode::OK);
+    let json_legacy: serde_json::Value =
+        serde_json::from_slice(&resp_legacy.into_body().collect().await?.to_bytes())?;
+    assert_eq!(json_legacy["source"], "legacy");
+    assert_eq!(json_legacy["path"], "/users/5");
+    assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    cancel_legacy.cancel();
+    Ok(())
+}
