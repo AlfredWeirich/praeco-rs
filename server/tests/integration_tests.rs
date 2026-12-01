@@ -3519,3 +3519,578 @@ async fn test_router_strangler_fig_web_backend_longest_prefix_strip_prefix_and_e
     cancel_legacy.cancel();
     Ok(())
 }
+
+#[cfg(feature = "web")]
+struct Step4ScopedTempDir(std::path::PathBuf);
+
+#[cfg(feature = "web")]
+impl Step4ScopedTempDir {
+    fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp test directory");
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    fn toml_path(&self, rel: &str) -> String {
+        self.0.join(rel).to_string_lossy().replace('\\', "\\\\")
+    }
+}
+
+#[cfg(feature = "web")]
+impl Drop for Step4ScopedTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Verifies Step 4 / T-04: A single `Router` stack combines all 6 backend types on one server:
+/// `/` (`static_files` + `spa_fallback`), `/old-orders` (`redirect`), `/stub/version` (`mock`),
+/// `/api/orders/` (`web`), `/api/` (`rest` mock upstream), and `/_admin` (`admin` protected by RBAC).
+#[cfg(feature = "web")]
+#[tokio::test]
+async fn test_unified_hybrid_router_combines_all_six_backend_types()
+-> Result<(), Box<dyn std::error::Error>> {
+    use praeco_rs::configuration::{RoleVec, UserRole};
+    use praeco_rs::web::{Json, Path, TraceId, WebRouter};
+    use praeco_rs::{ServiceRegistry, build_service_stack_with_registry};
+    use tower::ServiceExt;
+
+    ensure_crypto_provider();
+
+    let tmp = Step4ScopedTempDir::new("praeco_it_t04");
+    let dist_dir = tmp.path().join("dist");
+    std::fs::create_dir_all(&dist_dir)?;
+    std::fs::write(dist_dir.join("index.html"), b"<html><body>Hybrid Portal</body></html>")?;
+    let dist_str = tmp.toml_path("dist");
+
+    let upstream_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let upstream_hits_ref = Arc::clone(&upstream_hits);
+    let (legacy_addr, cancel_legacy) = spawn_mock_http_backend(move |_n, path| {
+        let hit = upstream_hits_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        (
+            StatusCode::OK,
+            format!(r#"{{"source":"legacy","path":"{path}","hits":{hit}}}"#),
+        )
+    })
+    .await?;
+
+    let new_orders = WebRouter::new().get(
+        "/api/orders/{id}",
+        |Path(id): Path<u64>, TraceId(trace_id): TraceId| async move {
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "source": "rust_web",
+                    "order_id": id,
+                    "trace_id": trace_id,
+                })),
+            )
+        },
+    )?;
+
+    let mut registry = ServiceRegistry::new();
+    registry.register_web("new_orders", new_orders)?;
+
+    let toml_cfg = format!(
+        r#"
+        [[Server]]
+        name = "unified_hybrid_portal"
+        ip = "127.0.0.1"
+        port = 18092
+        protocol = "http"
+        authentication = "None"
+        service = "Router"
+        enabled = true
+
+        [Server.Layers]
+        enabled = ["TraceId", "PathSanitizer", "Rbac", "Compression"]
+
+        [Server.rbac]
+        "GET /*" = ["*"]
+        "GET /_admin/*" = ["Admin"]
+
+        [Server.ReverseRoutes."/"]
+        backend_type = "static_files"
+        root_dir = "{dist_str}"
+        spa_fallback = true
+
+        [Server.ReverseRoutes."/old-orders"]
+        backend_type = "redirect"
+        redirect_target = "/orders"
+        redirect_status = 301
+
+        [Server.ReverseRoutes."/stub/version"]
+        backend_type = "mock"
+        mock_status = 200
+        mock_content_type = "application/json"
+        mock_body = '{{"version":"2.0"}}'
+
+        [Server.ReverseRoutes."/api/orders/"]
+        backend_type = "web"
+        handler = "new_orders"
+        strip_prefix = false
+
+        [Server.ReverseRoutes."/api/"]
+        backend_type = "rest"
+        upstreams = ["http://{legacy_addr}"]
+
+        [Server.ReverseRoutes."/_admin"]
+        backend_type = "admin"
+
+        [Server.RouterParams]
+        protocol = "http"
+        authentication = "None"
+        "#
+    );
+
+    let mut loaded: Config = toml::from_str(&toml_cfg)?;
+    for srv in loaded.servers.iter_mut() {
+        srv.finalize_with_registry(Some(&registry))?;
+    }
+    let srv_cfg = Arc::new(
+        loaded
+            .servers
+            .into_iter()
+            .next()
+            .expect("one [[Server]] expected"),
+    );
+
+    let stack = build_service_stack_with_registry(&srv_cfg, &registry)?;
+
+    // 1. SPA root and unknown client-side route (/orders) served from static_files
+    for path in ["/", "/orders"] {
+        let resp = stack
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(path)
+                    .body(Empty::<Bytes>::new().map_err(SrvError::from).boxed())?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK, "GET {path}");
+        let body = resp.into_body().collect().await?.to_bytes();
+        assert_eq!(&body[..], b"<html><body>Hybrid Portal</body></html>");
+    }
+
+    // 2. Edge redirect 301 /old-orders -> /orders
+    let r_redir = stack
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/old-orders")
+                .body(Empty::<Bytes>::new().map_err(SrvError::from).boxed())?,
+        )
+        .await?;
+    assert_eq!(r_redir.status(), StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(
+        r_redir
+            .headers()
+            .get(hyper::header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/orders")
+    );
+
+    // 3. Static mock JSON response
+    let r_mock = stack
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/stub/version")
+                .body(Empty::<Bytes>::new().map_err(SrvError::from).boxed())?,
+        )
+        .await?;
+    assert_eq!(r_mock.status(), StatusCode::OK);
+    assert_eq!(
+        &r_mock.into_body().collect().await?.to_bytes()[..],
+        br#"{"version":"2.0"}"#
+    );
+
+    // 4. Strangler-Fig WebRouter (/api/orders/42) -> 0 upstream hits
+    let r_web = stack
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/orders/42")
+                .body(Empty::<Bytes>::new().map_err(SrvError::from).boxed())?,
+        )
+        .await?;
+    assert_eq!(r_web.status(), StatusCode::OK);
+    let json_web: serde_json::Value =
+        serde_json::from_slice(&r_web.into_body().collect().await?.to_bytes())?;
+    assert_eq!(json_web["source"], "rust_web");
+    assert_eq!(json_web["order_id"], 42);
+    assert!(
+        json_web["trace_id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("00-"))
+    );
+    assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 5. Legacy REST upstream (/api/users/7) -> 1 upstream hit
+    let r_rest = stack
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/users/7")
+                .body(Empty::<Bytes>::new().map_err(SrvError::from).boxed())?,
+        )
+        .await?;
+    assert_eq!(r_rest.status(), StatusCode::OK);
+    let json_rest: serde_json::Value =
+        serde_json::from_slice(&r_rest.into_body().collect().await?.to_bytes())?;
+    assert_eq!(json_rest["source"], "legacy");
+    assert_eq!(json_rest["path"], "/users/7");
+    assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // 6. Admin /_admin/status protected fail-closed by RBAC (403 anonymous, 200 for Admin)
+    let r_admin_denied = stack
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/_admin/status")
+                .body(Empty::<Bytes>::new().map_err(SrvError::from).boxed())?,
+        )
+        .await?;
+    assert_eq!(r_admin_denied.status(), StatusCode::FORBIDDEN);
+
+    let mut admin_roles = RoleVec::<6>::new();
+    admin_roles.push(UserRole("Admin".to_string()));
+    let mut req_admin = Request::builder()
+        .method(Method::GET)
+        .uri("/_admin/status")
+        .body(Empty::<Bytes>::new().map_err(SrvError::from).boxed())?;
+    req_admin.extensions_mut().insert(Arc::new(admin_roles));
+    let r_admin_ok = stack.oneshot(req_admin).await?;
+    assert_eq!(r_admin_ok.status(), StatusCode::OK);
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&r_admin_ok.into_body().collect().await?.to_bytes())?;
+    assert!(status_json["servers"].is_array());
+
+    cancel_legacy.cancel();
+    Ok(())
+}
+
+/// Verifies Step 4 / T-05 (L1 + L2 Cache & Compression in front of `backend_type = "web"` and
+/// `backend_type = "static_files"` over real HTTP/1.1 + HTTP/2 `tokio::io::duplex` streams):
+/// - `GET /api/orders/42` on Node A (`gzip`) caches (`MISS` -> L2 precompressed), then Node B (`br`)
+///   answers `HIT-L2` without calling the Rust `WebRouter` handler.
+/// - `POST /api/orders/create` triggers declarative `[Server.Layers.Cache.invalidations]` across L1+L2,
+///   so subsequent `GET /api/orders/42` hits the Rust handler again (`MISS`).
+/// - `GET /assets/bundle.js` (`static_files`) is served via `Compression` + L1/L2 (`MISS` on Node A
+///   `gzip` -> `HIT-L2` on Node B `br`) with identical decompressed asset bytes.
+#[cfg(all(feature = "web", feature = "cache-l2-dragonfly"))]
+#[tokio::test]
+async fn test_l1_l2_cache_and_compression_in_front_of_web_and_static_files_over_duplex()
+-> Result<(), Box<dyn std::error::Error>> {
+    use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder};
+    use praeco_rs::web::{Json, Path, WebRouter};
+    use praeco_rs::{
+        BoxedCloneService, ServiceRegistry, SharedResponseCache,
+        build_service_stack_with_registry_and_cache,
+        configuration::GlobalCacheConfig,
+        middleware::{InMemoryL2Cluster, L2CacheBackend},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt;
+
+    ensure_crypto_provider();
+
+    let tmp = Step4ScopedTempDir::new("praeco_it_t05");
+    let assets_dir = tmp.path().join("assets");
+    std::fs::create_dir_all(&assets_dir)?;
+    let bundle_text = format!(
+        "export const PRAECO_PORTAL_BUNDLE = {};\n",
+        serde_json::to_string(&vec!["asset-chunk-payload"; 48])?
+    );
+    let expected_bundle_bytes = Bytes::from(bundle_text.into_bytes());
+    std::fs::write(assets_dir.join("bundle.js"), &expected_bundle_bytes)?;
+    let assets_str = tmp.toml_path("assets");
+
+    let cluster = InMemoryL2Cluster::new();
+    let mut global_cfg = GlobalCacheConfig::default();
+    global_cfg.enabled = true;
+    global_cfg.max_bytes = 4 * 1024 * 1024;
+    global_cfg.default_ttl_seconds = 60;
+    global_cfg.max_entry_bytes = 1024 * 1024;
+    global_cfg.max_request_body_bytes = 64 * 1024;
+    global_cfg.respect_cache_control = true;
+    global_cfg.expose_cache_header = true;
+
+    let node_a_handle = Arc::new(std::sync::OnceLock::new());
+    let cluster_a = Arc::clone(&cluster);
+    let handle_a_ref = Arc::clone(&node_a_handle);
+    let cache_a = SharedResponseCache::new_with_l2_factory(global_cfg.clone(), move |on_inv| {
+        let backend = cluster_a.connect_node(
+            "hybrid_l2",
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_millis(200),
+            64,
+            4 * 1024 * 1024,
+            on_inv,
+        );
+        let _ = handle_a_ref.set(Arc::clone(&backend));
+        backend as Arc<dyn L2CacheBackend>
+    });
+
+    let cache_b = SharedResponseCache::new_with_l2_factory(global_cfg, move |on_inv| {
+        cluster.connect_node(
+            "hybrid_l2",
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_millis(200),
+            64,
+            4 * 1024 * 1024,
+            on_inv,
+        ) as Arc<dyn L2CacheBackend>
+    });
+    let node_a = node_a_handle.get().expect("node A handle captured");
+
+    let web_hits = Arc::new(AtomicUsize::new(0));
+    let expected_order_items = vec!["hybrid-cached-order-line"; 48];
+    let make_registry = |hits: Arc<AtomicUsize>, items: Vec<&'static str>| -> anyhow::Result<ServiceRegistry> {
+        let hits_get = Arc::clone(&hits);
+        let items_get = items;
+        let web_router = WebRouter::new()
+            .get("/api/orders/{id}", move |Path(id): Path<u64>| {
+                let hit = hits_get.fetch_add(1, Ordering::SeqCst) + 1;
+                let items_val = items_get.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "order_id": id,
+                            "handler_hit": hit,
+                            "lines": items_val,
+                        })),
+                    )
+                }
+            })?
+            .post("/api/orders/create", || async {
+                (StatusCode::CREATED, Json(serde_json::json!({"created": true})))
+            })?;
+        let mut reg = ServiceRegistry::new();
+        reg.register_web("orders_api", web_router)?;
+        Ok(reg)
+    };
+
+    let reg_a = make_registry(Arc::clone(&web_hits), expected_order_items.clone())?;
+    let reg_b = make_registry(Arc::clone(&web_hits), expected_order_items)?;
+
+    let make_cfg = |name: &str, reg: &ServiceRegistry| -> Result<Arc<ServerConfig>, Box<dyn std::error::Error>> {
+        let toml_cfg = format!(
+            r#"
+            [[Server]]
+            name = "{name}"
+            ip = "127.0.0.1"
+            port = 18093
+            protocol = "http"
+            service = "Router"
+            authentication = "None"
+
+            [Server.Layers]
+            enabled = ["TraceId", "PathSanitizer", "Compression", "Cache"]
+
+            [Server.Layers.Cache]
+            namespace = "hybrid_l2_ns"
+
+            [Server.Layers.Cache.rules."GET /api/orders/*"]
+            ttl_seconds = 60
+            scope = "public"
+            expose_cache_header = true
+
+            [Server.Layers.Cache.rules."GET /assets/*"]
+            ttl_seconds = 60
+            scope = "public"
+            expose_cache_header = true
+
+            [Server.Layers.Cache.invalidations]
+            "POST /api/orders/*" = ["hybrid_l2_ns"]
+
+            [Server.ReverseRoutes."/api/orders/"]
+            backend_type = "web"
+            handler = "orders_api"
+            strip_prefix = false
+
+            [Server.ReverseRoutes."/assets/"]
+            backend_type = "static_files"
+            root_dir = "{assets_str}"
+            strip_prefix = true
+            "#
+        );
+        let mut loaded: Config = toml::from_str(&toml_cfg)?;
+        for s in loaded.servers.iter_mut() {
+            s.finalize_with_registry(Some(reg))?;
+        }
+        Ok(Arc::new(loaded.servers.into_iter().next().expect("server")))
+    };
+
+    let cfg_a = make_cfg("hybrid_l2_node_a", &reg_a)?;
+    let cfg_b = make_cfg("hybrid_l2_node_b", &reg_b)?;
+    let stack_a = build_service_stack_with_registry_and_cache(&cfg_a, &reg_a, cache_a)?;
+    let stack_b = build_service_stack_with_registry_and_cache(&cfg_b, &reg_b, cache_b)?;
+
+    let oids = Arc::new(cfg_a.oid_mapping.clone());
+    let peer: SocketAddr = "127.0.0.1:41010".parse()?;
+    let cancel = CancellationToken::new();
+
+    let send_h1 = |stack: BoxedCloneService, req: Request<Full<Bytes>>| {
+        let oids = Arc::clone(&oids);
+        let tok = cancel.clone();
+        async move {
+            let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+            let h = ConnectionHandler::new(stack, peer, vec![], None, None, oids);
+            let srv_task = tokio::spawn(serve_http_connection(server_io, h, tok));
+            let (mut sender, conn) =
+                hyper::client::conn::http1::handshake(TokioIo::new(client_io)).await?;
+            let conn_task = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let resp = sender.send_request(req).await?;
+            let (parts, body) = resp.into_parts();
+            let bytes = body.collect().await?.to_bytes();
+            drop(sender);
+            let _ = conn_task.await;
+            srv_task.abort();
+            Ok::<_, Box<dyn std::error::Error>>((parts, bytes))
+        }
+    };
+
+    let send_h2 = |stack: BoxedCloneService, req: Request<Full<Bytes>>| {
+        let oids = Arc::clone(&oids);
+        let tok = cancel.clone();
+        async move {
+            let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+            let h = ConnectionHandler::new(stack, peer, vec![], None, None, oids);
+            let srv_task = tokio::spawn(serve_http_connection(server_io, h, tok));
+            let (mut sender, conn) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(client_io))
+                    .await?;
+            let conn_task = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let resp = sender.send_request(req).await?;
+            let (parts, body) = resp.into_parts();
+            let bytes = body.collect().await?.to_bytes();
+            drop(sender);
+            let _ = conn_task.await;
+            srv_task.abort();
+            Ok::<_, Box<dyn std::error::Error>>((parts, bytes))
+        }
+    };
+
+    let gunzip = |compressed: Bytes| async move {
+        let mut dec = GzipDecoder::new(std::io::Cursor::new(compressed));
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).await?;
+        Ok::<_, std::io::Error>(out)
+    };
+    let unbrotli = |compressed: Bytes| async move {
+        let mut dec = BrotliDecoder::new(std::io::Cursor::new(compressed));
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).await?;
+        Ok::<_, std::io::Error>(out)
+    };
+
+    // 1. WebRouter GET /api/orders/42: Node A (H1 gzip) MISS -> Node B (H2 br) HIT-L2
+    let req_order_gz = || {
+        Request::builder()
+            .method(Method::GET)
+            .uri("/api/orders/42")
+            .header(hyper::header::HOST, "portal.example")
+            .header(hyper::header::ACCEPT_ENCODING, "gzip")
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    };
+    let req_order_br = || {
+        Request::builder()
+            .method(Method::GET)
+            .uri("/api/orders/42")
+            .header(hyper::header::HOST, "portal.example")
+            .header(hyper::header::ACCEPT_ENCODING, "br")
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    };
+
+    let (p1, b1) = send_h1(stack_a.clone(), req_order_gz()).await?;
+    assert_eq!(p1.status, StatusCode::OK);
+    assert_eq!(p1.headers.get("x-praeco-cache").unwrap(), "MISS");
+    assert_eq!(p1.headers.get(hyper::header::CONTENT_ENCODING).unwrap(), "gzip");
+    let dec1: serde_json::Value = serde_json::from_slice(&gunzip(b1).await?)?;
+    assert_eq!(dec1["order_id"], 42);
+    assert_eq!(dec1["handler_hit"], 1);
+    assert_eq!(web_hits.load(Ordering::SeqCst), 1);
+    node_a.flush_writes().await;
+
+    let (p2, b2) = send_h2(stack_b.clone(), req_order_br()).await?;
+    assert_eq!(p2.status, StatusCode::OK);
+    assert_eq!(p2.headers.get("x-praeco-cache").unwrap(), "HIT-L2");
+    assert_eq!(p2.headers.get(hyper::header::CONTENT_ENCODING).unwrap(), "br");
+    let dec2: serde_json::Value = serde_json::from_slice(&unbrotli(b2).await?)?;
+    assert_eq!(dec2, dec1);
+    assert_eq!(web_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Declarative mutation invalidation on POST /api/orders/create invalidates Node A & B
+    let req_post = Request::builder()
+        .method(Method::POST)
+        .uri("/api/orders/create")
+        .header(hyper::header::HOST, "portal.example")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (p_post, _) = send_h1(stack_a.clone(), req_post).await?;
+    assert_eq!(p_post.status, StatusCode::CREATED);
+    node_a.flush_writes().await;
+
+    let (p3, b3) = send_h2(stack_b.clone(), req_order_br()).await?;
+    assert_eq!(p3.status, StatusCode::OK);
+    assert_eq!(p3.headers.get("x-praeco-cache").unwrap(), "MISS");
+    let dec3: serde_json::Value = serde_json::from_slice(&unbrotli(b3).await?)?;
+    assert_eq!(dec3["handler_hit"], 2);
+    assert_eq!(web_hits.load(Ordering::SeqCst), 2);
+
+    // 3. StaticFiles GET /assets/bundle.js: Node A (H1 gzip) MISS -> Node B (H2 br) HIT-L2
+    let req_asset_gz = Request::builder()
+        .method(Method::GET)
+        .uri("/assets/bundle.js")
+        .header(hyper::header::HOST, "portal.example")
+        .header(hyper::header::ACCEPT_ENCODING, "gzip")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let req_asset_br = Request::builder()
+        .method(Method::GET)
+        .uri("/assets/bundle.js")
+        .header(hyper::header::HOST, "portal.example")
+        .header(hyper::header::ACCEPT_ENCODING, "br")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+
+    let (a_p1, a_b1) = send_h1(stack_a, req_asset_gz).await?;
+    assert_eq!(a_p1.status, StatusCode::OK);
+    assert_eq!(a_p1.headers.get("x-praeco-cache").unwrap(), "MISS");
+    assert_eq!(
+        a_p1.headers.get(hyper::header::CONTENT_ENCODING).unwrap(),
+        "gzip"
+    );
+    assert_eq!(Bytes::from(gunzip(a_b1).await?), expected_bundle_bytes);
+    node_a.flush_writes().await;
+
+    let (a_p2, a_b2) = send_h2(stack_b, req_asset_br).await?;
+    assert_eq!(a_p2.status, StatusCode::OK);
+    assert_eq!(a_p2.headers.get("x-praeco-cache").unwrap(), "HIT-L2");
+    assert_eq!(
+        a_p2.headers.get(hyper::header::CONTENT_ENCODING).unwrap(),
+        "br"
+    );
+    assert_eq!(Bytes::from(unbrotli(a_b2).await?), expected_bundle_bytes);
+
+    cancel.cancel();
+    Ok(())
+}

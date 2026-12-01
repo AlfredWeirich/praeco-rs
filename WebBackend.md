@@ -1,7 +1,7 @@
 # Implementierungsplan: Hybrid `Web`-Backend (`ServiceRegistry`) & Deklarative Router-Backends
 
 **Stand:** 01.12.2026  
-**Status:** In Umsetzung auf Branch `feat/web-backend` (**Schritte 1–3 abgeschlossen**; Roadmap-Punkte 1 & 4 aus [Readme.md](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/Readme.md#L125-L140))  
+**Status:** In Umsetzung auf Branch `feat/web-backend` (**Schritte 1–4 abgeschlossen**; Roadmap-Punkte 1 & 4 aus [Readme.md](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/Readme.md#L125-L140))  
 **Neue externe Crate-Dependencies:** `0` (nutzt ausschließlich bestehende Workspace-Crates: `tower`, `tower-http`, `matchit`, `hyper`, `bytes`, `arc-swap`)  
 **Bezug im Code:**
 - Web-Router & Extraktoren: [server/src/web.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/web.rs)
@@ -283,13 +283,19 @@ enabled = ["TraceId", "PathSanitizer", "Inspection", "Rbac", "Compression"]
   - `RouterService::new_with_registry` (`RouterService::new` delegiert mit `None`) kompiliert `RouteBackendType::Web` einmalig zu `LocalRouteHandler::Web` (0 Registry-Lookups pro Request), ergänzt Slash-Grenz-Gegenstücke (`"/api/orders/"` ↔ `"/api/orders"`), und `RouterService::call` dispatcht lokale `Web`-Routen **vor** `prepare_proxy_headers` inkl. `strip_route_prefix_uri` sowie Erhalt aller Original-Header (`Authorization`) und Request-Extensions (`UserRoles`, `JwtClaims`, `ClientSan`, `ClientOids`, `TraceId`).
 - **Verifiziert:** `cargo test -p praeco-rs --features web --lib middleware::router` (**76 passed, 0 failed**, davon **8 passed** direkt in `middleware::router::tests`), `cargo test -p praeco-rs --features "web,cache-l2-dragonfly" --test integration_tests web` (**3 passed, 0 failed** inkl. `ServiceType::Web`-WAF/RBAC-Vererbung & Strangler-Fig-Longest-Prefix-Test), sowie `cargo check` (`default`, `--no-default-features`, `--features "web,cache-l2-chaos"`) und `cargo clippy -- -D warnings` (Workspace Default & `--features "web,cache-l2-chaos"`) grün.
 
-### Schritt 4: Deklarative `Router`-Backends (`static_files`, `redirect`, `mock`)
-- **Dateien:** `server/src/middleware/router/mod.rs` (bzw. neues Submodul `server/src/middleware/router/local_backends.rs`), `server/src/stack.rs`.
-- **Inhalt:**
-  - Wiederverwendung von `ServeDir` + `ServeFile` (`wrap_serve_dir`) für `RouteBackendType::StaticFiles` inkl. `strip_prefix` und `spa_fallback` (`index_file`).
-  - Zero-Allocation/Fast-Path-Handler für `RouteBackendType::Redirect` (`301`/`302`/`307`/`308`, statischer `HeaderValue` wenn `preserve_path == false`, kanonisierter Suffix-Append wenn `preserve_path == true`, `Cache-Control: no-store` oder konfigurierbar via `Cache`-Layer).
-  - Vorgefertigter `Bytes`-Response-Handler für `RouteBackendType::Mock` (`mock_status`, `mock_content_type`, `mock_body` / `mock_body_file`).
-- **Verifikation:** Dedizierte Unit- und Security-Tests für `static_files`, `redirect` und `mock`.
+### Schritt 4: Deklarative `Router`-Backends (`static_files`, `redirect`, `mock`) *( ✅ abgeschlossen)*
+- **Dateien:** [server/src/middleware/router/local_backends.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/middleware/router/local_backends.rs) *(neu)*, [server/src/middleware/router/mod.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/middleware/router/mod.rs), [server/src/stack.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/stack.rs), [server/tests/integration_tests.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/tests/integration_tests.rs).
+- **Umgesetzt:**
+  - Gemeinsamer Helper `build_static_files_service` in `stack.rs` für `ServeDir` + optionalem `ServeFile`-SPA-Fallback (`ServiceType::StaticFiles` und `RouteBackendType::StaticFiles`).
+  - Neues Modul `local_backends.rs` mit vollständigem `LocalRouteHandler` (`Web`, `StaticFiles`, `Redirect`, `Mock`), `compile_local_route_handler` (einmalig beim Start/`SIGHUP`) und `dispatch_local_route` (vor `prepare_proxy_headers`):
+    - `static_files`: `strip_prefix`, `spa_fallback`, benutzerdefinierte `index_file`-Unterstützung (`append_custom_index_uri`) und Traversal-Abwehr (`S-04`).
+    - `redirect`: `301`/`302`/`307`/`308` mit vorvalidiertem `static_location` bzw. `build_preserved_redirect_location` inkl. Query-Merge und Schutz vor protokollrelativen Open-Redirects (`S-03`).
+    - `mock`: vorab in `Bytes` geladene Antworten inkl. `Content-Length`, `Content-Type` und leerem Body bei `HEAD`.
+- **Verifiziert:**
+  - `cargo test -p praeco-rs --features web --lib middleware::router::local_backends` (**4 passed, 0 failed** für `T-03`: `static_files`, `redirect`, `mock`, `health`).
+  - `cargo test -p praeco-rs --features web --lib middleware::router` (**80 passed, 0 failed**).
+  - Integrationstests (`--features "web,cache-l2-dragonfly"`): `test_unified_hybrid_router_combines_all_six_backend_types` (**T-04**, **1 passed**), `test_l1_l2_cache_and_compression_in_front_of_web_and_static_files_over_duplex` (**T-05**, **1 passed** über HTTP/1.1 `gzip` + HTTP/2 `br` + `InMemoryL2Cluster`-Invalidierung), sowie `test_service_type_web_*` und `test_router_strangler_fig_web_*` (je **1 passed**).
+  - `cargo check` (`--workspace --tests`, `--no-default-features`, `--features "web,cache-l2-chaos"`) und `cargo clippy -- -D warnings` (Workspace & `--features "web,cache-l2-chaos"`) grün.
 
 ### Schritt 5: Gemeinsame Runtime (`run_with_config_and_registry`), `SIGHUP` & Admin `/status`
 - **Dateien:** `server/src/runner.rs`, `server/src/server.rs`, `server/src/middleware/admin.rs`, `server/src/lib.rs`.

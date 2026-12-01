@@ -371,6 +371,25 @@ fn derive_grpc_stream_policy(server_config: &ServerConfig) -> GrpcStreamPolicy {
     }
 }
 
+/// Builds a [`BoxedCloneService`] serving files from `root_dir` via `ServeDir`,
+/// optionally falling back to `<root_dir>/<index_file>` for SPA routing.
+pub(crate) fn build_static_files_service(
+    root_dir: &str,
+    fallback_to_index: bool,
+    index_file: &str,
+) -> BoxedCloneService {
+    let serve_dir = tower_http::services::ServeDir::new(root_dir)
+        .append_index_html_on_directories(index_file == "index.html");
+
+    if fallback_to_index {
+        let index_path = std::path::Path::new(root_dir).join(index_file);
+        let fallback = serve_dir.fallback(tower_http::services::ServeFile::new(index_path));
+        wrap_serve_dir(fallback)
+    } else {
+        wrap_serve_dir(serve_dir)
+    }
+}
+
 fn build_builtin_base_service(
     server_config: &Arc<ServerConfig>,
     static_name: &'static str,
@@ -411,16 +430,11 @@ fn build_builtin_base_service(
                 params.fallback_to_index
             );
 
-            let serve_dir = tower_http::services::ServeDir::new(&params.root);
-
-            if params.fallback_to_index {
-                let index_path = format!("{}/index.html", params.root.trim_end_matches('/'));
-                let fallback =
-                    serve_dir.fallback(tower_http::services::ServeFile::new(index_path));
-                Ok(wrap_serve_dir(fallback))
-            } else {
-                Ok(wrap_serve_dir(serve_dir))
-            }
+            Ok(build_static_files_service(
+                &params.root,
+                params.fallback_to_index,
+                "index.html",
+            ))
         }
         ServiceType::Web => {
             let handler_name = server_config.web_handler.as_deref().ok_or_else(|| {

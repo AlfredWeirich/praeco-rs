@@ -20,10 +20,8 @@ use tower::Service;
 use tracing::{error, warn};
 
 use crate::{
-    BoxedCloneService, ServiceRespBody, SrvBody, SrvError,
-    configuration::{
-        AuthenticationMethod, ParsedLocalBackend, ParsedRoute, RouteBackendType, ServerConfig,
-    },
+    ServiceRespBody, SrvBody, SrvError,
+    configuration::{AuthenticationMethod, ParsedRoute, RouteBackendType, ServerConfig},
 };
 use common::{build_root_store, build_tls_client_config};
 
@@ -34,7 +32,10 @@ pub(crate) mod grpc_passthrough;
 pub(crate) mod grpc_web;
 pub(crate) mod headers;
 pub(crate) mod http_proxy;
+pub(crate) mod local_backends;
 pub(crate) mod upstreams;
+
+use local_backends::{LocalRouteHandler, compile_local_route_handler, dispatch_local_route};
 
 pub use grpc_web::build_grpc_pool;
 
@@ -220,60 +221,10 @@ pub(crate) fn build_error_response(msg: &str, status: StatusCode) -> Response<Se
     crate::build_infallible_response(status, None, body)
 }
 
-/// Pre-resolved local in-process route handler stored inside [`CompiledRoute`] so
-/// request dispatch pays zero registry-lookup overhead.
-#[derive(Clone)]
-pub(crate) enum LocalRouteHandler {
-    Web {
-        service: BoxedCloneService,
-        strip_prefix: bool,
-    },
-}
-
 #[derive(Clone)]
 struct CompiledRoute {
     parsed: ParsedRoute,
     local: Option<LocalRouteHandler>,
-}
-
-/// Strips `route_prefix` from `uri.path()` at a segment boundary while preserving any query
-/// string and authority/scheme components.
-pub(crate) fn strip_route_prefix_uri(
-    uri: &hyper::Uri,
-    route_prefix: &str,
-) -> Result<hyper::Uri, SrvError> {
-    let trimmed = route_prefix.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return Ok(uri.clone());
-    }
-
-    let path = uri.path();
-    let stripped_path = if path == trimmed {
-        "/"
-    } else if let Some(rest) = path.strip_prefix(trimmed)
-        && rest.starts_with('/')
-    {
-        rest
-    } else {
-        return Ok(uri.clone());
-    };
-
-    if stripped_path == path {
-        return Ok(uri.clone());
-    }
-
-    let new_pq_str = match uri.query() {
-        Some(q) => format!("{stripped_path}?{q}"),
-        None => stripped_path.to_string(),
-    };
-    let pq = new_pq_str
-        .parse::<hyper::http::uri::PathAndQuery>()
-        .map_err(|e| SrvError::Other(format!("Failed to rebuild stripped route URI: {e}")))?;
-
-    let mut parts = uri.clone().into_parts();
-    parts.path_and_query = Some(pq);
-    hyper::Uri::from_parts(parts)
-        .map_err(|e| SrvError::Other(format!("Failed to construct stripped route URI: {e}")))
 }
 
 #[derive(Clone)]
@@ -299,8 +250,9 @@ impl RouterService {
         Self::new_with_registry(config, None)
     }
 
-    /// Creates a [`RouterService`] and resolves any `backend_type = "web"` routes once against
-    /// `registry` during initialization (zero per-request registry lookups).
+    /// Creates a [`RouterService`] and compiles any local routes (`web`, `static_files`,
+    /// `redirect`, `mock`) once during initialization (zero per-request registry or disk config
+    /// lookups).
     ///
     /// # Errors
     ///
@@ -317,42 +269,7 @@ impl RouterService {
 
         let mut compiled_routes = Vec::with_capacity(config.parsed_routes.len());
         for route_data in &config.parsed_routes {
-            let local = if route_data.backend_type == RouteBackendType::Web {
-                let Some(ParsedLocalBackend::Web {
-                    handler,
-                    strip_prefix,
-                }) = route_data.local_backend.as_ref()
-                else {
-                    return Err(anyhow::anyhow!(
-                        "{}: Route '{}' with backend_type 'web' is missing parsed Web metadata",
-                        config.name,
-                        route_data.prefix
-                    ));
-                };
-                let reg = registry.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "{}: Route '{}' requires ServiceRegistry for backend_type = \"web\" (handler '{}')",
-                        config.name,
-                        route_data.prefix,
-                        handler
-                    )
-                })?;
-                let entry = reg.get(handler).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "{}: Route '{}' references unregistered web handler '{}'",
-                        config.name,
-                        route_data.prefix,
-                        handler
-                    )
-                })?;
-                Some(LocalRouteHandler::Web {
-                    service: entry.cloned_service(),
-                    strip_prefix: *strip_prefix,
-                })
-            } else {
-                None
-            };
-
+            let local = compile_local_route_handler(&config.name, route_data, registry)?;
             compiled_routes.push(CompiledRoute {
                 parsed: route_data.clone(),
                 local,
@@ -602,18 +519,10 @@ impl Service<Request<SrvBody>> for RouterService {
                 );
             }
 
-            // Dispatch in-process `Web` routes before `prepare_proxy_headers` so original
-            // headers (Authorization/Cookie) and request Extensions remain completely intact.
-            if let Some(LocalRouteHandler::Web {
-                service,
-                strip_prefix,
-            }) = &compiled_route.local
-            {
-                if *strip_prefix {
-                    parts.uri = strip_route_prefix_uri(&parts.uri, &route_info.prefix)?;
-                }
-                let req = Request::from_parts(parts, body);
-                return tower::ServiceExt::oneshot(service.clone(), req).await;
+            // Dispatch local backends (`web`, `static_files`, `redirect`, `mock`) before
+            // `prepare_proxy_headers` so original headers and request Extensions remain intact.
+            if let Some(local_handler) = &compiled_route.local {
+                return dispatch_local_route(local_handler, parts, body, &route_info.prefix).await;
             }
 
             let original_method = parts.method;
@@ -863,15 +772,12 @@ impl Service<Request<SrvBody>> for RouterService {
                     )
                     .await
                 }
-                RouteBackendType::Web => Ok(build_error_response(
-                    "Local Web handler missing",
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )),
-                RouteBackendType::StaticFiles
+                RouteBackendType::Web
+                | RouteBackendType::StaticFiles
                 | RouteBackendType::Redirect
                 | RouteBackendType::Mock => Ok(build_error_response(
-                    "Not Implemented",
-                    StatusCode::NOT_IMPLEMENTED,
+                    "Local route handler missing",
+                    StatusCode::INTERNAL_SERVER_ERROR,
                 )),
             }
         })
@@ -1135,6 +1041,7 @@ mod tests {
 
     #[test]
     fn test_strip_route_prefix_uri_edge_cases() {
+        use super::local_backends::strip_route_prefix_uri;
         let parse = |s: &str| s.parse::<hyper::Uri>().unwrap();
 
         // Root prefix "/" leaves path unchanged
