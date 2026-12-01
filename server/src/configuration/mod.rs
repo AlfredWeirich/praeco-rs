@@ -23,7 +23,7 @@
 use anyhow::{Context, Error};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-use hyper::{Method, Uri};
+use hyper::{Method, StatusCode, Uri, header::HeaderValue};
 use regex::Regex;
 use rustls::sign::CertifiedKey;
 use serde::Deserialize;
@@ -91,6 +91,8 @@ pub enum ServiceType {
     StaticFiles,
     /// An internal admin & telemetry service (`/status`, `/upstreams`, `/metrics`, `/healthz`).
     Admin,
+    /// An embedded in-process web handler registered via [`ServiceRegistry`](crate::ServiceRegistry).
+    Web,
 }
 
 /// How clients authenticate with this server instance.
@@ -214,9 +216,12 @@ pub struct ServerConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
 
-    /// The base service type (Echo or Router).
+    /// The base service type (Echo, Router, Idp, StaticFiles, Admin, or Web).
     #[serde(default)]
     pub service: ServiceType,
+    /// Registered [`ServiceRegistry`](crate::ServiceRegistry) handler name when `service = "Web"`.
+    #[serde(default)]
+    pub web_handler: Option<String>,
     /// Transport protocol (HTTP or HTTPS).
     #[serde(default)]
     pub protocol: Protocol,
@@ -328,6 +333,7 @@ impl Default for ServerConfig {
             tunnel: None,
             enabled: true,
             service: ServiceType::default(),
+            web_handler: None,
             protocol: Protocol::default(),
             authentication: AuthenticationMethod::default(),
             oid_mapping: HashMap::new(),
@@ -715,6 +721,44 @@ pub struct RouteConfig {
     /// on REST routes (per RFC 9110). Defaults to `true`. Set to `false` for non-idempotent upstreams.
     #[serde(default)]
     pub retry_put_delete: Option<bool>,
+    /// Registered [`ServiceRegistry`](crate::ServiceRegistry) handler name when `backend_type = "web"`.
+    #[serde(default)]
+    pub handler: Option<String>,
+    /// Whether to strip the matched route prefix before forwarding to `web` or `static_files`
+    /// (defaults to `false` for `"web"`, `true` for `"static_files"`).
+    #[serde(default)]
+    pub strip_prefix: Option<bool>,
+    /// Root directory for `backend_type = "static_files"`.
+    #[serde(default)]
+    pub root_dir: Option<String>,
+    /// Whether unmatched files in `backend_type = "static_files"` fall back to `index_file` (default: `false`).
+    #[serde(default)]
+    pub spa_fallback: bool,
+    /// Index filename served for directory / SPA fallback requests on `static_files` (default: `"index.html"`).
+    #[serde(default)]
+    pub index_file: Option<String>,
+    /// Target URI or path for `backend_type = "redirect"`.
+    #[serde(default)]
+    pub redirect_target: Option<String>,
+    /// HTTP redirect status code (`301`, `302`, `307`, or `308`, default: `308`) for `backend_type = "redirect"`.
+    #[serde(default)]
+    pub redirect_status: Option<u16>,
+    /// Whether `backend_type = "redirect"` preserves the incoming path suffix and query string (default: `false`).
+    #[serde(default)]
+    pub preserve_path: bool,
+    /// HTTP status code (`100..=599`, default: `200`) for `backend_type = "mock"`.
+    #[serde(default)]
+    pub mock_status: Option<u16>,
+    /// `Content-Type` header for `backend_type = "mock"` (default: `"application/json"`).
+    #[serde(default)]
+    pub mock_content_type: Option<String>,
+    /// Inline response body string for `backend_type = "mock"` (mutually exclusive with `mock_body_file`).
+    #[serde(default)]
+    pub mock_body: Option<String>,
+    /// Path to a static response file loaded at finalize time for `backend_type = "mock"`
+    /// (mutually exclusive with `mock_body`).
+    #[serde(default)]
+    pub mock_body_file: Option<String>,
 }
 
 /// Default maximum request body size buffered in RAM for `grpc_transcoding` and `aggregate` routes (4 MiB).
@@ -802,6 +846,27 @@ pub enum RouteBackendType {
     /// Parallel fan-out aggregator across multiple REST and gRPC-transcoding backends.
     #[serde(alias = "fanout")]
     Aggregate,
+    /// In-process Rust handler or `WebRouter` registered in [`ServiceRegistry`](crate::ServiceRegistry).
+    Web,
+    /// Local static directory / SPA asset handler mounted as a route inside `RouterService`.
+    #[serde(alias = "static")]
+    StaticFiles,
+    /// Edge HTTP redirect (`301` / `302` / `307` / `308`) answered directly without upstream calls.
+    Redirect,
+    /// Static in-memory mock / stub HTTP response (`backend_type = "mock"` / `"stub"`).
+    #[serde(alias = "stub")]
+    Mock,
+}
+
+impl RouteBackendType {
+    /// Returns `true` for routes answered directly in-process without external upstream sockets.
+    #[inline]
+    pub const fn is_local_backend(&self) -> bool {
+        matches!(
+            self,
+            Self::Admin | Self::Web | Self::StaticFiles | Self::Redirect | Self::Mock
+        )
+    }
 }
 
 /// A compiled fan-out sub-target within an aggregate [`ParsedRoute`].
@@ -867,6 +932,37 @@ impl Default for RouteHeaderPolicy {
     }
 }
 
+/// Validated in-process backend payload pre-compiled for local [`RouteBackendType`] routes.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum ParsedLocalBackend {
+    /// Route backed by a named handler in [`ServiceRegistry`](crate::ServiceRegistry).
+    Web {
+        handler: String,
+        strip_prefix: bool,
+    },
+    /// Route backed by a local filesystem directory (`ServeDir` + optional SPA fallback).
+    StaticFiles {
+        root_dir: String,
+        spa_fallback: bool,
+        index_file: String,
+        strip_prefix: bool,
+    },
+    /// Route returning an immediate HTTP redirect response (`301`/`302`/`307`/`308`).
+    Redirect {
+        status: StatusCode,
+        target: String,
+        static_location: Option<HeaderValue>,
+        preserve_path: bool,
+    },
+    /// Route returning a preloaded static HTTP response body.
+    Mock {
+        status: StatusCode,
+        content_type: HeaderValue,
+        body: Bytes,
+    },
+}
+
 /// A processed reverse-proxy route ready for use by the router.
 ///
 /// Created from [`RouteConfig`] during [`ServerConfig::finalize`].
@@ -877,7 +973,7 @@ pub struct ParsedRoute {
     pub prefix: String,
     /// The load-balanced target composed of upstreams and a strategy.
     pub target: Arc<RouteTarget>,
-    /// The type of backend (rest, grpc, admin, or aggregate).
+    /// The type of backend (`rest`, `grpc`, `admin`, `aggregate`, `web`, `static_files`, `redirect`, or `mock`).
     pub backend_type: RouteBackendType,
     /// Fan-out sub-targets populated when `backend_type == RouteBackendType::Aggregate`.
     pub aggregate_targets: Vec<Arc<ParsedAggregateTarget>>,
@@ -895,6 +991,8 @@ pub struct ParsedRoute {
     pub header_policy: RouteHeaderPolicy,
     /// Whether `PUT` and `DELETE` requests are retried as idempotent on REST routes (default: `true`).
     pub retry_put_delete: bool,
+    /// Validated configuration for local non-upstream route backends (`Web`, `StaticFiles`, `Redirect`, `Mock`).
+    pub local_backend: Option<ParsedLocalBackend>,
 }
 
 impl ParsedRoute {
@@ -1095,6 +1193,24 @@ pub struct RouterParams {
     /// gRPC reflection schema cache TTL in seconds (default: 600 / 10 mins).
     #[serde(default = "default_grpc_reflection_ttl_seconds")]
     pub grpc_reflection_ttl_seconds: u64,
+}
+
+impl Default for RouterParams {
+    fn default() -> Self {
+        Self {
+            protocol: Protocol::default(),
+            authentication: AuthenticationMethod::default(),
+            ssl_root_certificate: None,
+            jwt: None,
+            ssl_client_certificate: None,
+            ssl_client_key: None,
+            connect_timeout_seconds: default_connect_timeout_seconds(),
+            request_timeout_seconds: default_request_timeout_seconds(),
+            idle_timeout_seconds: default_idle_timeout_seconds(),
+            grpc_reflection_timeout_seconds: default_grpc_reflection_timeout_seconds(),
+            grpc_reflection_ttl_seconds: default_grpc_reflection_ttl_seconds(),
+        }
+    }
 }
 
 impl std::fmt::Debug for RouterParams {
@@ -2676,7 +2792,22 @@ impl Config {
     /// and finalizes all servers (including eagerly loading certificates/keys and validating layers).
     ///
     /// This method does NOT modify the global configuration singleton.
+    /// Loads and validates configuration from disk without mutating the global singleton.
     pub fn load(config_file: &str) -> Result<Arc<Config>, Error> {
+        Self::load_with_registry(config_file, None)
+    }
+
+    /// Loads and validates configuration from disk against an optional [`ServiceRegistry`](crate::ServiceRegistry)
+    /// without mutating the global singleton (used at startup and during `SIGHUP` dry-runs).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading, TOML parsing, `ServiceRegistry` resolution, or any
+    /// server finalization check fails.
+    pub fn load_with_registry(
+        config_file: &str,
+        registry: Option<&crate::ServiceRegistry>,
+    ) -> Result<Arc<Config>, Error> {
         // 1. Read the raw TOML string
         let toml_str = fs::read_to_string(config_file)
             .with_context(|| format!("Failed to read config file: {}", config_file))?;
@@ -2750,7 +2881,7 @@ impl Config {
 
         // 4. Finalize individual server settings (e.g. compile regexes, load certs, validate layers)
         for server in config.servers.iter_mut() {
-            server.finalize()?;
+            server.finalize_with_registry(registry)?;
             if server.parsed_pki_base_oid.is_none() {
                 server.parsed_pki_base_oid = config.parsed_pki_base_oid.clone();
             }
@@ -2778,7 +2909,20 @@ impl Config {
     /// any server's [`finalize`](ServerConfig::finalize) step detects invalid
     /// configuration.
     pub fn init(config_file: &str) -> Result<Arc<Config>, Error> {
-        let arc_config = Self::load(config_file)?;
+        Self::init_with_registry(config_file, None)
+    }
+
+    /// Initializes the global configuration singleton from disk, validating `Web`
+    /// servers and routes against `registry`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if loading or finalizing against `registry` fails.
+    pub fn init_with_registry(
+        config_file: &str,
+        registry: Option<&crate::ServiceRegistry>,
+    ) -> Result<Arc<Config>, Error> {
+        let arc_config = Self::load_with_registry(config_file, registry)?;
         Self::update_global(arc_config.clone());
         Ok(arc_config)
     }
@@ -2869,6 +3013,25 @@ impl ServerConfig {
     /// Returns an error on any validation failure, with a message identifying
     /// the offending server by name.
     pub fn finalize(&mut self) -> Result<(), Error> {
+        self.finalize_with_registry(None)
+    }
+
+    /// Finalizes and validates the server configuration against an optional
+    /// [`ServiceRegistry`](crate::ServiceRegistry).
+    ///
+    /// Resolves `service = "Web"` (`web_handler`) and `backend_type = "web"` (`handler`)
+    /// fail-closed against `registry`, inherits default WAF/RBAC rules from registered
+    /// `WebRouter` instances unless overridden in `Config.toml`, and defaults
+    /// `router_params` when a `Router` contains exclusively local backends.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any handler lookup, route validation, TLS loading, or
+    /// layer constraint check fails.
+    pub fn finalize_with_registry(
+        &mut self,
+        registry: Option<&crate::ServiceRegistry>,
+    ) -> Result<(), Error> {
         if self.name.trim().is_empty() {
             return Err(Error::msg(
                 "Configuration error: Server 'name' must not be empty.",
@@ -2964,7 +3127,74 @@ impl ServerConfig {
             )));
         }
 
-        self.init_parsed_routes()?;
+        if self.service == ServiceType::Web {
+            if self.rev_routes.as_ref().is_some_and(|m| !m.is_empty()) {
+                return Err(Error::msg(format!(
+                    "Configuration error in Server '{}': Service 'Web' does not accept [Server.ReverseRoutes]. Use service = \"Router\" with backend_type = \"web\" to combine routes.",
+                    self.name
+                )));
+            }
+            let handler_name = self
+                .web_handler
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    Error::msg(format!(
+                        "Configuration error in Server '{}': Service 'Web' requires a non-empty 'web_handler'.",
+                        self.name
+                    ))
+                })?;
+            crate::registry::validate_handler_name(handler_name).map_err(|e| {
+                Error::msg(format!(
+                    "Configuration error in Server '{}': invalid 'web_handler': {e}",
+                    self.name
+                ))
+            })?;
+            let registered = registry
+                .and_then(|reg| reg.get(handler_name))
+                .ok_or_else(|| {
+                    Error::msg(format!(
+                        "Configuration error in Server '{}': Service 'Web' references unregistered web_handler '{}'.",
+                        self.name, handler_name
+                    ))
+                })?;
+
+            if self.allowed_pathes.is_none()
+                && let Some(default_ap) = registered.default_allowed_pathes()
+            {
+                self.allowed_pathes = Some(default_ap.clone());
+            }
+
+            let has_rbac_enabled = self
+                .layers
+                .enabled
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case("Rbac"));
+            if self.rbac.is_none()
+                && has_rbac_enabled
+                && let Some(default_rbac) = registered.default_rbac_rules()
+            {
+                self.rbac = Some(default_rbac.clone());
+            }
+        } else if self.web_handler.is_some() {
+            return Err(Error::msg(format!(
+                "Configuration error in Server '{}': 'web_handler' is only valid when service = \"Web\".",
+                self.name
+            )));
+        }
+
+        self.init_parsed_routes_with_registry(registry)?;
+        if self.service == ServiceType::Router
+            && self.router_params.is_none()
+            && !self.parsed_routes.is_empty()
+            && self
+                .parsed_routes
+                .iter()
+                .all(|route| route.backend_type.is_local_backend())
+        {
+            self.router_params = Some(RouterParams::default());
+        }
         self.init_compiled_allowed_pathes()?;
         self.init_compiled_rbac()?;
         // === VALIDATION STEP ===
@@ -3533,7 +3763,22 @@ impl ServerConfig {
     ///
     /// Routes are sorted by prefix length (longest first) so that the most
     /// specific prefix wins during matching.
+    /// Parses raw reverse-proxy routes into [`ParsedRoute`] entries without a [`ServiceRegistry`](crate::ServiceRegistry).
     pub fn init_parsed_routes(&mut self) -> Result<(), Error> {
+        self.init_parsed_routes_with_registry(None)
+    }
+
+    /// Parses and validates raw reverse-proxy routes into [`ParsedRoute`] entries,
+    /// resolving any `backend_type = "web"` handlers against `registry`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any route configuration violates validation or security checks
+    /// (`S-02`, `S-03`, `S-04`).
+    pub fn init_parsed_routes_with_registry(
+        &mut self,
+        registry: Option<&crate::ServiceRegistry>,
+    ) -> Result<(), Error> {
         let mut rules = Vec::new();
         if let Some(map) = &self.rev_routes {
             // Determine the upstream protocol from RouterParams (defaults to HTTP).
@@ -3609,6 +3854,7 @@ impl ServerConfig {
                         max_response_bytes,
                         header_policy,
                         retry_put_delete: cfg.retry_put_delete.unwrap_or(true),
+                        local_backend: None,
                     });
                     continue;
                 }
@@ -3619,6 +3865,50 @@ impl ServerConfig {
                         prefix
                     )));
                 }
+
+                if matches!(
+                    cfg.backend_type,
+                    RouteBackendType::Web
+                        | RouteBackendType::StaticFiles
+                        | RouteBackendType::Redirect
+                        | RouteBackendType::Mock
+                ) {
+                    if !cfg.upstreams.is_empty() {
+                        return Err(Error::msg(format!(
+                            "Configuration error: Local route '{}' with backend_type '{:?}' must not define 'upstreams'.",
+                            prefix, cfg.backend_type
+                        )));
+                    }
+                    let local = Self::parse_local_backend(prefix, cfg, registry)?;
+                    let header_policy =
+                        Self::build_route_header_policy(prefix, cfg, cookie_fallback, &[])?;
+                    let empty_target = Self::build_route_target(
+                        &[],
+                        proto_str,
+                        cfg.strategy.clone(),
+                        cfg.cooldown_seconds,
+                        cfg.max_retries,
+                        cfg.failure_threshold,
+                        cfg.max_retry_buffer_bytes,
+                        cfg.active_health_check_interval,
+                    )?;
+                    rules.push(ParsedRoute {
+                        prefix: prefix.clone(),
+                        target: Arc::new(empty_target),
+                        backend_type: cfg.backend_type.clone(),
+                        aggregate_targets: Vec::new(),
+                        aggregate_payload_mode: AggregatePayloadMode::default(),
+                        expose_upstream_errors: false,
+                        aggregate_deadline_ms: None,
+                        max_request_bytes,
+                        max_response_bytes,
+                        header_policy,
+                        retry_put_delete: cfg.retry_put_delete.unwrap_or(true),
+                        local_backend: Some(local),
+                    });
+                    continue;
+                }
+
                 if cfg.upstreams.is_empty() && cfg.backend_type != RouteBackendType::Admin {
                     return Err(Error::msg(format!(
                         "Configuration error: Route '{}' has no upstreams defined.",
@@ -3652,6 +3942,7 @@ impl ServerConfig {
                     max_response_bytes,
                     header_policy,
                     retry_put_delete: cfg.retry_put_delete.unwrap_or(true),
+                    local_backend: None,
                 });
             }
         }
@@ -3661,6 +3952,231 @@ impl ServerConfig {
         Ok(())
     }
 
+    /// Validates and builds a [`ParsedLocalBackend`] for `Web`, `StaticFiles`, `Redirect`,
+    /// or `Mock` router routes (`S-02`, `S-03`, `S-04`).
+    fn parse_local_backend(
+        prefix: &str,
+        cfg: &RouteConfig,
+        registry: Option<&crate::ServiceRegistry>,
+    ) -> Result<ParsedLocalBackend, Error> {
+        match cfg.backend_type {
+            RouteBackendType::Web => {
+                let handler_name = cfg
+                    .handler
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        Error::msg(format!(
+                            "Configuration error: Route '{}' with backend_type = \"web\" requires a non-empty 'handler'.",
+                            prefix
+                        ))
+                    })?;
+                crate::registry::validate_handler_name(handler_name).with_context(|| {
+                    format!(
+                        "Configuration error: Route '{}' invalid 'handler' name",
+                        prefix
+                    )
+                })?;
+                if !registry.is_some_and(|reg| reg.contains(handler_name)) {
+                    return Err(Error::msg(format!(
+                        "Configuration error: Route '{}' with backend_type = \"web\" references unregistered handler '{}'.",
+                        prefix, handler_name
+                    )));
+                }
+                Ok(ParsedLocalBackend::Web {
+                    handler: handler_name.to_owned(),
+                    strip_prefix: cfg.strip_prefix.unwrap_or(false),
+                })
+            }
+            RouteBackendType::StaticFiles => {
+                let root_dir = cfg
+                    .root_dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        Error::msg(format!(
+                            "Configuration error: Route '{}' with backend_type = \"static_files\" requires a non-empty 'root_dir'.",
+                            prefix
+                        ))
+                    })?
+                    .to_owned();
+                let index_file = cfg
+                    .index_file
+                    .clone()
+                    .unwrap_or_else(|| "index.html".to_string());
+                if index_file.trim().is_empty()
+                    || index_file.contains(['/', '\\', '\0'])
+                    || index_file.contains("..")
+                {
+                    return Err(Error::msg(format!(
+                        "Configuration error: Route '{}' has unsafe 'index_file' ('{}'). Must be a plain filename without '/', '\\', or '..'.",
+                        prefix, index_file
+                    )));
+                }
+                if !std::path::Path::new(&root_dir).is_dir() {
+                    tracing::warn!(
+                        "Route '{}': static_files root_dir '{}' does not exist (yet). Files will return 404.",
+                        prefix,
+                        root_dir
+                    );
+                }
+                Ok(ParsedLocalBackend::StaticFiles {
+                    root_dir,
+                    spa_fallback: cfg.spa_fallback,
+                    index_file,
+                    strip_prefix: cfg.strip_prefix.unwrap_or(true),
+                })
+            }
+            RouteBackendType::Redirect => {
+                let raw_status = cfg.redirect_status.unwrap_or(308);
+                let status = match raw_status {
+                    301 => StatusCode::MOVED_PERMANENTLY,
+                    302 => StatusCode::FOUND,
+                    307 => StatusCode::TEMPORARY_REDIRECT,
+                    308 => StatusCode::PERMANENT_REDIRECT,
+                    _ => {
+                        return Err(Error::msg(format!(
+                            "Configuration error: Route '{}' redirect_status {} is invalid (allowed: 301, 302, 307, 308).",
+                            prefix, raw_status
+                        )));
+                    }
+                };
+                let (target, header_val) =
+                    validate_redirect_target(prefix, cfg.redirect_target.as_deref())?;
+                let static_location = (!cfg.preserve_path).then_some(header_val);
+                Ok(ParsedLocalBackend::Redirect {
+                    status,
+                    target,
+                    static_location,
+                    preserve_path: cfg.preserve_path,
+                })
+            }
+            RouteBackendType::Mock => {
+                let raw_status = cfg.mock_status.unwrap_or(200);
+                if !(100..=599).contains(&raw_status) {
+                    return Err(Error::msg(format!(
+                        "Configuration error: Route '{}' mock_status {} must be between 100 and 599.",
+                        prefix, raw_status
+                    )));
+                }
+                let status = StatusCode::from_u16(raw_status).with_context(|| {
+                    format!(
+                        "Configuration error: Route '{}' invalid mock_status {}",
+                        prefix, raw_status
+                    )
+                })?;
+                let raw_ct = cfg
+                    .mock_content_type
+                    .as_deref()
+                    .unwrap_or("application/json");
+                if raw_ct.trim().is_empty() || raw_ct.bytes().any(|b| b.is_ascii_control()) {
+                    return Err(Error::msg(format!(
+                        "Configuration error: Route '{}' mock_content_type must be non-empty without control characters.",
+                        prefix
+                    )));
+                }
+                let content_type = HeaderValue::from_str(raw_ct).with_context(|| {
+                    format!(
+                        "Configuration error: Route '{}' invalid mock_content_type header '{}'",
+                        prefix, raw_ct
+                    )
+                })?;
+
+                if cfg.mock_body.is_some() && cfg.mock_body_file.is_some() {
+                    return Err(Error::msg(format!(
+                        "Configuration error: Route '{}' cannot set both 'mock_body' and 'mock_body_file'.",
+                        prefix
+                    )));
+                }
+                let body = match (&cfg.mock_body, &cfg.mock_body_file) {
+                    (Some(inline), None) => Bytes::copy_from_slice(inline.as_bytes()),
+                    (None, Some(path)) => {
+                        let data = fs::read(path).with_context(|| {
+                            format!(
+                                "Configuration error: Route '{}' failed to read mock_body_file '{}'",
+                                prefix, path
+                            )
+                        })?;
+                        Bytes::from(data)
+                    }
+                    (None, None) => Bytes::new(),
+                    (Some(_), Some(_)) => unreachable!("checked mutual exclusion above"),
+                };
+
+                Ok(ParsedLocalBackend::Mock {
+                    status,
+                    content_type,
+                    body,
+                })
+            }
+            RouteBackendType::Rest
+            | RouteBackendType::GrpcPassthrough
+            | RouteBackendType::GrpcTranscoding
+            | RouteBackendType::Admin
+            | RouteBackendType::Aggregate => Err(Error::msg(format!(
+                "Configuration error: Route '{}' backend_type '{:?}' is not a local route backend.",
+                prefix, cfg.backend_type
+            ))),
+        }
+    }
+}
+
+/// Validates an edge `redirect_target` against CRLF/control-character injection,
+/// protocol-relative open redirects (`//evil.example`, `/\evil.example`), and
+/// unsafe schemes (`javascript:`, `data:`). Only relative paths starting with a
+/// single `'/'` or absolute `http://`/`https://` URLs with a host are permitted.
+fn validate_redirect_target(
+    prefix: &str,
+    raw_opt: Option<&str>,
+) -> Result<(String, HeaderValue), Error> {
+    let raw = raw_opt.ok_or_else(|| {
+        Error::msg(format!(
+            "Configuration error: Route '{}' with backend_type = \"redirect\" requires 'redirect_target'.",
+            prefix
+        ))
+    })?;
+    if raw.is_empty() || raw != raw.trim() {
+        return Err(Error::msg(format!(
+            "Configuration error: Route '{}' redirect_target must be non-empty without leading or trailing whitespace.",
+            prefix
+        )));
+    }
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(Error::msg(format!(
+            "Configuration error: Route '{}' redirect_target contains forbidden control characters.",
+            prefix
+        )));
+    }
+
+    let valid_relative =
+        raw.starts_with('/') && !raw.starts_with("//") && !raw.starts_with("/\\");
+    let lower = raw.to_ascii_lowercase();
+    let valid_http_url = (lower.starts_with("http://") || lower.starts_with("https://"))
+        && url::Url::parse(raw)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| !h.is_empty()))
+            .unwrap_or(false);
+
+    if !valid_relative && !valid_http_url {
+        return Err(Error::msg(format!(
+            "Configuration error: Route '{}' redirect_target '{}' must start with a single '/' (not '//' or '/\\') or be an http(s):// URL with host.",
+            prefix, raw
+        )));
+    }
+
+    let header_val = HeaderValue::from_str(raw).with_context(|| {
+        format!(
+            "Configuration error: Route '{}' redirect_target '{}' is not a valid HTTP Location header",
+            prefix, raw
+        )
+    })?;
+
+    Ok((raw.to_owned(), header_val))
+}
+
+impl ServerConfig {
     /// Compiles the raw allowed path patterns into [`CompiledAllowedPathes`].
     ///
     /// If no allowed paths are configured, creates an empty default (which

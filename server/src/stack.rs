@@ -361,7 +361,11 @@ fn derive_grpc_stream_policy(server_config: &ServerConfig) -> GrpcStreamPolicy {
                 GrpcStreamPolicy::AllowPrefixes(Arc::from(grpc_prefixes))
             }
         }
-        ServiceType::Echo | ServiceType::Admin | ServiceType::Idp | ServiceType::StaticFiles => {
+        ServiceType::Echo
+        | ServiceType::Admin
+        | ServiceType::Idp
+        | ServiceType::StaticFiles
+        | ServiceType::Web => {
             GrpcStreamPolicy::Disabled
         }
     }
@@ -417,6 +421,10 @@ fn build_builtin_base_service(
                 Ok(wrap_serve_dir(serve_dir))
             }
         }
+        ServiceType::Web => Err(SrvError::Other(format!(
+            "{}: Service 'Web' requires a ServiceRegistry (Step 3)",
+            server_config.name
+        ))),
     }
 }
 

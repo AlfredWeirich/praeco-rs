@@ -50,7 +50,7 @@ impl From<ServiceRegistryError> for SrvError {
 }
 
 /// Validates a handler identifier (`[A-Za-z0-9_:-]`, non-empty).
-fn validate_handler_name(name: &str) -> Result<(), ServiceRegistryError> {
+pub(crate) fn validate_handler_name(name: &str) -> Result<(), ServiceRegistryError> {
     if name.trim().is_empty() {
         return Err(ServiceRegistryError::EmptyName);
     }

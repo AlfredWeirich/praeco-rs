@@ -357,6 +357,9 @@ impl RouterService {
 /// traffic: an `aggregate` route is healthy only when **every `required` sub-target** has at least
 /// one available upstream (or, if all targets are optional, when at least one sub-target does).
 fn is_route_healthy(route: &ParsedRoute) -> bool {
+    if route.backend_type.is_local_backend() {
+        return true;
+    }
     if route.backend_type == RouteBackendType::Aggregate {
         let has_required = route.aggregate_targets.iter().any(|sub| sub.required);
         if has_required {
@@ -709,6 +712,13 @@ impl Service<Request<SrvBody>> for RouterService {
                     )
                     .await
                 }
+                RouteBackendType::Web
+                | RouteBackendType::StaticFiles
+                | RouteBackendType::Redirect
+                | RouteBackendType::Mock => Ok(build_error_response(
+                    "Not Implemented",
+                    StatusCode::NOT_IMPLEMENTED,
+                )),
             }
         })
     }

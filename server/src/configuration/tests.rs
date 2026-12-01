@@ -2222,3 +2222,538 @@ enabled = []
         assert!(!compiled.match_request("GET", "/subject").unwrap().allows_l2());
         assert!(compiled.match_request("GET", "/subject-l2").unwrap().allows_l2());
     }
+
+    fn dummy_registered_service() -> crate::BoxedCloneService {
+        use crate::{BoxCloneSyncServiceExt, ServiceRespBody, SrvBody, build_infallible_response};
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+
+        tower::service_fn(|_req: hyper::Request<SrvBody>| async {
+            let body = Full::new(Bytes::from_static(b"ok"))
+                .map_err(crate::SrvError::from)
+                .boxed();
+            Ok::<hyper::Response<ServiceRespBody>, crate::SrvError>(build_infallible_response(
+                hyper::StatusCode::OK,
+                None,
+                body,
+            ))
+        })
+        .boxed_clone_sync()
+    }
+
+    #[test]
+    fn test_service_web_validation_inheritance_and_config_override() {
+        let mut reg = crate::ServiceRegistry::new();
+        let mut get_map = HashMap::new();
+        get_map.insert("/orders/*".to_string(), vec!["^/orders/[0-9]+$".to_string()]);
+        let default_ap = AllowedPathes {
+            get: Some(get_map),
+            ..Default::default()
+        };
+        let mut default_rbac = HashMap::new();
+        default_rbac.insert(
+            "GET /orders/*".to_string(),
+            vec![UserRole("Admin".to_string())],
+        );
+        reg.register_service_with_rules(
+            "orders_app",
+            dummy_registered_service(),
+            Some(default_ap),
+            Some(default_rbac),
+        )
+        .expect("register orders_app");
+
+        // 1. Fails closed without registry or unknown/missing web_handler
+        let toml_web = r#"
+            name = "web_srv"
+            ip = "127.0.0.1"
+            port = 8443
+            protocol = "http"
+            service = "Web"
+            web_handler = "orders_app"
+
+            [Layers]
+            enabled = ["Inspection", "Rbac"]
+        "#;
+        let mut missing_reg: ServerConfig = toml::from_str(toml_web).unwrap();
+        assert!(missing_reg.finalize().is_err());
+
+        let mut missing_handler: ServerConfig = toml::from_str(
+            r#"
+            name = "web_srv"
+            ip = "127.0.0.1"
+            port = 8443
+            protocol = "http"
+            service = "Web"
+            [Layers]
+            enabled = []
+            "#,
+        )
+        .unwrap();
+        assert!(missing_handler.finalize_with_registry(Some(&reg)).is_err());
+
+        // 2. Inherits WAF & RBAC defaults when omitted in Config.toml
+        let mut inherited: ServerConfig = toml::from_str(toml_web).unwrap();
+        inherited.finalize_with_registry(Some(&reg)).unwrap();
+        let ap = inherited.compiled_allowed_pathes.as_ref().unwrap();
+        assert!(ap.is_allowed("GET", "/orders/42", ""));
+        assert!(!ap.is_allowed("GET", "/orders/abc", ""));
+        let rbac = inherited.compiled_rbac.as_ref().unwrap();
+        assert_eq!(
+            rbac.match_request("GET", "/orders/42"),
+            Some(&[UserRole("Admin".to_string())][..])
+        );
+
+        // 3. Works without "Rbac" in Layers.enabled (does not trigger unused [Server.rbac] error)
+        let mut no_rbac_layer: ServerConfig = toml::from_str(
+            r#"
+            name = "web_srv_no_rbac"
+            ip = "127.0.0.1"
+            port = 8443
+            protocol = "http"
+            service = "Web"
+            web_handler = "orders_app"
+
+            [Layers]
+            enabled = ["Inspection"]
+            "#,
+        )
+        .unwrap();
+        no_rbac_layer.finalize_with_registry(Some(&reg)).unwrap();
+        assert!(no_rbac_layer.rbac.is_none());
+        assert!(no_rbac_layer.compiled_rbac.is_none());
+
+        // 4. Explicit Config.toml [AllowedPathes] and [rbac] override WebRouter defaults
+        let mut overridden: ServerConfig = toml::from_str(
+            r#"
+            name = "web_srv_override"
+            ip = "127.0.0.1"
+            port = 8443
+            protocol = "http"
+            service = "Web"
+            web_handler = "orders_app"
+
+            [AllowedPathes.GET]
+            "/override" = ["^/override$"]
+
+            [rbac]
+            "GET /override" = ["Viewer"]
+
+            [Layers]
+            enabled = ["Inspection", "Rbac"]
+            "#,
+        )
+        .unwrap();
+        overridden.finalize_with_registry(Some(&reg)).unwrap();
+        let ov_ap = overridden.compiled_allowed_pathes.as_ref().unwrap();
+        assert!(ov_ap.is_allowed("GET", "/override", ""));
+        assert!(!ov_ap.is_allowed("GET", "/orders/42", ""));
+        let ov_rbac = overridden.compiled_rbac.as_ref().unwrap();
+        assert_eq!(
+            ov_rbac.match_request("GET", "/override"),
+            Some(&[UserRole("Viewer".to_string())][..])
+        );
+        assert!(ov_rbac.match_request("GET", "/orders/42").is_none());
+
+        // 5. Rejects web_handler on non-Web service and ReverseRoutes on service = "Web"
+        let mut wrong_svc: ServerConfig = toml::from_str(
+            r#"
+            name = "echo_with_web_handler"
+            ip = "127.0.0.1"
+            port = 8080
+            protocol = "http"
+            service = "Echo"
+            web_handler = "orders_app"
+            [Layers]
+            enabled = []
+            "#,
+        )
+        .unwrap();
+        assert!(wrong_svc.finalize_with_registry(Some(&reg)).is_err());
+
+        let mut web_with_routes: ServerConfig = toml::from_str(
+            r#"
+            name = "web_with_routes"
+            ip = "127.0.0.1"
+            port = 8080
+            protocol = "http"
+            service = "Web"
+            web_handler = "orders_app"
+            [Layers]
+            enabled = []
+            [ReverseRoutes."/"]
+            backend_type = "mock"
+            mock_body = "hi"
+            "#,
+        )
+        .unwrap();
+        assert!(web_with_routes.finalize_with_registry(Some(&reg)).is_err());
+
+        #[cfg(feature = "web")]
+        {
+            let web_router = crate::web::WebRouter::new()
+                .get_with_roles("/hello", &["Guest"], || async { "hi" })
+                .unwrap();
+            let mut web_reg = crate::ServiceRegistry::new();
+            web_reg.register_web("hello_web", web_router).unwrap();
+            let mut srv: ServerConfig = toml::from_str(
+                r#"
+                name = "hello_srv"
+                ip = "127.0.0.1"
+                port = 8080
+                protocol = "http"
+                service = "Web"
+                web_handler = "hello_web"
+                [Layers]
+                enabled = ["Inspection", "Rbac"]
+                "#,
+            )
+            .unwrap();
+            srv.finalize_with_registry(Some(&web_reg)).unwrap();
+            assert!(srv.compiled_allowed_pathes.as_ref().unwrap().is_allowed("GET", "/hello", ""));
+            assert_eq!(
+                srv.compiled_rbac.as_ref().unwrap().match_request("GET", "/hello"),
+                Some(&[UserRole("Guest".to_string())][..])
+            );
+        }
+    }
+
+    #[test]
+    fn test_route_backend_web_validation_and_optional_router_params() {
+        let mut reg = crate::ServiceRegistry::new();
+        reg.register_service("new_orders", dummy_registered_service())
+            .unwrap();
+
+        // Pure local router omits [RouterParams] and populates RouterParams::default()
+        let mut pure_local: ServerConfig = toml::from_str(
+            r#"
+            name = "local_router"
+            ip = "127.0.0.1"
+            port = 8080
+            protocol = "http"
+            service = "Router"
+            [Layers]
+            enabled = []
+
+            [ReverseRoutes."/api/orders/"]
+            backend_type = "web"
+            handler = "new_orders"
+
+            [ReverseRoutes."/stripped/"]
+            backend_type = "web"
+            handler = "new_orders"
+            strip_prefix = true
+            "#,
+        )
+        .unwrap();
+        assert!(pure_local.router_params.is_none());
+        pure_local.finalize_with_registry(Some(&reg)).unwrap();
+        assert!(pure_local.router_params.is_some());
+
+        let r_orders = pure_local
+            .parsed_routes
+            .iter()
+            .find(|r| r.prefix == "/api/orders/")
+            .unwrap();
+        assert!(matches!(
+            r_orders.local_backend,
+            Some(ParsedLocalBackend::Web { ref handler, strip_prefix: false }) if handler == "new_orders"
+        ));
+        let r_stripped = pure_local
+            .parsed_routes
+            .iter()
+            .find(|r| r.prefix == "/stripped/")
+            .unwrap();
+        assert!(matches!(
+            r_stripped.local_backend,
+            Some(ParsedLocalBackend::Web { ref handler, strip_prefix: true }) if handler == "new_orders"
+        ));
+
+        // Mixing with an upstream 'rest' route still leaves router_params = None unless configured
+        let mut mixed: ServerConfig = toml::from_str(
+            r#"
+            name = "mixed_router"
+            ip = "127.0.0.1"
+            port = 8080
+            protocol = "http"
+            service = "Router"
+            [Layers]
+            enabled = []
+
+            [ReverseRoutes."/api/orders/"]
+            backend_type = "web"
+            handler = "new_orders"
+
+            [ReverseRoutes."/"]
+            backend_type = "rest"
+            upstreams = ["http://127.0.0.1:9000"]
+            "#,
+        )
+        .unwrap();
+        mixed.finalize_with_registry(Some(&reg)).unwrap();
+        assert!(mixed.router_params.is_none());
+
+        // Reject unregistered handler, non-empty upstreams, and targets
+        for bad_route in [
+            r#"
+            [ReverseRoutes."/w"]
+            backend_type = "web"
+            handler = "missing_handler"
+            "#,
+            r#"
+            [ReverseRoutes."/w"]
+            backend_type = "web"
+            handler = "new_orders"
+            upstreams = ["http://127.0.0.1:8080"]
+            "#,
+            r#"
+            [ReverseRoutes."/w"]
+            backend_type = "web"
+            handler = "new_orders"
+            [[ReverseRoutes."/w".targets]]
+            key = "a"
+            path = "/a"
+            upstreams = ["http://127.0.0.1:8080"]
+            "#,
+        ] {
+            let full = format!(
+                r#"
+                name = "bad_web_route"
+                ip = "127.0.0.1"
+                port = 8080
+                protocol = "http"
+                service = "Router"
+                [Layers]
+                enabled = []
+                {bad_route}
+                "#
+            );
+            let mut srv: ServerConfig = toml::from_str(&full).unwrap();
+            assert!(
+                srv.finalize_with_registry(Some(&reg)).is_err(),
+                "Expected validation failure for:\n{bad_route}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_route_backend_redirect_security_validation_s03() {
+        for (status, target, preserve) in [
+            (301u16, "/dashboard", false),
+            (302, "/v2", true),
+            (307, "https://app.example.com/login", false),
+            (308, "http://internal.example.com:8080/ok", true),
+        ] {
+            let toml_str = format!(
+                r#"
+                name = "redir_ok"
+                ip = "127.0.0.1"
+                port = 8080
+                protocol = "http"
+                service = "Router"
+                [Layers]
+                enabled = []
+                [ReverseRoutes."/old"]
+                backend_type = "redirect"
+                redirect_status = {status}
+                redirect_target = "{target}"
+                preserve_path = {preserve}
+                "#
+            );
+            let mut srv: ServerConfig = toml::from_str(&toml_str).unwrap();
+            srv.finalize().expect("valid redirect must pass");
+            assert!(srv.router_params.is_some());
+            let parsed = &srv.parsed_routes[0];
+            match &parsed.local_backend {
+                Some(ParsedLocalBackend::Redirect {
+                    status: st,
+                    static_location,
+                    preserve_path,
+                    ..
+                }) => {
+                    assert_eq!(st.as_u16(), status);
+                    assert_eq!(*preserve_path, preserve);
+                    assert_eq!(static_location.is_some(), !preserve);
+                }
+                other => panic!("unexpected local_backend: {other:?}"),
+            }
+        }
+
+        // Security negative cases (S-03)
+        let bad_cases = [
+            ("200", "\"/dashboard\"", "invalid status 200"),
+            ("404", "\"/dashboard\"", "invalid status 404"),
+            ("301", "\"/bad\\r\\nInjected: 1\"", "CRLF injection"),
+            ("301", "\"/bad\\u0000null\"", "NUL byte"),
+            ("302", "\"//evil.example.com\"", "protocol-relative // open redirect"),
+            ("302", "\"/\\\\evil.example.com\"", "backslash open redirect"),
+            ("302", "\"javascript:alert(1)\"", "javascript scheme"),
+            ("302", "\"data:text/html,<script>\"", "data scheme"),
+            ("302", "\"evil.example.com/path\"", "relative host without leading slash"),
+            ("302", "\" https://example.com \"", "untrimmed whitespace"),
+        ];
+        for (status, target, label) in bad_cases {
+            let toml_str = format!(
+                r#"
+                name = "redir_bad"
+                ip = "127.0.0.1"
+                port = 8080
+                protocol = "http"
+                service = "Router"
+                [Layers]
+                enabled = []
+                [ReverseRoutes."/old"]
+                backend_type = "redirect"
+                redirect_status = {status}
+                redirect_target = {target}
+                "#
+            );
+            let mut srv: ServerConfig = toml::from_str(&toml_str).unwrap();
+            assert!(srv.finalize().is_err(), "Redirect must reject {label}");
+        }
+
+        // Non-empty upstreams on redirect fails closed
+        let mut with_upstreams: ServerConfig = toml::from_str(
+            r#"
+            name = "redir_up"
+            ip = "127.0.0.1"
+            port = 8080
+            protocol = "http"
+            service = "Router"
+            [Layers]
+            enabled = []
+            [ReverseRoutes."/old"]
+            backend_type = "redirect"
+            redirect_target = "/new"
+            upstreams = ["http://127.0.0.1:8080"]
+            "#,
+        )
+        .unwrap();
+        assert!(with_upstreams.finalize().is_err());
+    }
+
+    #[test]
+    fn test_route_backend_static_files_and_mock_validation_s04() {
+        let mock_file = std::env::temp_dir()
+            .join(format!("praeco_mock_cfg_{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&mock_file, br#"{"from":"file"}"#).unwrap();
+        let mock_file_str = mock_file.to_str().unwrap().replace('\\', "\\\\");
+
+        let valid_toml = format!(
+            r#"
+            name = "local_assets_and_mocks"
+            ip = "127.0.0.1"
+            port = 8080
+            protocol = "http"
+            service = "Router"
+            [Layers]
+            enabled = []
+
+            [ReverseRoutes."/"]
+            backend_type = "static"
+            root_dir = "."
+            spa_fallback = true
+
+            [ReverseRoutes."/stub-inline"]
+            backend_type = "stub"
+            mock_status = 200
+            mock_content_type = "application/json"
+            mock_body = '{{"ok":true}}'
+
+            [ReverseRoutes."/stub-file"]
+            backend_type = "mock"
+            mock_status = 201
+            mock_body_file = "{mock_file_str}"
+
+            [ReverseRoutes."/stub-empty"]
+            backend_type = "mock"
+            mock_status = 204
+            "#
+        );
+        let mut srv: ServerConfig = toml::from_str(&valid_toml).unwrap();
+        srv.finalize().expect("valid static/mock config must pass");
+        let _ = std::fs::remove_file(&mock_file);
+
+        let r_file = srv
+            .parsed_routes
+            .iter()
+            .find(|r| r.prefix == "/stub-file")
+            .unwrap();
+        assert!(matches!(
+            r_file.local_backend,
+            Some(ParsedLocalBackend::Mock { status, ref body, .. })
+                if status == hyper::StatusCode::CREATED && body == &Bytes::from_static(br#"{"from":"file"}"#)
+        ));
+
+        let r_static = srv
+            .parsed_routes
+            .iter()
+            .find(|r| r.prefix == "/")
+            .unwrap();
+        assert!(matches!(
+            r_static.local_backend,
+            Some(ParsedLocalBackend::StaticFiles {
+                spa_fallback: true,
+                strip_prefix: true,
+                ref index_file,
+                ..
+            }) if index_file == "index.html"
+        ));
+
+        // Security negative checks for static_files and mock (S-04)
+        for bad_route in [
+            r#"
+            [ReverseRoutes."/s"]
+            backend_type = "static_files"
+            root_dir = "   "
+            "#,
+            r#"
+            [ReverseRoutes."/s"]
+            backend_type = "static_files"
+            root_dir = "."
+            index_file = "../secret.txt"
+            "#,
+            r#"
+            [ReverseRoutes."/s"]
+            backend_type = "static_files"
+            root_dir = "."
+            index_file = "sub/index.html"
+            "#,
+            r#"
+            [ReverseRoutes."/m"]
+            backend_type = "mock"
+            mock_body = "a"
+            mock_body_file = "b.json"
+            "#,
+            r#"
+            [ReverseRoutes."/m"]
+            backend_type = "mock"
+            mock_status = 999
+            mock_body = "a"
+            "#,
+            r#"
+            [ReverseRoutes."/m"]
+            backend_type = "mock"
+            mock_content_type = "text/plain\r\nEvil: 1"
+            mock_body = "a"
+            "#,
+        ] {
+            let full = format!(
+                r#"
+                name = "bad_static_mock"
+                ip = "127.0.0.1"
+                port = 8080
+                protocol = "http"
+                service = "Router"
+                [Layers]
+                enabled = []
+                {bad_route}
+                "#
+            );
+            let mut bad_srv: ServerConfig = toml::from_str(&full).unwrap();
+            assert!(
+                bad_srv.finalize().is_err(),
+                "Expected rejection for:\n{bad_route}"
+            );
+        }
+    }

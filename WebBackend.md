@@ -1,7 +1,7 @@
 # Implementierungsplan: Hybrid `Web`-Backend (`ServiceRegistry`) & Deklarative Router-Backends
 
 **Stand:** 01.12.2026  
-**Status:** In Umsetzung auf Branch `feat/web-backend` (**Schritt 1 abgeschlossen**; Roadmap-Punkte 1 & 4 aus [Readme.md](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/Readme.md#L125-L140))  
+**Status:** In Umsetzung auf Branch `feat/web-backend` (**Schritte 1–2 abgeschlossen**; Roadmap-Punkte 1 & 4 aus [Readme.md](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/Readme.md#L125-L140))  
 **Neue externe Crate-Dependencies:** `0` (nutzt ausschließlich bestehende Workspace-Crates: `tower`, `tower-http`, `matchit`, `hyper`, `bytes`, `arc-swap`)  
 **Bezug im Code:**
 - Web-Router & Extraktoren: [server/src/web.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/web.rs)
@@ -267,14 +267,13 @@ enabled = ["TraceId", "PathSanitizer", "Inspection", "Rbac", "Compression"]
 - **Umgesetzt:** `ServiceRegistry`, `RegisteredService`, `ServiceRegistryError` (`thiserror`, `EmptyName` / `InvalidName` / `DuplicateName`), `register_service`, `register_service_with_rules`, `#[cfg(feature = "web")] register_web` (übernimmt abgeleitete WAF-`AllowedPathes` und `Rbac`-Regeln aus `WebRouter`), Introspection-Helfer (`get`, `contains`, `len`, `is_empty`, `names`, `ptr_eq`).
 - **Verifiziert:** `cargo test -p praeco-rs --lib registry` (**3 passed, 0 failed**), `cargo test -p praeco-rs --features web --lib registry` (**4 passed, 0 failed**), `cargo check` (`default`, `--no-default-features`, `--features "web,cache-l2-chaos"`) sowie `cargo clippy -- -D warnings` (Workspace Default & `--features "web,cache-l2-chaos"`) grün.
 
-### Schritt 2: Konfigurationsschema & Fail-Closed-Validierung (`configuration/mod.rs`)
-- **Dateien:** `server/src/configuration/mod.rs`, `server/src/configuration/tests.rs`.
-- **Inhalt:**
-  - `ServiceType::Web` + `ServerConfig::web_handler`.
-  - `RouteBackendType::{Web, StaticFiles, Redirect, Mock}` + neue optionale Felder auf `RouteConfig` & `ParsedRoute`.
-  - `Config::load_with_registry` / `Config::init_with_registry` / `ServerConfig::finalize_with_registry(&mut self, registry: Option<&ServiceRegistry>)` (bestehende `Config::load` / `ServerConfig::finalize` delegieren mit `None`, 100 % abwärtskompatibel!).
-  - Validierung aller Sicherheitsregeln (`S-02`, `S-03`, `S-04`), Regel-Vererbung (`AllowedPathes` / `rbac` aus `WebRouter` vs. `Config.toml`-Override) und optionale `RouterParams` bei rein lokalen Routen.
-- **Verifikation:** Umfangreiche Schema- und Negativtests in `server/src/configuration/tests.rs`.
+### Schritt 2: Konfigurationsschema & Fail-Closed-Validierung (`configuration/mod.rs`) *( ✅ abgeschlossen)*
+- **Dateien:** [configuration/mod.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/configuration/mod.rs), [configuration/tests.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/configuration/tests.rs), [registry.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/registry.rs), [stack.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/stack.rs), [router/mod.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/middleware/router/mod.rs).
+- **Umgesetzt:**
+  - `ServiceType::Web` + `ServerConfig::web_handler`, `RouteBackendType::{Web, StaticFiles, Redirect, Mock}` (`is_local_backend()`), `ParsedLocalBackend` auf `ParsedRoute`, 12 neue optionale Felder auf `RouteConfig` und `Default` für `RouterParams`.
+  - `Config::load_with_registry`, `Config::init_with_registry`, `ServerConfig::finalize_with_registry` und `init_parsed_routes_with_registry` (bestehende APIs delegieren mit `None`), Regel-Vererbung (`AllowedPathes` / `rbac`) aus `WebRouter` mit `Config.toml`-Override, optionale `RouterParams` für rein lokale Router sowie Fail-Closed-Validierung (`S-02` fehlende/unregistrierte Handler, `S-03` Redirect-Status & CRLF/Open-Redirect-Prüfung, `S-04` `index_file`-Traversal & `mock`-Validierung).
+  - Vorbereitende Exhaustive-Match-Updates in `stack.rs`, `router/mod.rs` (`is_route_healthy` für lokale Routen + vorläufige `NOT_IMPLEMENTED`-Arms für Schritt 3/4) sowie Test-Fixtures (`admin.rs`, `aggregator/tests.rs`).
+- **Verifiziert:** `cargo test -p praeco-rs --features web --lib configuration::tests` (**39 passed, 0 failed** inkl. 4 neuen `T-02`-Suites), `cargo check` (`default`, `--no-default-features`, `--features "web,cache-l2-chaos"`) und `cargo clippy -- -D warnings` (Workspace Default & `--features "web,cache-l2-chaos"`) grün.
 
 ### Schritt 3: Stack-Anbindung & `RouterService` für `Web` (`stack.rs` & `router/mod.rs`)
 - **Dateien:** `server/src/stack.rs`, `server/src/middleware/router/mod.rs`, `server/src/lib.rs`.
