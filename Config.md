@@ -39,6 +39,7 @@ Every parameter includes:
    - [Client Certificate Header Forwarding & Anti-Spoofing (`[Server.client_cert_forwarding]`)](#client-certificate-header-forwarding--anti-spoofing-serverclient_cert_forwarding)
 5. [Base Services Deep-Dive](#base-services-deep-dive)
    - [Echo Service (`service = "Echo"`)](#echo-service-service--echo)
+   - [Admin & Telemetry Service (`service = "Admin"` / `backend_type = "admin"`)](#admin--telemetry-service-service--admin--backend_type--admin)
    - [Static File Server & SPA Routing (`service = "StaticFiles"`)](#static-file-server--spa-routing-service--staticfiles)
    - [Identity Provider (`service = "Idp"`)](#identity-provider-service--idp)
    - [Reverse Proxy Router (`service = "Router"`)](#reverse-proxy-router-service--router)
@@ -46,6 +47,7 @@ Every parameter includes:
    - [Mode Comparison: Passthrough vs. Transcoding](#mode-comparison-passthrough-vs-transcoding)
    - [Native gRPC Passthrough (`backend_type = "grpc_passthrough"`)](#native-grpc-passthrough-backend_type--grpc_passthrough)
    - [Dynamic JSON-to-gRPC Transcoding (`backend_type = "grpc"`)](#dynamic-json-to-grpc-transcoding-backend_type--grpc)
+   - [Parallel Fan-Out Aggregator (`backend_type = "aggregate"`)](#parallel-fan-out-aggregator-backend_type--aggregate)
    - [gRPC Server Reflection & Schema Caching](#grpc-server-reflection--schema-caching)
    - [Active Health Checking & Score Metrics for gRPC](#active-health-checking--score-metrics-for-grpc)
    - [HTTP/2 Upstream Connection Pool & Keep-Alive Mechanics](#http2-upstream-connection-pool--keep-alive-mechanics)
@@ -404,7 +406,8 @@ Controls how clients are verified during the TLS handshake or request lifecycle:
 | `"None"` | Public access. No client certificate is requested during TLS. No JWT verification is performed unless explicitly added to `[Server.Layers]`. | Public APIs, static file downloads, health-check endpoints. |
 | `"ClientCert"` or `"mTLS"` | **Strict mutual TLS (`protocol = "https"` required).** During the TLS handshake, Praeco's `WebPkiClientVerifier` demands a client certificate signed by a CA in `[[Server.client_certs]]`. If missing, expired, or revoked by a CRL, the connection is aborted with a TLS fatal alert before any HTTP data is exchanged. | Zero-Trust microservice communication, enterprise device backends. |
 | `"OptionalClientCert"` | **Permissive mutual TLS (`protocol = "https"` required).** The server requests a client certificate during the TLS handshake (`allow_unauthenticated()`), but allows the connection to proceed if omitted. | **Identity Provider (IdP):** Allows browsers without client certs to load the HTML login page, while allowing mobile scanners to authenticate with device certs. |
-| `"JWT"` | Inbound HTTP requests must contain a valid JWT in `Authorization: Bearer <token>` or in a configured cookie fallback. Validates signature, `iss`, and `aud`. | Web application dashboards, mobile APIs. |
+| `"JWT"` or `"Jwt"` | Inbound HTTP requests must contain a valid JWT in `Authorization: Bearer <token>` or in a configured cookie fallback. Validates signature, `iss`, and `aud`. | Web application dashboards, mobile APIs. |
+| `"OptionalJWT"` or `"OptionalJwt"` | **Permissive JWT authentication.** Requests without a token pass through unauthenticated (with fallback `Guest` role), while invalid, expired, or revoked tokens are still rejected with `401 Unauthorized`. | Mixed public/authenticated APIs combined with path-level `[Server.rbac]` rules. |
 
 ---
 
@@ -415,6 +418,7 @@ Determines what handles the request once it passes all middleware layers:
 | Value | Base Service Description | Required Sibling Section |
 | :--- | :--- | :--- |
 | `"Echo"` | Reflects request method, URI, headers, and body back to client for load testing and latency measurement. | *None* |
+| `"Admin"` | Built-in lock-free telemetry, Prometheus `/metrics`, health, and circuit-breaker control service (can also be mounted inside a `Router` via `backend_type = "admin"` / `"praeco_admin"`). | *None* |
 | `"StaticFiles"` | High-performance static asset server with SPA client-side routing fallback. | `[Server.StaticFilesParams]` |
 | `"Idp"` | Built-in Identity Provider issuing Ed25519-signed JWTs via QR-code or mTLS. | `[Server.IdpParams]` |
 | `"Router"` | Reverse proxy with upstream connection pooling, load balancing, health checks, and gRPC transcoding. | `[Server.ReverseRoutes]` |
@@ -534,7 +538,7 @@ Exposes real-time, lock-free gateway telemetry (server list, connection limits, 
 Can be mounted in two ways:
 1. **Standalone Server (`service = "Admin"`):** Dedicated internal listener (e.g. `127.0.0.1:9090`) strictly serving `/status`, `/upstreams`, `/metrics` (Prometheus exposition format), `/healthz`, and `/health`. Any unrecognized path returns `404 Not Found` (`{"error":"Not Found"}`).
    - **Security Guardrail (Unauthenticated Standalone Admin):** When `authentication = "None"`, `ServerConfig::finalize()` requires `ip` to be a loopback address (`127.0.0.1` or `::1`), disallows `[Server.tunnel]`, and enforces **strict read-only mode** (`POST ?action=...` returns `403 Forbidden`).
-2. **Internal Router Route (`backend_type = "admin"`):** Mounted under any custom path inside an existing `service = "Router"` server (e.g. `[Server.ReverseRoutes."/api/GetPraecoStatus"]`, `upstreams` may be omitted or `[]`), inheriting that server's SNI tunnel, TLS, JWT/mTLS authentication, and RBAC rules. Accepts the mounted prefix itself (`/`), `/status`, `/upstreams`, `/metrics`, `/healthz`, and `/health` relative to the route prefix (`404 Not Found` for unknown sub-paths). Supports optional `POST` circuit control queries (`?action=mark_dead&upstream=<uri>` or `?action=mark_alive&upstream=<uri>`).
+2. **Internal Router Route (`backend_type = "admin"`, alias `"praeco_admin"`):** Mounted under any custom path inside an existing `service = "Router"` server (e.g. `[Server.ReverseRoutes."/api/GetPraecoStatus"]`, `upstreams` may be omitted or `[]`), inheriting that server's SNI tunnel, TLS, JWT/mTLS authentication, and RBAC rules. Accepts the mounted prefix itself (`/`), `/status`, `/upstreams`, `/metrics`, `/healthz`, and `/health` relative to the route prefix (`404 Not Found` for unknown sub-paths). Supports optional `POST` circuit control queries (`?action=mark_dead&upstream=<uri>` or `?action=mark_alive&upstream=<uri>`).
    - **Security Guardrail (Auth & Anti-CSRF / Audit):** Mounted `backend_type = "admin"` routes **require** authentication (`ClientCert`, `OptionalClientCert`, or active `"JWT"` layer) or an active `"Rbac"` layer with `[Server.rbac]`. `POST` control actions reject cross-site browser requests (`Sec-Fetch-Site` other than `same-origin`/`none`) and emit `admin::audit` warning logs.
 
 #### Exposed Prometheus Metrics (`/metrics`)
@@ -608,7 +612,7 @@ Routes are matched using **longest prefix first**. The matched prefix is strippe
 | :--- | :--- | :--- | :--- | :--- |
 | `upstreams` | Array of Strings | **Mandatory** (except `admin`, `aggregate`) | `[]` | List of target backend URLs (e.g. `["https://10.0.0.1:8080", "https://10.0.0.2:8080"]`). Must be omitted or `[]` when `backend_type = "admin"` or `"aggregate"`. |
 | `strategy` | String | Optional | `"RoundRobin"` | Load balancing strategy: `"RoundRobin"`, `"LeastConnections"`, `"Random"`, `"Sticky"` (client IP hash), or `"HighestScore"` (routes to upstream reporting highest score in active health checks). |
-| `backend_type` | String | Optional | `"rest"` | Upstream protocol handler: `"rest"`, `"grpc_passthrough"` (transparent HTTP/2 gRPC framing), `"grpc"` / `"grpc_transcoding"` (JSON-to-Protobuf transcoding via gRPC reflection; bounded by `max_response_bytes` and the 256 MiB global response buffer budget), `"admin"` (internal Praeco telemetry & circuit-breaker status endpoint), or `"aggregate"` / `"fanout"` (parallel fan-out aggregator across REST and gRPC-transcoding sub-targets). |
+| `backend_type` | String | Optional | `"rest"` | Upstream protocol handler: `"rest"`, `"grpc_passthrough"` (transparent HTTP/2 gRPC framing), `"grpc"` / `"grpc_transcoding"` (JSON-to-Protobuf transcoding via gRPC reflection; bounded by `max_response_bytes` and the 256 MiB global response buffer budget), `"admin"` / `"praeco_admin"` (internal Praeco telemetry & circuit-breaker status endpoint), or `"aggregate"` / `"fanout"` (parallel fan-out aggregator across REST and gRPC-transcoding sub-targets). |
 | `targets` | Array of Tables | **Mandatory** for `aggregate` | `[]` | Sub-target definitions (`[[Server.ReverseRoutes."/path".targets]]`) when `backend_type = "aggregate"`. Each target specifies `key`, `backend_type` (`"rest"` or `"grpc_transcoding"`), `upstreams`, `path`, optional `method`, and `required` (default `true`). |
 | `cooldown_seconds` | Integer | Optional | `10` | Seconds a dead (`CircuitState::Open`) upstream is benched before a single probe request is allowed in `HalfOpen` state. |
 | `max_retries` | Integer | Optional | `2` | Automatic retries on alternate healthy nodes (on TCP/timeout errors or `502`/`503`/`504` outlier responses) before returning to client. |
@@ -769,14 +773,16 @@ strategy = "RoundRobin"
 backend_type = "grpc" # Enables dynamic transcoding
 ```
 
-#### Parallel Fan-Out Aggregator (`backend_type = "aggregate"`)
+---
+
+### Parallel Fan-Out Aggregator (`backend_type = "aggregate"`)
 
 An `aggregate` route accepts a single client `GET` or `POST` request (other HTTP methods return `405 Method Not Allowed`), fans out concurrently across multiple `rest` and `grpc_transcoding` sub-targets—each with its own independent load balancer, 3-state circuit breaker, active health checks, and gRPC reflection schema cache—and assembles their JSON responses into a single JSON object keyed by `target.key`.
 
 > [!NOTE]
 > `[[Server]]` configures **only** Praeco's own gateway listener (e.g. `127.0.0.1:8080`). Each target's `upstreams` list defines the external backend endpoints Praeco fans out to; Praeco does not spawn those backend services itself.
 
-##### Route-Level Parameters (`[Server.ReverseRoutes."/path"]`)
+#### Route-Level Parameters (`[Server.ReverseRoutes."/path"]`)
 
 | Parameter | Data Type | Requirement | Default Value | Description & Runtime Behavior |
 | :--- | :--- | :--- | :--- | :--- |
@@ -788,7 +794,7 @@ An `aggregate` route accepts a single client `GET` or `POST` request (other HTTP
 | `max_request_bytes` | Integer | Optional | `4194304` (4 MiB) | Maximum incoming request body size buffered in RAM (`> 0`). Oversized payloads are rejected early with `413 Payload Too Large`. |
 | `max_response_bytes` | Integer | Optional | `4194304` (4 MiB) | Cumulative response memory cap across all sub-targets (`> 0`, returning `502 Bad Gateway` if exceeded). Additionally bounded by the process-wide 256 MiB `BufferBudget` (`503 Service Unavailable` when exhausted), with incremental RAII memory release as `ChunkedBytesBody` streams frames to Hyper. |
 
-##### Sub-Target Parameters (`[[Server.ReverseRoutes."/path".targets]]`)
+#### Sub-Target Parameters (`[[Server.ReverseRoutes."/path".targets]]`)
 
 | Parameter | Data Type | Requirement | Default Value | Description & Runtime Behavior |
 | :--- | :--- | :--- | :--- | :--- |
@@ -810,7 +816,7 @@ An `aggregate` route accepts a single client `GET` or `POST` request (other HTTP
 
 - **gRPC Status Mapping:** For `grpc_transcoding` targets, non-zero `grpc-status` headers/trailers (both Trailers-Only and trailing error frames after data) are mapped to HTTP statuses (`NOT_FOUND` → `404`, `UNAVAILABLE` → `503`, `DEADLINE_EXCEEDED` → `504`, `PERMISSION_DENIED` → `403`, `UNAUTHENTICATED` → `401`, etc.) and reported with `"grpc_status"` inside `"_errors"` for optional targets.
 
-##### Example Configuration & Request/Response Flow
+#### Example Configuration & Request/Response Flow
 
 ```toml
 [Server.ReverseRoutes."/api/dashboard"]
@@ -877,7 +883,7 @@ Merged `200 OK` response (or graceful degradation if `notifications` exceeds `ti
 }
 ```
 
-##### Runnable End-to-End Example
+#### Runnable End-to-End Example
 
 A complete, self-contained workspace crate demonstrating this exact setup (Tonic gRPC backend with `v1alpha`/`v1` Server Reflection + Hyper REST backend + Praeco `Config.toml`) is available under [`server/examples/aggregate_fanout/`](server/examples/aggregate_fanout/README.md):
 
