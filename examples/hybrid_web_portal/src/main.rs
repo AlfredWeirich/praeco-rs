@@ -5,6 +5,66 @@
 //! in a [`ServiceRegistry`] and delegates listener management, TLS/mTLS, `SIGHUP` hot-reloads,
 //! WAF/RBAC enforcement, static SPA hosting, edge redirects, mocks, caching, and `/_admin`
 //! telemetry to a declarative [`Config.toml`](../Config.toml) via [`praeco_rs::run_cli_with_registry`].
+//!
+//! ## Interaktives Testen
+//!
+//! ### 1. Server starten
+//! Vom Workspace-Root aus (nutzt automatisch `examples/hybrid_web_portal/Config.toml`):
+//! ```bash
+//! cargo run -p hybrid_web_portal
+//! ```
+//! Optional mit explizitem Config-Pfad:
+//! ```bash
+//! cargo run -p hybrid_web_portal -- examples/hybrid_web_portal/Config.toml
+//! ```
+//! Der Server lauscht anschließend auf `http://127.0.0.1:8080`.
+//!
+//! ### 2. Im Browser testen (SPA UI)
+//! Öffne `http://127.0.0.1:8080/` im Browser (oder `http://127.0.0.1:8080/orders` für
+//! das SPA-Fallback-Routing). Über die Weboberfläche lassen sich Bestellungen anzeigen,
+//! nach Währung filtern, neue Bestellungen anlegen und der `/stub`-Endpunkt testen.
+//!
+//! ### 3. Mit `curl` im zweiten Terminal testen
+//! ```bash
+//! # 1) Statische SPA-Startseite & SPA-Fallback (`static_files`)
+//! curl -i http://127.0.0.1:8080/
+//! curl -i http://127.0.0.1:8080/orders
+//!
+//! # 2) Edge-Redirect 301 (`redirect`)
+//! curl -i http://127.0.0.1:8080/old
+//!
+//! # 3) Deklarativer JSON-Mock (`mock`)
+//! curl -i http://127.0.0.1:8080/stub
+//!
+//! # 4) In-Process Rust WebRouter (`web`) + L1-Cache (1. Aufruf MISS, 2. Aufruf HIT im Header `x-praeco-cache`)
+//! curl -i http://127.0.0.1:8080/api/orders
+//! curl -i http://127.0.0.1:8080/api/orders
+//!
+//! # 5) Query-Filter (laut Config.toml erlaubt: EUR oder USD) & Einzelabruf
+//! curl -i "http://127.0.0.1:8080/api/orders?currency=EUR"
+//! curl -i http://127.0.0.1:8080/api/orders/1
+//!
+//! # 6) Neue Bestellung anlegen (POST invalidiert den Cache-Namespace `hybrid_portal`)
+//! curl -i -X POST http://127.0.0.1:8080/api/orders \
+//!   -H "Content-Type: application/json" \
+//!   -d '{"item":"Edge Sensor","currency":"EUR","amount_cents":19900}'
+//!
+//! # Danach liefert GET /api/orders wieder `x-praeco-cache: MISS` inkl. der neuen Bestellung:
+//! curl -i http://127.0.0.1:8080/api/orders
+//!
+//! # 7) Security-Checks: WAF (`Inspection`) & RBAC (ohne Admin-Rolle -> 403 Forbidden)
+//! curl -i "http://127.0.0.1:8080/api/orders?currency=INVALID"
+//! curl -i http://127.0.0.1:8080/_admin/status
+//! ```
+//!
+//! ### 4. Hot-Reload (`SIGHUP`) & automatisierter Integrationstest
+//! ```bash
+//! # Laufenden Prozess bei geänderter Config.toml neu laden:
+//! pkill -HUP -f hybrid_web_portal
+//!
+//! # Automatisierten Full-Stack-Test ausführen:
+//! cargo test -p hybrid_web_portal
+//! ```
 
 use std::sync::Arc;
 
@@ -14,26 +74,44 @@ use praeco_rs::web::{Json, Path, Query, TraceId, UserRoles, WebRouter};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
+/// Domain model representing a single order stored in the in-memory example store.
 #[derive(Clone, Debug, Serialize)]
 struct Order {
+    /// Unique, monotonically increasing order identifier.
     id: u64,
+    /// Human-readable product or service name.
     item: String,
+    /// ISO-4217 currency code (e.g. `"EUR"`, `"USD"`).
     currency: String,
+    /// Price in minor currency units (cents) to avoid floating-point rounding issues.
     amount_cents: u64,
 }
 
+/// Optional query parameters accepted by `GET /api/orders`.
+///
+/// Note that Praeco's `Inspection` WAF layer in `Config.toml` already restricts
+/// `?currency=` to `EUR` or `USD` before the request reaches the Rust handler.
 #[derive(Debug, Deserialize)]
 struct OrdersQuery {
+    /// Optional case-insensitive currency filter (e.g. `?currency=EUR`).
     currency: Option<String>,
 }
 
+/// JSON request payload expected by `POST /api/orders`.
 #[derive(Debug, Deserialize)]
 struct CreateOrder {
+    /// Product or service name for the new order.
     item: String,
+    /// Currency code for the order amount.
     currency: String,
+    /// Order amount in minor units (cents).
     amount_cents: u64,
 }
 
+/// Creates the initial thread-safe, in-memory order store pre-populated with sample data.
+///
+/// Wrapped in `Arc<RwLock<_>>` so concurrent async handlers can read in parallel (`read()`)
+/// while `POST /api/orders` acquires exclusive write access (`write()`).
 fn seeded_orders() -> Arc<RwLock<Vec<Order>>> {
     Arc::new(RwLock::new(vec![
         Order {
@@ -52,7 +130,20 @@ fn seeded_orders() -> Arc<RwLock<Vec<Order>>> {
 }
 
 /// Builds the [`ServiceRegistry`] containing the in-process `"orders_api"` [`WebRouter`].
+///
+/// The registered name `"orders_api"` must match `handler = "orders_api"` in
+/// `examples/hybrid_web_portal/Config.toml` under `[Server.ReverseRoutes."/api/orders/"]`.
+/// Because `strip_prefix = false` is configured there, the router receives the full
+/// `/api/orders...` request paths directly without prefix rewriting.
+///
+/// # Endpoints registered
+/// - `GET /api/orders` — lists orders (with optional `?currency=` filter) and echoes
+///   Praeco's injected [`UserRoles`] and [`TraceId`] extensions.
+/// - `GET /api/orders/{id}` — returns a single order by numeric `id`, or `404 Not Found`.
+/// - `POST /api/orders` — appends a new [`Order`] and returns `201 Created`; `Config.toml`
+///   automatically invalidates the `"hybrid_portal"` cache namespace on `POST /api/orders`.
 fn build_registry() -> anyhow::Result<ServiceRegistry> {
+    // Share the same backing store across all three route closures.
     let store_list = seeded_orders();
     let store_get = Arc::clone(&store_list);
     let store_create = Arc::clone(&store_list);
@@ -78,6 +169,7 @@ fn build_registry() -> anyhow::Result<ServiceRegistry> {
                         Json(serde_json::json!({
                             "source": "in_process_rust",
                             "orders": filtered,
+                            // Demonstrate zero-hop access to Praeco's upstream RBAC & TraceId extensions.
                             "roles": roles.as_slice().iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
                             "trace_id": trace_id,
                         })),
@@ -136,14 +228,21 @@ fn build_registry() -> anyhow::Result<ServiceRegistry> {
             },
         )?;
 
+    // Register the WebRouter once at startup; Praeco validates the name during config load
+    // and on every subsequent SIGHUP hot-reload.
     let mut registry = ServiceRegistry::new();
     registry.register_web("orders_api", orders_router)?;
     Ok(registry)
 }
 
+/// Binary entry point: registers in-process web handlers and hands lifecycle control to Praeco.
+///
+/// When invoked without an explicit config argument (`cargo run -p hybrid_web_portal`),
+/// always switches the working directory to this example crate's manifest directory so it
+/// loads `examples/hybrid_web_portal/Config.toml` (and resolves `root_dir = "public"`) instead
+/// of accidentally picking up a `Config.toml` in the workspace root.
 fn main() -> anyhow::Result<()> {
-    // Allow running `cargo run -p hybrid_web_portal` from either workspace root or crate dir.
-    if std::env::args_os().nth(1).is_none() && !std::path::Path::new("Config.toml").exists() {
+    if std::env::args_os().nth(1).is_none() {
         std::env::set_current_dir(env!("CARGO_MANIFEST_DIR"))?;
     }
     let registry = build_registry()?;
@@ -163,6 +262,8 @@ mod tests {
     };
     use tower::ServiceExt;
 
+    /// Constructs an HTTP request with an optional static JSON/byte payload for in-process
+    /// Tower `ServiceExt::oneshot` testing against the Praeco service stack.
     fn make_req(method: Method, uri: &str, body: Option<&'static [u8]>) -> Request<SrvBody> {
         let srv_body = match body {
             Some(b) => Full::new(Bytes::from_static(b))
@@ -177,6 +278,9 @@ mod tests {
             .expect("valid request")
     }
 
+    /// End-to-end in-process verification of `examples/hybrid_web_portal/Config.toml`:
+    /// covers `static_files` + SPA fallback, `redirect`, `mock`, `web` (`WebRouter`) with
+    /// L1 cache `MISS` -> `HIT` -> `POST` invalidation, WAF `Inspection`, and RBAC `/_admin/status`.
     #[tokio::test]
     async fn test_hybrid_web_portal_config_and_all_routes() -> anyhow::Result<()> {
         praeco_rs::middleware::admin::init_process_start_time();
