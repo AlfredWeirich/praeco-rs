@@ -42,7 +42,9 @@ Every parameter includes:
    - [Admin & Telemetry Service (`service = "Admin"` / `backend_type = "admin"`)](#admin--telemetry-service-service--admin--backend_type--admin)
    - [Static File Server & SPA Routing (`service = "StaticFiles"`)](#static-file-server--spa-routing-service--staticfiles)
    - [Identity Provider (`service = "Idp"`)](#identity-provider-service--idp)
+   - [Hybrid Embedded Rust Web Service (`service = "Web"`)](#hybrid-embedded-rust-web-service-service--web)
    - [Reverse Proxy Router (`service = "Router"`)](#reverse-proxy-router-service--router)
+     - [Local Router Backends (`web`, `static_files`, `redirect`, `mock`)](#local-router-backends-web-static_files-redirect-mock)
 6. [gRPC Architecture & Features Deep-Dive](#grpc-architecture--features-deep-dive)
    - [Mode Comparison: Passthrough vs. Transcoding](#mode-comparison-passthrough-vs-transcoding)
    - [Native gRPC Passthrough (`backend_type = "grpc_passthrough"`)](#native-grpc-passthrough-backend_type--grpc_passthrough)
@@ -421,7 +423,8 @@ Determines what handles the request once it passes all middleware layers:
 | `"Admin"` | Built-in lock-free telemetry, Prometheus `/metrics`, health, and circuit-breaker control service (can also be mounted inside a `Router` via `backend_type = "admin"` / `"praeco_admin"`). | *None* |
 | `"StaticFiles"` | High-performance static asset server with SPA client-side routing fallback. | `[Server.StaticFilesParams]` |
 | `"Idp"` | Built-in Identity Provider issuing Ed25519-signed JWTs via QR-code or mTLS. | `[Server.IdpParams]` |
-| `"Router"` | Reverse proxy with upstream connection pooling, load balancing, health checks, and gRPC transcoding. | `[Server.ReverseRoutes]` |
+| `"Web"` | In-process Rust `WebRouter` or Tower/Tonic `BoxedCloneService` registered in `ServiceRegistry` (`web_handler = "..."`). Automatically inherits default `Inspection` WAF and `Rbac` rules from `WebRouter` when omitted in TOML. | `web_handler` |
+| `"Router"` | Reverse proxy & hybrid router with upstream connection pooling, load balancing, health checks, gRPC transcoding, and local in-process backends (`web`, `static_files`, `redirect`, `mock`, `admin`). | `[Server.ReverseRoutes]` |
 
 ---
 
@@ -601,18 +604,31 @@ The built-in IdP issues Ed25519-signed JWTs via device mTLS authentication or vi
 
 ---
 
-### Reverse Proxy Router (`service = "Router"`)
+### Hybrid Embedded Rust Web Service (`service = "Web"`)
 
-Handles reverse proxying, load balancing, circuit breaking, and gRPC transcoding.
-
-#### Route Definitions (`[Server.ReverseRoutes."/prefix"]`)
-Routes are matched using **longest prefix first**. The matched prefix is stripped from the request URI before forwarding to upstream servers.
+Terminates Praeco's full middleware pipeline directly into a named in-process `WebRouter` or Tower/Tonic `BoxedCloneService` registered via [`ServiceRegistry`](server/src/registry.rs) — with zero loopback network hops and full access to Praeco `SIGHUP` hot-reloads, `includes`, TLS/mTLS/CRL, Relay tunnels, RBAC, Inspection WAF, and L1/L2 caching.
 
 | Parameter | Data Type | Requirement | Default Value | Description & Runtime Behavior |
 | :--- | :--- | :--- | :--- | :--- |
-| `upstreams` | Array of Strings | **Mandatory** (except `admin`, `aggregate`) | `[]` | List of target backend URLs (e.g. `["https://10.0.0.1:8080", "https://10.0.0.2:8080"]`). Must be omitted or `[]` when `backend_type = "admin"` or `"aggregate"`. |
+| `web_handler` | String | **Mandatory** for `service = "Web"` | *None* | Name of the handler registered in `ServiceRegistry` (ASCII alphanumeric, `-`, `_`, `.`; resolved once at startup/`SIGHUP` dry-run; fail-closed if missing). |
+
+- **Default Rule Inheritance & Ops Override:** When `register_web("orders_api", router)` is used, `ServerConfig::finalize_with_registry` automatically inherits `[Server.AllowedPathes]` (when omitted in TOML) and `[Server.rbac]` (when `"Rbac"` is in `enabled` layers and `[Server.rbac]` is omitted in TOML). Explicit `[Server.AllowedPathes]` or `[Server.rbac]` sections in `Config.toml` always take precedence.
+- **No `[Server.ReverseRoutes]`:** Combining multiple handlers, static assets, redirects, or proxy upstreams on one listener uses `service = "Router"` with `backend_type = "web"`.
+
+---
+
+### Reverse Proxy Router (`service = "Router"`)
+
+Handles reverse proxying, load balancing, circuit breaking, gRPC transcoding, and declarative local backends.
+
+#### Route Definitions (`[Server.ReverseRoutes."/prefix"]`)
+Routes are matched using **longest prefix first**. For upstream proxy backends (`rest`, `grpc_*`), the matched prefix is stripped from the upstream request URI unless configured otherwise; local `web` routes default to `strip_prefix = false`, while `static_files` defaults to `strip_prefix = true`.
+
+| Parameter | Data Type | Requirement | Default Value | Description & Runtime Behavior |
+| :--- | :--- | :--- | :--- | :--- |
+| `upstreams` | Array of Strings | **Mandatory** for proxy routes (forbidden on local routes) | `[]` | List of target backend URLs (e.g. `["https://10.0.0.1:8080", "https://10.0.0.2:8080"]`). Must be omitted or `[]` when `backend_type` is `"admin"`, `"aggregate"`, `"web"`, `"static_files"` (`"static"`), `"redirect"`, or `"mock"` (`"stub"`). |
 | `strategy` | String | Optional | `"RoundRobin"` | Load balancing strategy: `"RoundRobin"`, `"LeastConnections"`, `"Random"`, `"Sticky"` (client IP hash), or `"HighestScore"` (routes to upstream reporting highest score in active health checks). |
-| `backend_type` | String | Optional | `"rest"` | Upstream protocol handler: `"rest"`, `"grpc_passthrough"` (transparent HTTP/2 gRPC framing), `"grpc"` / `"grpc_transcoding"` (JSON-to-Protobuf transcoding via gRPC reflection; bounded by `max_response_bytes` and the 256 MiB global response buffer budget), `"admin"` / `"praeco_admin"` (internal Praeco telemetry & circuit-breaker status endpoint), or `"aggregate"` / `"fanout"` (parallel fan-out aggregator across REST and gRPC-transcoding sub-targets). |
+| `backend_type` | String | Optional | `"rest"` | Route backend handler: `"rest"`, `"grpc_passthrough"`, `"grpc"` / `"grpc_transcoding"`, `"admin"` / `"praeco_admin"`, `"aggregate"` / `"fanout"`, or local in-process handlers `"web"`, `"static_files"` (`"static"`), `"redirect"`, `"mock"` (`"stub"`). |
 | `targets` | Array of Tables | **Mandatory** for `aggregate` | `[]` | Sub-target definitions (`[[Server.ReverseRoutes."/path".targets]]`) when `backend_type = "aggregate"`. Each target specifies `key`, `backend_type` (`"rest"` or `"grpc_transcoding"`), `upstreams`, `path`, optional `method`, and `required` (default `true`). |
 | `cooldown_seconds` | Integer | Optional | `10` | Seconds a dead (`CircuitState::Open`) upstream is benched before a single probe request is allowed in `HalfOpen` state. |
 | `max_retries` | Integer | Optional | `2` | Automatic retries on alternate healthy nodes (on TCP/timeout errors or `502`/`503`/`504` outlier responses) before returning to client. |
@@ -627,6 +643,47 @@ Routes are matched using **longest prefix first**. The matched prefix is strippe
 | `strip_cookie_names` | Array of Strings | Optional | `[]` | Specific cookie names to strip from `Cookie` headers while forwarding remaining cookies (automatically includes `[Server.Layers.JWT].cookie_fallback` when configured). Contradicting `strip_cookies = true` is rejected. |
 | `forward_headers` | Array of Strings | Optional | `None` (All non-identity) | Optional strict allowlist of client header names (case-insensitive) for sensitive upstreams (e.g. `["accept", "x-request-id"]`). When set, all unlisted headers except essential HTTP/gRPC wire-framing headers (`host`, `content-type`, `content-length`, `content-encoding`, `accept-encoding`, `te`, `grpc-*`) and Praeco-injected headers (`X-Forwarded-*`, `X-Real-IP`, `Max-Forwards`, `client_cert_forwarding`) are stripped. Hop-by-hop and identity-spoofing headers (`x-forwarded-*`, `x-auth-*`, `x-authenticated-*`, `x-remote-*`, `x-user*`, `x-client-*`, `x-ssl-*`, `ssl-client-*`, `x-original-*`, `x-rewrite-*`, `remote-*`, `true-client-ip`, `cf-connecting-ip`) are always stripped. |
 | `retry_put_delete` | Boolean | Optional | `true` | Controls whether `PUT` and `DELETE` requests are treated as idempotent for automatic failover retries (and retry buffering) on REST routes per RFC 9110. Set to `false` for non-idempotent upstreams so only `GET`, `HEAD`, and `OPTIONS` are retried. |
+
+#### Local Router Backends (`web`, `static_files`, `redirect`, `mock`)
+
+Local route backends sit **behind** Praeco's entire security and caching middleware pipeline (`IpFilter` → `PathSanitizer` → `Inspection` → `JwtAuth` → `Rbac` → `Compression` → `Cache`) and answer requests directly in-process without upstream network hops. When every route in a `service = "Router"` server is local (`web`, `static_files`, `redirect`, `mock`, `admin`), `[Server.RouterParams]` may be omitted.
+
+| `backend_type` | Parameter | Data Type | Requirement | Default | Description & Security Invariants |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `"web"` | `handler` | String | **Mandatory** | *None* | Handler name registered in `ServiceRegistry` (resolved fail-closed at startup/`SIGHUP`; preserves `Authorization`, `Cookie`, and all Praeco `Extensions` for `praeco_rs::web` extractors). |
+| `"web"` | `strip_prefix` | Boolean | Optional | `false` | When `true`, strips the route prefix cleanly before calling the `WebRouter` while preserving query parameters. |
+| `"static_files"` (`"static"`) | `root_dir` | String | **Mandatory** | *None* | Local directory served via `ServeDir` (protected by `PathSanitizerLayer` + `RouterService` traversal checks returning `400 Bad Request` on `..` / `%2e%2e`). |
+| `"static_files"` | `spa_fallback` | Boolean | Optional | `false` | Falls back unknown `GET`/`HEAD` paths to `<root_dir>/<index_file>` for SPA client-side routing. |
+| `"static_files"` | `index_file` | String | Optional | `"index.html"` | Plain filename without `/`, `\`, or `..` used for directory requests and SPA fallback. |
+| `"static_files"` | `strip_prefix` | Boolean | Optional | `true` | Strips the route mount prefix (e.g. `"/assets/"` → `"/app.js"` reads `<root_dir>/app.js`). |
+| `"redirect"` | `redirect_target` | String | **Mandatory** | *None* | Target path (`"/new"` — protocol-relative `"//evil"` and `"/\\evil"` rejected) or explicit `http://`/`https://` URL (CRLF/control-char protected). |
+| `"redirect"` | `redirect_status` | Integer | Optional | `308` | Allowed HTTP redirect status codes: `301`, `302`, `307`, or `308`. |
+| `"redirect"` | `preserve_path` | Boolean | Optional | `false` | Appends the canonicalized request suffix after the route prefix (plus query params) onto `redirect_target`. |
+| `"mock"` (`"stub"`) | `mock_status` | Integer | Optional | `200` | HTTP status code returned (`100..=599`). |
+| `"mock"` | `mock_content_type` | String | Optional | `"application/json"` | Response `Content-Type` header (validated without control characters). |
+| `"mock"` | `mock_body` | String | Optional | `None` | Inline static response body (`Bytes`). Mutually exclusive with `mock_body_file`. |
+| `"mock"` | `mock_body_file` | String | Optional | `None` | File read once into memory at config load/`SIGHUP`. Mutually exclusive with `mock_body`. |
+
+```toml
+# Strangler-Fig Portal on one listener (optional [Server.RouterParams] omitted):
+[Server.ReverseRoutes."/"]
+backend_type = "static_files"
+root_dir = "public"
+spa_fallback = true
+
+[Server.ReverseRoutes."/old"]
+backend_type = "redirect"
+redirect_target = "/orders"
+redirect_status = 301
+
+[Server.ReverseRoutes."/stub"]
+backend_type = "mock"
+mock_body = '{"status":"stub"}'
+
+[Server.ReverseRoutes."/api/orders/"]
+backend_type = "web"
+handler = "orders_api"
+```
 
 #### Upstream Connection Parameters (`[Server.RouterParams]`)
 

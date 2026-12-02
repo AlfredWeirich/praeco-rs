@@ -1,0 +1,91 @@
+###############################################################################
+# PRAECO HYBRID WEB PORTAL EXAMPLE (examples/hybrid_web_portal)
+# Demonstrates Variant 1 (ServiceRegistry / `backend_type = "web"`) + Variant 2
+# (`static_files`, `redirect`, `mock`, `admin`) on a single Config.toml server.
+###############################################################################
+
+# Disable background OTLP export so the example runs standalone without Jaeger.
+enable_opentelemetry = false
+
+[cache]
+enabled = true
+expose_cache_header = true
+max_bytes = 16777216
+default_ttl_seconds = 30
+
+[[Server]]
+name = "hybrid_web_portal"
+ip = "127.0.0.1"
+port = 8080
+protocol = "http"
+authentication = "None"
+service = "Router"
+enabled = true
+graceful_shutdown_timeout_seconds = 5
+
+[Server.Layers]
+enabled = ["TraceId", "Logger", "PathSanitizer", "Inspection", "Rbac", "Compression", "Cache"]
+
+[Server.AllowedPathes.GET]
+"/" = ["^/$"]
+"/app.js" = ['^/app\.js$']
+"/orders*" = ["^/orders(?:/.*)?$"]
+"/old*" = ["^/old(?:/.*)?$"]
+"/stub" = ["^/stub$"]
+"/api/orders" = ['^/api/orders(?:\?currency=(?:EUR|USD))?$']
+"/api/orders/*" = ["^/api/orders/[0-9]+$"]
+"/_admin*" = ["^/_admin(?:/(?:status|upstreams|metrics|healthz|health))?$"]
+
+[Server.AllowedPathes.POST]
+"/api/orders" = ["^/api/orders$"]
+
+[Server.rbac]
+"GET /*" = ["*"]
+"POST /api/orders" = ["*"]
+"GET /_admin" = ["Admin"]
+"GET /_admin/*" = ["Admin"]
+
+[Server.Layers.Cache]
+namespace = "hybrid_portal"
+
+[Server.Layers.Cache.rules."GET /api/orders*"]
+ttl_seconds = 30
+scope = "public"
+expose_cache_header = true
+
+[Server.Layers.Cache.rules."GET /app.js"]
+ttl_seconds = 60
+scope = "public"
+expose_cache_header = true
+
+[Server.Layers.Cache.invalidations]
+"POST /api/orders" = ["hybrid_portal"]
+
+# 1. Static SPA assets (with SPA index.html fallback)
+[Server.ReverseRoutes."/"]
+backend_type = "static_files"
+root_dir = "public"
+spa_fallback = true
+
+# 2. Edge 301 redirect without touching any backend
+[Server.ReverseRoutes."/old"]
+backend_type = "redirect"
+redirect_target = "/orders"
+redirect_status = 301
+
+# 3. Declarative static JSON mock / stub route
+[Server.ReverseRoutes."/stub"]
+backend_type = "mock"
+mock_status = 200
+mock_content_type = "application/json"
+mock_body = '{"service":"hybrid_web_portal","mode":"mock"}'
+
+# 4. In-process Rust `WebRouter` registered in ServiceRegistry under "orders_api"
+[Server.ReverseRoutes."/api/orders/"]
+backend_type = "web"
+handler = "orders_api"
+strip_prefix = false
+
+# 5. Built-in Admin /status & Prometheus /metrics (RBAC-protected above)
+[Server.ReverseRoutes."/_admin"]
+backend_type = "admin"

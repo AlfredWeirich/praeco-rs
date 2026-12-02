@@ -1,7 +1,7 @@
 # Implementierungsplan: Hybrid `Web`-Backend (`ServiceRegistry`) & Deklarative Router-Backends
 
 **Stand:** 01.12.2026  
-**Status:** In Umsetzung auf Branch `feat/web-backend` (**Schritte 1–5 abgeschlossen**; Roadmap-Punkte 1 & 4 aus [Readme.md](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/Readme.md#L125-L140))  
+**Status:** In Umsetzung auf Branch `feat/web-backend` (**Alle Schritte 1–6 abgeschlossen**; Roadmap-Punkte 1 & 4 aus [Readme.md](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/Readme.md#L125-L140))  
 **Neue externe Crate-Dependencies:** `0` (nutzt ausschließlich bestehende Workspace-Crates: `tower`, `tower-http`, `matchit`, `hyper`, `bytes`, `arc-swap`)  
 **Bezug im Code:**
 - Web-Router & Extraktoren: [server/src/web.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/web.rs)
@@ -309,11 +309,17 @@ enabled = ["TraceId", "PathSanitizer", "Inspection", "Rbac", "Compression"]
   - Integrationstests (`--features "web,cache-l2-dragonfly"`): `test_live_reload_strangler_fig_switch_fail_closed_dry_run_and_rollback` (**T-06**, **1 passed**: Live-Switch `rest` → `web`, `/_admin/status`, Fail-Closed-Dry-Run bei `missing_handler`, Rollback `web` → `rest`) sowie `test_unified_hybrid_router_combines_all_six_backend_types` (**1 passed**).
   - `cargo check` (`--workspace --tests`, `--no-default-features`, `--features "web,cache-l2-chaos"`) und `cargo clippy -- -D warnings` (Workspace Default & `--features "web,cache-l2-chaos"`) grün.
 
-### Schritt 6: Beispiel-Crate `examples/hybrid_web_portal` & Dokumentation
-- **Dateien:** `examples/hybrid_web_portal/` (neu im Workspace), `Config.md`, `Readme.md`, `server/CHANGELOG.md`.
-- **Inhalt:**
-  - Kompaktes, ausführbares Beispiel (`cargo run -p hybrid_web_portal` + `cargo test -p hybrid_web_portal`), das auf **einem** Port gleichzeitig eine Mini-SPA (`static_files`), einen `/old`-`redirect`, einen `/stub`-`mock`, einen In-Process-Rust-`WebRouter` (`backend_type = "web"` mit `Path`, `Query`, `Json`, `UserRoles`, `TraceId`) und `/_admin` über eine echte `Config.toml` mit `Cache` + `Rbac` + `Inspection` betreibt.
-  - Dokumentation aller neuen Parameter in `Config.md`, Aktualisierung der Roadmap in `Readme.md` und Eintrag in `server/CHANGELOG.md`.
+### Schritt 6: Beispiel-Crate `examples/hybrid_web_portal` & Dokumentation *( ✅ abgeschlossen)*
+- **Dateien:** [Cargo.toml](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/Cargo.toml), [examples/hybrid_web_portal/](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/examples/hybrid_web_portal/src/main.rs) ([Cargo.toml](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/examples/hybrid_web_portal/Cargo.toml), [Config.toml](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/examples/hybrid_web_portal/Config.toml), [public/index.html](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/examples/hybrid_web_portal/public/index.html), [public/app.js](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/examples/hybrid_web_portal/public/app.js)), [Config.md](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/Config.md), [Readme.md](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/Readme.md), [server/CHANGELOG.md](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/CHANGELOG.md).
+- **Umgesetzt:**
+  - Neue Workspace-Beispiel-Crate `examples/hybrid_web_portal` (`0` neue Dependencies), die auf einem Port `/` (`static_files` + `spa_fallback`), `/old` (`redirect` 301), `/stub` (`mock`), `/api/orders/` (`backend_type = "web"` → `WebRouter` über `ServiceRegistry` + `run_cli_with_registry`) und `/_admin` (`admin`) hinter `Inspection`, `Rbac`, `Compression` und `Cache` (inkl. `POST`-Invalidierung) betreibt.
+  - Dokumentation aller neuen Parameter & Sicherheitsinvarianten (`service = "Web"`, `web_handler`, `backend_type = "web" | "static_files" | "redirect" | "mock"`, optionales `[Server.RouterParams]`) in `Config.md`, Aktualisierung von Features, API-Einstiegspunkten & Roadmap (Punkte 1 & 4 als `✅ Implemented`) plus `hybrid_web_portal`-Quickstart in `Readme.md`, sowie `[Unreleased]`-Eintrag in `server/CHANGELOG.md`.
+- **Verifiziert:**
+  - `cargo check --workspace --tests`, `cargo check -p praeco-rs --tests --no-default-features`, `cargo check -p praeco-rs --tests --features "web,cache-l2-chaos"` → **exit 0**.
+  - `cargo clippy --workspace --all-targets -- -D warnings` & `cargo clippy -p praeco-rs --all-targets --features "web,cache-l2-chaos" -- -D warnings` → **exit 0**.
+  - `cargo test -p hybrid_web_portal` (**T-07**, **1 passed, 0 failed**), `cargo test -p https_web_server` (**2 passed, 0 failed**).
+  - `cargo test -p praeco-rs --features "web,cache-l2-chaos" --lib` (**335 passed, 0 failed**).
+  - `cargo test -p praeco-rs --features "web,cache-l2-dragonfly" --test integration_tests` (**23 passed, 0 failed**).
 
 ---
 

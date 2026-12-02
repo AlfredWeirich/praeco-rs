@@ -56,8 +56,9 @@ With a local Dragonfly container (`./start_dragonfly.sh start && DURATION=3s ./b
 * **Built-in Identity Provider (IdP), Claims Webhook & JWKS**: Issues signed Ed25519 JWTs from mTLS identities (with `OptionalClientCert` support, `iss`/`aud` enforcement, live role-fetching webhooks, `/.well-known/jwks.json`, and `revoke_on_paths` automatic JTI revocation).
 * **Zero-Allocation `IpFilterLayer` & RFC 3986 `PathSanitizerLayer`**: Pre-compiled IPv4/IPv6 CIDR allowlists/blocklists (`deny`-before-`allow`, `PROXY v2` aware) plus mandatory URI canonicalization and path-traversal rejection.
 * **3-State Circuit Breaker, Outlier Detection & Bounded Retry Buffering**: Lock-free `Closed` → `Open` → `HalfOpen` (single-probe) circuit breaking across both single-node and multi-node routes with passive `502`/`503`/`504` & gRPC `UNAVAILABLE` outlier detection, connect-only retry discipline for non-idempotent gRPC calls, and configurable `max_retry_buffer_bytes` (default 64 KiB).
-* **Built-in Admin & Telemetry Service (`Admin`)**: Dedicated `service = "Admin"` listener or router-mounted `backend_type = "admin"` exposing `/healthz` (`/health`), `/status`, `/upstreams`, and Prometheus `/metrics` (with strict label escaping against exposition format injection) with strict `404` routing, per-layer security block counters, circuit-breaker telemetry, response latency EMA, and X.509 certificate / CRL expiration monitoring. Unauthenticated standalone `Admin` listeners are enforced loopback-only and read-only (`POST ?action=...` returns `403`), `backend_type = "admin"` requires authentication or explicit RBAC, and `POST` control actions enforce fail-closed `Sec-Fetch-Site` and `Origin` anti-CSRF checks plus `admin::audit` logging.
-* **Embeddable Library Crate & `cli` Feature Gate (`v0.5.4`)**: Decoupled listener/lifecycle orchestration (`praeco_rs::runner`) and stream-generic Tower stack assembly (`praeco_rs::stack`) from the CLI binary (`src/server.rs`). External Rust applications can depend on `praeco-rs = { version = "0.5.4", default-features = false }` without pulling in `mimalloc`, `tracing-subscriber`, or OTLP exporters, and run full gateway pipelines over TCP, QUIC, Yamux tunnels, or in-memory `tokio::io::duplex` streams.
+* **Built-in Admin & Telemetry Service (`Admin`)**: Dedicated `service = "Admin"` listener or router-mounted `backend_type = "admin"` exposing `/healthz` (`/health`), `/status`, `/upstreams`, and Prometheus `/metrics` (with strict label escaping against exposition format injection) with strict `404` routing, per-layer security block counters, circuit-breaker telemetry, clean local route reporting (`web`, `static_files`, `redirect`, `mock`), response latency EMA, and X.509 certificate / CRL expiration monitoring. Unauthenticated standalone `Admin` listeners are enforced loopback-only and read-only (`POST ?action=...` returns `403`), `backend_type = "admin"` requires authentication or explicit RBAC, and `POST` control actions enforce fail-closed `Sec-Fetch-Site` and `Origin` anti-CSRF checks plus `admin::audit` logging.
+* **Hybrid `Config.toml` + `ServiceRegistry` & Declarative Local `Router` Backends (`web`, `static_files`, `redirect`, `mock`)**: Mount SPAs (`static_files`), edge redirects (`redirect`), and static stubs (`mock`) directly inside `[Server.ReverseRoutes.*]` alongside `rest`/`grpc` upstreams on a single port, or embed named in-process Rust `WebRouter` / Tower / Tonic handlers via `ServiceRegistry` (`service = "Web"` or `backend_type = "web"`) with full `SIGHUP` dry-run hot-reloads (`run_cli_with_registry` / `run_with_config_and_registry`).
+* **Embeddable Library Crate & `cli` Feature Gate**: Decoupled listener/lifecycle orchestration (`praeco_rs::runner`) and stream-generic Tower stack assembly (`praeco_rs::stack`) from the CLI binary (`src/server.rs`). External Rust applications can depend on `praeco-rs = { version = "0.8.3", default-features = false }` without pulling in `mimalloc`, `tracing-subscriber`, or OTLP exporters, and run full gateway pipelines over TCP, QUIC, Yamux tunnels, or in-memory `tokio::io::duplex` streams.
 
 > **Full Changelogs:** See [`server/CHANGELOG.md`](https://github.com/AlfredWeirich/praeco-rs/blob/main/server/CHANGELOG.md) (`praeco-rs`), [`common/CHANGELOG.md`](https://github.com/AlfredWeirich/praeco-rs/blob/main/common/CHANGELOG.md) (`praeco-common`), and [`relay-server/CHANGELOG.md`](https://github.com/AlfredWeirich/praeco-rs/blob/main/relay-server/CHANGELOG.md) (`praeco-relay-server`).
 
@@ -122,11 +123,11 @@ With a local Dragonfly container (`./start_dragonfly.sh start && DURATION=3s ./b
 
 To elevate `praeco-rs` even further, the following points remain on the roadmap:
 
-### 1. Pluggable End-Services & Route Backends (Beyond Proxying)
-Currently, `praeco-rs` terminates the middleware pipeline into a `Router` (for proxying, `admin`, and `aggregate` fan-out routes), an `Idp` (Identity Provider), a `StaticFiles` service, an `Admin` telemetry service, or an `Echo` service (for testing). Due to the modular `tower::Service` architecture, future roadmap items include adding new native end-services and route-level `RouteBackendType` handlers inside `Router` (zero new dependencies):
-- **Route-Level `static_files` Backend**: Mount static assets / SPAs directly under `/` inside a `Router` alongside `/api/*` REST/gRPC upstreams on a single port, TLS cert, SNI tunnel, and shared L1/L2 cache stack.
-- **Redirect Service / Route (`redirect`)**: Simple port-to-port, path, or HTTP-to-HTTPS redirects at the edge.
-- **Mock / Stub Service / Route (`mock`)**: Returning predefined JSON responses for specific routes, allowing frontend teams to develop against the gateway before backend APIs are finished.
+### 1. Pluggable End-Services & Route Backends — ✅ Implemented (`v0.8.4` / Unreleased)
+Declarative `RouterService` routes in `[Server.ReverseRoutes.*]` now support local in-process backends directly behind Praeco's security and L1/L2 cache pipeline alongside `rest`, `grpc`, `aggregate`, and `admin` routes:
+- **`backend_type = "static_files"` (alias `"static"`):** Mount static assets or SPAs (`spa_fallback = true`, custom `index_file`, `strip_prefix = true`) on `/` or `/assets/` inside a unified `Router`.
+- **`backend_type = "redirect"`:** Fail-closed edge redirects (`301`/`302`/`307`/`308`) with optional `preserve_path = true` and open-redirect/CRLF validation.
+- **`backend_type = "mock"` (alias `"stub"`):** Static in-memory `Bytes` responses (`mock_status`, `mock_content_type`, `mock_body` or `mock_body_file`).
 
 ### 2. Per-Client Audience Restriction via Claims Webhook (IdP)
 Today any valid client certificate may request any audience listed in `[Server.IdpParams].allowed_audiences`. Planned solution: extend the Claims Webhook (`claims_webhook_url`) so that, besides `oids`, it returns the audiences the authenticated subject (`sub`) is allowed to obtain, e.g. request `{"sub": "...", "cert_oids": [...], "requested_aud": "admin-dashboard"}` → response `{"oids": ["1"], "allowed_audiences": ["admin-dashboard"]}`. The IdP would then intersect the result with the global `allowed_audiences` and reject non-permitted requests with `403 Forbidden` (fail-closed on webhook errors, consistent with `on_webhook_failure`). Alternative without a webhook: a static SAN/CN → audiences mapping in `IdpParams`.
@@ -134,8 +135,8 @@ Today any valid client certificate may request any audience listed in `[Server.I
 ### 3. Configurable Stdout Logging Toggle (`log_stdout`)
 Currently, `stdout_layer` is always attached to the `tracing_subscriber::Registry` even when `log_dir` is configured (in both `praeco-rs` and `praeco-relay-server`). Planned enhancement: add an optional global `log_stdout = true` setting so file-only deployments can disable ANSI terminal formatting and stdout I/O completely when `log_dir` is set.
 
-### 4. Hybrid `Config.toml` + Embedded Rust Web Services (`ServiceRegistry`)
-Today, custom Rust endpoints via `praeco_rs::web::WebRouter` require programmatic bootstrapping without `Config.toml` (as in `examples/https_web_server`). Planned enhancement: expose a zero-dependency `ServiceRegistry` and `run_with_config_and_registry(...)` entry point so custom Rust binaries can register named `WebRouter` / `BoxedCloneService` handlers and reference them declaratively via `service = "Web"` (`web_handler = "..."`) or `backend_type = "web"` (`handler = "..."`) inside `Config.toml`—combining native in-process Rust handlers (direct DB/actor state, zero loopback hops) with full `Config.toml`, `includes`, `SIGHUP` hot-reload, relay tunnels, and L1/L2 caching. *(Note: dynamic WebAssembly / `wasi:http` plugins are intentionally deferred unless multi-tenant or non-Rust runtime plugins without recompilation become a concrete requirement.)*
+### 4. Hybrid `Config.toml` + Embedded Rust Web Services (`ServiceRegistry`) — ✅ Implemented (`v0.8.4` / Unreleased)
+Custom Rust applications can register named `WebRouter` or `BoxedCloneService` handlers in `praeco_rs::ServiceRegistry` and run the standard `Config.toml` engine via `run_cli_with_registry`, `run_with_config_and_registry`, or `run_servers_with_registry`. `Config.toml` binds them as `service = "Web"` (`web_handler = "..."`, inheriting default WAF/RBAC rules) or as Strangler-Fig routes (`backend_type = "web"`, `handler = "..."`, optional `strip_prefix`) inside a `Router` — with zero per-request registry overhead, full `includes` & `SIGHUP` dry-run hot-reloads, relay tunnels, and L1/L2 caching. *(See [`examples/hybrid_web_portal`](https://github.com/AlfredWeirich/praeco-rs/tree/main/examples/hybrid_web_portal); dynamic WebAssembly / `wasi:http` plugins remain intentionally out of scope.)*
 
 ---
 
@@ -224,8 +225,9 @@ praeco-rs = { version = "0.8.3", default-features = false }
 ```
 
 Key library entry points re-exported at the crate root:
-- `praeco_rs::runner` (`run_servers`, `start_single_server`, `start_single_server_with_socket_signal`, `run_dual_stack`, `spawn_dual_stack`, `DualStackHandles`, `run_tunnel`, `run_tunnel_with_timeout`, `spawn_router_health_checks`, `spawn_router_health_checks_in`, `CONNECTION_DRAIN_TIMEOUT`) – supervised TCP (HTTP/1.1, HTTP/2), UDP/QUIC (HTTP/3), active health-check loops, graceful connection draining, and outbound mTLS/Yamux tunnel orchestration.
-- `praeco_rs::stack` (`build_service_stack`, `build_service_stack_with_base`, `build_service_stack_with_cache` / `build_service_stack_with_base_and_cache` *(feature `cache-l2-dragonfly`)*, `wrap_tonic_routes`, `apply_layers`, `build_rustls_config`, `serve_http_connection`, `serve_tls_connection`, `run_tunnel_over_stream`, `run_tunnel_over_stream_with_drain_timeout`) – composable Tower pipelines, custom/Tonic service wrappers, multi-node L2 cache wiring, and stream-level runners.
+- `praeco_rs::registry` (`ServiceRegistry`, `RegisteredService`, `ServiceRegistryError`) – register named in-process `WebRouter` (`.register_web()`) or custom Tower / Tonic services (`.register_service()`) referenced declaratively by `Config.toml`.
+- `praeco_rs::runner` (`run_cli_with_registry` *(feature `cli`)*, `run_with_config_and_registry`, `run_with_config_registry_and_signals`, `run_servers`, `run_servers_with_registry`, `start_single_server`, `start_single_server_with_socket_signal`, `run_dual_stack`, `spawn_dual_stack`, `DualStackHandles`, `run_tunnel`, `run_tunnel_with_timeout`, `spawn_router_health_checks`, `spawn_router_health_checks_in`, `CONNECTION_DRAIN_TIMEOUT`) – full CLI/`SIGHUP` lifecycle orchestration, supervised TCP (HTTP/1.1, HTTP/2), UDP/QUIC (HTTP/3), active health-check loops, graceful connection draining, and outbound mTLS/Yamux tunnel orchestration.
+- `praeco_rs::stack` (`build_service_stack`, `build_service_stack_with_registry`, `build_service_stack_with_base`, `build_service_stack_with_cache` / `build_service_stack_with_registry_and_cache` / `build_service_stack_with_base_and_cache` *(feature `cache-l2-dragonfly`)*, `wrap_tonic_routes`, `apply_layers`, `build_rustls_config`, `serve_http_connection`, `serve_tls_connection`, `run_tunnel_over_stream`, `run_tunnel_over_stream_with_drain_timeout`) – composable Tower pipelines, custom/Tonic service wrappers, multi-node L2 cache wiring, and stream-level runners.
 - `praeco_rs::web` *(feature `web`)* – composable `WebRouter` (`.get()`, `.post()`, `*_with_waf()`, `*_with_roles()`, `*_with_waf_and_roles()`, `.allowed_pathes()`, `.rbac_rules()`), Axum-style typed extractors (`Query<T>`, `Path<T>`, `PathParams`, `Json<T>`, `TraceId`, `UserRoles`, `ClientOids`, `ClientSan`, `JwtClaims`), and `IntoResponse` for building embedded HTTPS/HTTP3 APIs directly behind Praeco's security stack.
 - `praeco_rs::middleware` & `praeco_rs::configuration` – standalone Tower layers (`IpFilterLayer`, `JwtAuthLayer`, `RbacLayer`, `TokenBucketRateLimiterLayer`, `RouterService`, …) and TOML config parsing/finalization.
 
@@ -352,6 +354,23 @@ curl -ik https://127.0.0.1:8443/unknown       # Inspection WAF rejects unlisted 
 
 # Optional HTTP/3 (QUIC) request (requires HTTP/3-enabled curl):
 curl -k --http3-only https://127.0.0.1:8443/
+```
+
+#### Hybrid `Config.toml` + Embedded Rust Portal (`examples/hybrid_web_portal`)
+For an executable workspace example combining declarative `Config.toml` routing (`static_files` SPA, `redirect`, `mock`, `admin`) with an in-process Rust `WebRouter` via `ServiceRegistry` + `run_cli_with_registry` (protected by `Inspection`, `Rbac`, `Compression`, and `Cache` with `POST` invalidation on a single listener), see [`examples/hybrid_web_portal`](https://github.com/AlfredWeirich/praeco-rs/tree/main/examples/hybrid_web_portal):
+
+```bash
+cargo run -p hybrid_web_portal       # listens on http://127.0.0.1:8080
+cargo test -p hybrid_web_portal
+
+# Exercise all 5 local routes behind one Config.toml pipeline:
+curl -i  http://127.0.0.1:8080/                           # SPA index.html (static_files)
+curl -i  http://127.0.0.1:8080/old                        # 301 Location: /orders (redirect)
+curl -s  http://127.0.0.1:8080/stub                       # static JSON stub (mock)
+curl -i  "http://127.0.0.1:8080/api/orders?currency=EUR"  # WebRouter (MISS -> HIT via Cache)
+curl -s  http://127.0.0.1:8080/api/orders -H "Content-Type: application/json" \
+  -d '{"item":"TLS Token","currency":"EUR","amount_cents":9900}'
+curl -i  http://127.0.0.1:8080/_admin/status              # 403 Forbidden without "Admin" role
 ```
 
 

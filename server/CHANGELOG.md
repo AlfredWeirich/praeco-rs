@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+* **Hybrid `Config.toml` + In-Process `ServiceRegistry` (`src/registry.rs`, `src/stack.rs`, `src/configuration/mod.rs`, `src/lib.rs`):**
+  * Added `ServiceRegistry`, `RegisteredService`, and `ServiceRegistryError` (`EmptyName`, `InvalidName`, `DuplicateName`) allowing custom binaries to register named `BoxedCloneService` / Tonic (`register_service`, `register_service_with_rules`) and `#[cfg(feature = "web")] WebRouter` (`register_web`) handlers once at startup with zero per-request `HashMap` lookups.
+  * Added `ServiceType::Web` with `web_handler` on `ServerConfig`, inheriting default `[Server.AllowedPathes]` (WAF) and `[Server.rbac]` rules from `WebRouter` when omitted in TOML while giving explicit `Config.toml` rules precedence.
+  * Added `Config::load_with_registry`, `Config::init_with_registry`, `ServerConfig::finalize_with_registry`, `build_service_stack_with_registry`, and `#[cfg(feature = "cache-l2-dragonfly")] build_service_stack_with_registry_and_cache`.
+* **Declarative Local `RouterService` Backends (`src/middleware/router/local_backends.rs`, `src/middleware/router/mod.rs`, `src/configuration/mod.rs`):**
+  * Added `RouteBackendType::Web` (`backend_type = "web"`), `StaticFiles` (`"static_files"` / `"static"`), `Redirect` (`"redirect"`), and `Mock` (`"mock"` / `"stub"`) compiled once into `LocalRouteHandler` and dispatched in-process **before** `prepare_proxy_headers` so `Authorization`, `Cookie`, and Praeco `Extensions` (`UserRoles`, `Claims`, `ClientSan`, `ClientOids`, `TraceId`) remain intact.
+  * Added fail-closed config validation (`ParsedLocalBackend`) covering unregistered handlers, `static_files` traversal & `index_file` filename checks (`S-04`), `redirect` CRLF/scheme/open-redirect rejection (`S-03`) + `preserve_path` query merging, and `mock` status/content-type/`mock_body`/`mock_body_file` validation; made `[Server.RouterParams]` optional when all routes in a `Router` are local (`is_local_backend()`).
+  * Updated `RouterService` route registration with slash-boundary counterpart matching (`"/api/orders/"` ↔ `"/api/orders"`) and `is_route_healthy` support so `/health` returns `200 OK` on pure-local routers.
+* **Shared Runtime Lifecycle, `SIGHUP` Dry-Run Reload & Admin Local Route Reporting (`src/runner.rs`, `src/server.rs`, `src/middleware/admin.rs`):**
+  * Extracted the full listener/reload/drain mission-control loop and `#[cfg(feature = "cli")] setup_tracing` from `src/server.rs` into `praeco_rs::runner::{run_cli_with_registry, run_with_config_and_registry, run_with_config_registry_and_signals, run_servers_with_registry}` so `SIGHUP` dry-runs validate `Config.toml` and rebuild stacks against `ServiceRegistry` before `ArcSwap` hot-swap; skipped unnecessary upstream TLS health-check pools on pure-local/passive routers.
+  * Added `RouteBackendType::as_str()`, `AdminServerStatus.web_handler`, `AdminRouteStatus.handler`, and `strategy: "Local"` with empty `upstreams: []` in Admin `/status` for all local routes without emitting ghost `praeco_upstream_*` series in Prometheus `/metrics`.
+* **Workspace Example Crate (`examples/hybrid_web_portal`):**
+  * Added a runnable workspace example (`cargo run -p hybrid_web_portal` / `cargo test -p hybrid_web_portal`) combining `static_files` SPA hosting, a `301` `redirect`, a JSON `mock`, an in-process `WebRouter` (`backend_type = "web"`), and `/_admin` behind `Inspection`, `Rbac`, `Compression`, and `Cache` with `POST` invalidation via a single `Config.toml`.
+
 ---
 
 ## [0.8.3] - 2026-11-30

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Praeco Hybrid Web Portal</title>
+  </head>
+  <body>
+    <main>
+      <h1>Praeco Hybrid Web Portal</h1>
+      <p>Single-port <code>Config.toml</code> + <code>ServiceRegistry</code> demo combining:</p>
+      <ul>
+        <li><code>/</code> &amp; <code>/app.js</code> &rarr; <code>backend_type = "static_files"</code> (SPA fallback)</li>
+        <li><code>/old</code> &rarr; <code>backend_type = "redirect"</code> (301 &rarr; <code>/orders</code>)</li>
+        <li><code>/stub</code> &rarr; <code>backend_type = "mock"</code> (static JSON response)</li>
+        <li><code>/api/orders</code> &rarr; <code>backend_type = "web"</code> (in-process <code>WebRouter</code>)</li>
+        <li><code>/_admin/status</code> &rarr; <code>backend_type = "admin"</code> (RBAC-protected telemetry)</li>
+      </ul>
+      <div id="portal-output">Loading orders...</div>
+    </main>
+    <script src="/app.js"></script>
+  </body>
+</html>
