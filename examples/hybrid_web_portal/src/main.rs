@@ -70,9 +70,16 @@ use std::sync::Arc;
 
 use hyper::StatusCode;
 use praeco_rs::ServiceRegistry;
-use praeco_rs::web::{Json, Path, Query, TraceId, UserRoles, WebRouter};
+use praeco_rs::web::{Json, Path, Query, State, TraceId, UserRoles, WebRouter};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
+
+/// Shared, thread-safe in-memory order store passed to endpoint handlers via [`State`].
+///
+/// Wrapping the store in `Arc<RwLock<_>>` lets concurrent `GET` handlers acquire shared
+/// read locks in parallel while `POST /api/orders` acquires an exclusive write lock, and
+/// keeps per-request `State<OrderStore>` cloning an `O(1)` atomic reference-count bump.
+type OrderStore = Arc<RwLock<Vec<Order>>>;
 
 /// Domain model representing a single order stored in the in-memory example store.
 #[derive(Clone, Debug, Serialize)]
@@ -109,10 +116,7 @@ struct CreateOrder {
 }
 
 /// Creates the initial thread-safe, in-memory order store pre-populated with sample data.
-///
-/// Wrapped in `Arc<RwLock<_>>` so concurrent async handlers can read in parallel (`read()`)
-/// while `POST /api/orders` acquires exclusive write access (`write()`).
-fn seeded_orders() -> Arc<RwLock<Vec<Order>>> {
+fn seeded_orders() -> OrderStore {
     Arc::new(RwLock::new(vec![
         Order {
             id: 1,
@@ -129,6 +133,89 @@ fn seeded_orders() -> Arc<RwLock<Vec<Order>>> {
     ]))
 }
 
+/// `GET /api/orders` — lists orders (with optional `?currency=` filter) and echoes
+/// Praeco's injected [`UserRoles`] and [`TraceId`] extensions.
+async fn list_orders(
+    State(store): State<OrderStore>,
+    Query(q): Query<OrdersQuery>,
+    roles: UserRoles,
+    TraceId(trace_id): TraceId,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let orders = store.read().await;
+    let filtered: Vec<Order> = orders
+        .iter()
+        .filter(|o| {
+            q.currency
+                .as_deref()
+                .is_none_or(|c| o.currency.eq_ignore_ascii_case(c))
+        })
+        .cloned()
+        .collect();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "source": "in_process_rust",
+            "orders": filtered,
+            // Demonstrate zero-hop access to Praeco's upstream RBAC & TraceId extensions.
+            "roles": roles.as_slice().iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+            "trace_id": trace_id,
+        })),
+    )
+}
+
+/// `GET /api/orders/{id}` — returns a single order by numeric `id`, or `404 Not Found`.
+async fn get_order(
+    State(store): State<OrderStore>,
+    Path(id): Path<u64>,
+    TraceId(trace_id): TraceId,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let orders = store.read().await;
+    match orders.iter().find(|o| o.id == id).cloned() {
+        Some(order) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "source": "in_process_rust",
+                "order": order,
+                "trace_id": trace_id,
+            })),
+        ),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": "Order not found",
+                "id": id,
+            })),
+        ),
+    }
+}
+
+/// `POST /api/orders` — appends a new [`Order`] and returns `201 Created`.
+async fn create_order(
+    State(store): State<OrderStore>,
+    TraceId(trace_id): TraceId,
+    Json(payload): Json<CreateOrder>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let mut orders = store.write().await;
+    let next_id = orders.iter().map(|o| o.id).max().unwrap_or(0) + 1;
+    let created = Order {
+        id: next_id,
+        item: payload.item,
+        currency: payload.currency,
+        amount_cents: payload.amount_cents,
+    };
+    orders.push(created.clone());
+    // No manual cache purge here: returning 201 Created causes Praeco's outer
+    // `CacheLayer` (`InvalidateOnSuccessBody`) to bump `"hybrid_portal"` once this
+    // JSON body finishes streaming cleanly to EOF.
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "created": created,
+            "trace_id": trace_id,
+        })),
+    )
+}
+
 /// Builds the [`ServiceRegistry`] containing the in-process `"orders_api"` [`WebRouter`].
 ///
 /// The registered name `"orders_api"` must match `handler = "orders_api"` in
@@ -137,10 +224,9 @@ fn seeded_orders() -> Arc<RwLock<Vec<Order>>> {
 /// `/api/orders...` request paths directly without prefix rewriting.
 ///
 /// # Endpoints registered
-/// - `GET /api/orders` — lists orders (with optional `?currency=` filter) and echoes
-///   Praeco's injected [`UserRoles`] and [`TraceId`] extensions.
-/// - `GET /api/orders/{id}` — returns a single order by numeric `id`, or `404 Not Found`.
-/// - `POST /api/orders` — appends a new [`Order`] and returns `201 Created`.
+/// - [`list_orders`] (`GET /api/orders`)
+/// - [`get_order`] (`GET /api/orders/{id}`)
+/// - [`create_order`] (`POST /api/orders`)
 ///
 /// # How Automatic Cache Invalidation Works
 /// Notice that the Rust handlers contain **no cache-invalidation code** at all:
@@ -161,93 +247,11 @@ fn seeded_orders() -> Arc<RwLock<Vec<Order>>> {
 ///    stale entries back). If Dragonfly L2 is enabled, this invalidation is also
 ///    broadcast via Pub/Sub.
 fn build_registry() -> anyhow::Result<ServiceRegistry> {
-    // Share the same backing store across all three route closures.
-    let store_list = seeded_orders();
-    let store_get = Arc::clone(&store_list);
-    let store_create = Arc::clone(&store_list);
-
     let orders_router = WebRouter::new()
-        .get(
-            "/api/orders",
-            move |Query(q): Query<OrdersQuery>, roles: UserRoles, TraceId(trace_id): TraceId| {
-                let store = Arc::clone(&store_list);
-                async move {
-                    let orders = store.read().await;
-                    let filtered: Vec<Order> = orders
-                        .iter()
-                        .filter(|o| {
-                            q.currency
-                                .as_deref()
-                                .is_none_or(|c| o.currency.eq_ignore_ascii_case(c))
-                        })
-                        .cloned()
-                        .collect();
-                    (
-                        StatusCode::OK,
-                        Json(serde_json::json!({
-                            "source": "in_process_rust",
-                            "orders": filtered,
-                            // Demonstrate zero-hop access to Praeco's upstream RBAC & TraceId extensions.
-                            "roles": roles.as_slice().iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
-                            "trace_id": trace_id,
-                        })),
-                    )
-                }
-            },
-        )?
-        .get(
-            "/api/orders/{id}",
-            move |Path(id): Path<u64>, TraceId(trace_id): TraceId| {
-                let store = Arc::clone(&store_get);
-                async move {
-                    let orders = store.read().await;
-                    match orders.iter().find(|o| o.id == id).cloned() {
-                        Some(order) => (
-                            StatusCode::OK,
-                            Json(serde_json::json!({
-                                "source": "in_process_rust",
-                                "order": order,
-                                "trace_id": trace_id,
-                            })),
-                        ),
-                        None => (
-                            StatusCode::NOT_FOUND,
-                            Json(serde_json::json!({
-                                "error": "Order not found",
-                                "id": id,
-                            })),
-                        ),
-                    }
-                }
-            },
-        )?
-        .post(
-            "/api/orders",
-            move |TraceId(trace_id): TraceId, Json(payload): Json<CreateOrder>| {
-                let store = Arc::clone(&store_create);
-                async move {
-                    let mut orders = store.write().await;
-                    let next_id = orders.iter().map(|o| o.id).max().unwrap_or(0) + 1;
-                    let created = Order {
-                        id: next_id,
-                        item: payload.item,
-                        currency: payload.currency,
-                        amount_cents: payload.amount_cents,
-                    };
-                    orders.push(created.clone());
-                    // No manual cache purge here: returning 201 Created causes Praeco's outer
-                    // `CacheLayer` (`InvalidateOnSuccessBody`) to bump `"hybrid_portal"` once this
-                    // JSON body finishes streaming cleanly to EOF.
-                    (
-                        StatusCode::CREATED,
-                        Json(serde_json::json!({
-                            "created": created,
-                            "trace_id": trace_id,
-                        })),
-                    )
-                }
-            },
-        )?;
+        .get("/api/orders", list_orders)?
+        .get("/api/orders/{id}", get_order)?
+        .post("/api/orders", create_order)?
+        .with_state(seeded_orders());
 
     // Register the WebRouter once at startup; Praeco validates the name during config load
     // and on every subsequent SIGHUP hot-reload.

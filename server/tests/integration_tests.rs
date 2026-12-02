@@ -3335,17 +3335,17 @@ async fn test_router_strangler_fig_web_backend_longest_prefix_strip_prefix_and_e
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_string();
-                let Path(sku) = Path::<String>::from_request_parts(&req)
+                let Path(sku) = Path::<String>::from_request_parts(&req, &())
                     .unwrap_or(Path(String::new()));
-                let Query(q) = Query::<FmtQuery>::from_request_parts(&req)
+                let Query(q) = Query::<FmtQuery>::from_request_parts(&req, &())
                     .unwrap_or(Query(FmtQuery { fmt: None }));
-                let JwtClaims(claims) = JwtClaims::from_request_parts(&req)
+                let JwtClaims(claims) = JwtClaims::from_request_parts(&req, &())
                     .unwrap_or_default();
-                let ClientSan(san) = ClientSan::from_request_parts(&req)
+                let ClientSan(san) = ClientSan::from_request_parts(&req, &())
                     .unwrap_or_default();
-                let roles = UserRoles::from_request_parts(&req)
+                let roles = UserRoles::from_request_parts(&req, &())
                     .unwrap_or_default();
-                let TraceId(trace_id) = TraceId::from_request_parts(&req)
+                let TraceId(trace_id) = TraceId::from_request_parts(&req, &())
                     .unwrap_or(TraceId(None));
 
                 (
@@ -4342,5 +4342,205 @@ async fn test_live_reload_strangler_fig_switch_fail_closed_dry_run_and_rollback(
     let runner_res = runner_handle.await?;
     assert!(runner_res.is_ok());
     cancel_legacy.cancel();
+    Ok(())
+}
+
+/// Verifies `WebRouter::with_state`, `State<S>`, and `FromRef<T>` end-to-end inside
+/// `ServiceRegistry` for both `service = "Web"` (with inherited WAF & RBAC rules) and
+/// `backend_type = "web"` inside `service = "Router"`.
+#[cfg(feature = "web")]
+#[tokio::test]
+async fn test_service_registry_stateful_web_router_with_from_ref()
+-> Result<(), Box<dyn std::error::Error>> {
+    use praeco_rs::configuration::{RoleVec, UserRole};
+    use praeco_rs::web::{FromRef, Json, Path, State, TraceId, WebRouter};
+    use praeco_rs::{ServiceRegistry, build_service_stack_with_registry};
+    use serde::Deserialize;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tower::ServiceExt;
+
+    #[derive(Clone)]
+    struct TenantBanner(String);
+
+    type RequestCounter = Arc<AtomicU64>;
+
+    #[derive(Clone)]
+    struct PortalState {
+        banner: TenantBanner,
+        counter: RequestCounter,
+    }
+
+    impl FromRef<PortalState> for TenantBanner {
+        fn from_ref(input: &PortalState) -> Self {
+            input.banner.clone()
+        }
+    }
+
+    impl FromRef<PortalState> for RequestCounter {
+        fn from_ref(input: &PortalState) -> Self {
+            Arc::clone(&input.counter)
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct IncrementPayload {
+        delta: u64,
+    }
+
+    async fn read_item(
+        State(banner): State<TenantBanner>,
+        State(counter): State<RequestCounter>,
+        Path(id): Path<u64>,
+        TraceId(trace_id): TraceId,
+    ) -> (StatusCode, Json<serde_json::Value>) {
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "banner": banner.0,
+                "id": id,
+                "count": counter.load(Ordering::SeqCst),
+                "trace_id": trace_id,
+            })),
+        )
+    }
+
+    async fn increment_counter(
+        State(counter): State<RequestCounter>,
+        Json(body): Json<IncrementPayload>,
+    ) -> (StatusCode, Json<serde_json::Value>) {
+        let updated = counter.fetch_add(body.delta, Ordering::SeqCst) + body.delta;
+        (StatusCode::OK, Json(serde_json::json!({ "count": updated })))
+    }
+
+    ensure_crypto_provider();
+
+    let portal_state = PortalState {
+        banner: TenantBanner("sovereign-eu".to_string()),
+        counter: Arc::new(AtomicU64::new(5)),
+    };
+
+    let router = WebRouter::new()
+        .get_with_waf_and_roles(
+            "/items/{id}",
+            "/items/*",
+            "^/items/[0-9]+$",
+            &["Viewer", "Admin"],
+            read_item,
+        )?
+        .post_with_roles("/items/bump", &["Admin"], increment_counter)?
+        .with_state(portal_state);
+
+    let mut registry = ServiceRegistry::new();
+    registry.register_web("stateful_portal", router)?;
+
+    // 1. Standalone `service = "Web"` inheriting WAF + RBAC rules from WebRouter
+    let toml_web = r#"
+        [[Server]]
+        name = "stateful_web"
+        ip = "127.0.0.1"
+        port = 18096
+        protocol = "http"
+        authentication = "None"
+        service = "Web"
+        web_handler = "stateful_portal"
+        enabled = true
+
+        [Server.Layers]
+        enabled = ["TraceId", "PathSanitizer", "Inspection", "Rbac"]
+    "#;
+    let mut cfg_web: Config = toml::from_str(toml_web)?;
+    cfg_web.servers[0].finalize_with_registry(Some(&registry))?;
+    let web_stack = build_service_stack_with_registry(&Arc::new(cfg_web.servers[0].clone()), &registry)?;
+
+    let mut viewer_roles = RoleVec::<6>::new();
+    viewer_roles.push(UserRole("Viewer".to_string()));
+    let viewer_roles = Arc::new(viewer_roles);
+
+    let mut admin_roles = RoleVec::<6>::new();
+    admin_roles.push(UserRole("Admin".to_string()));
+    let admin_roles = Arc::new(admin_roles);
+
+    // Anonymous POST -> 403 by inherited RBAC
+    let req_anon_post = Request::builder()
+        .method(Method::POST)
+        .uri("/items/bump")
+        .body(
+            Full::new(Bytes::from_static(br#"{"delta":3}"#))
+                .map_err(SrvError::from)
+                .boxed(),
+        )?;
+    assert_eq!(
+        web_stack.clone().oneshot(req_anon_post).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // WAF blocks non-numeric `/items/abc` even for Viewer -> 403
+    let mut req_waf = Request::builder()
+        .method(Method::GET)
+        .uri("/items/abc")
+        .body(Empty::<Bytes>::new().map_err(SrvError::from).boxed())?;
+    req_waf.extensions_mut().insert(Arc::clone(&viewer_roles));
+    assert_eq!(
+        web_stack.clone().oneshot(req_waf).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Admin bumps counter from 5 -> 8
+    let mut req_bump = Request::builder()
+        .method(Method::POST)
+        .uri("/items/bump")
+        .body(
+            Full::new(Bytes::from_static(br#"{"delta":3}"#))
+                .map_err(SrvError::from)
+                .boxed(),
+        )?;
+    req_bump.extensions_mut().insert(Arc::clone(&admin_roles));
+    let bump_resp = web_stack.clone().oneshot(req_bump).await?;
+    assert_eq!(bump_resp.status(), StatusCode::OK);
+    let bump_json: serde_json::Value =
+        serde_json::from_slice(&bump_resp.into_body().collect().await?.to_bytes())?;
+    assert_eq!(bump_json["count"], 8);
+
+    // 2. Also mount the exact same stateful service via `backend_type = "web"` inside `Router`
+    let toml_router = r#"
+        [[Server]]
+        name = "stateful_router"
+        ip = "127.0.0.1"
+        port = 18097
+        protocol = "http"
+        authentication = "None"
+        service = "Router"
+        enabled = true
+
+        [Server.Layers]
+        enabled = ["TraceId", "PathSanitizer", "Rbac"]
+
+        [Server.rbac]
+        "GET /items/*" = ["Viewer", "Admin"]
+
+        [Server.ReverseRoutes."/items/"]
+        backend_type = "web"
+        handler = "stateful_portal"
+        strip_prefix = false
+    "#;
+    let mut cfg_router: Config = toml::from_str(toml_router)?;
+    cfg_router.servers[0].finalize_with_registry(Some(&registry))?;
+    let router_stack =
+        build_service_stack_with_registry(&Arc::new(cfg_router.servers[0].clone()), &registry)?;
+
+    let mut req_get = Request::builder()
+        .method(Method::GET)
+        .uri("/items/99")
+        .body(Empty::<Bytes>::new().map_err(SrvError::from).boxed())?;
+    req_get.extensions_mut().insert(Arc::clone(&viewer_roles));
+    let get_resp = router_stack.oneshot(req_get).await?;
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_json: serde_json::Value =
+        serde_json::from_slice(&get_resp.into_body().collect().await?.to_bytes())?;
+    assert_eq!(get_json["banner"], "sovereign-eu");
+    assert_eq!(get_json["id"], 99);
+    assert_eq!(get_json["count"], 8);
+    assert!(get_json["trace_id"].as_str().is_some());
+
     Ok(())
 }

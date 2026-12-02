@@ -5,11 +5,14 @@
 //!
 //! ## Highlights
 //!
-//! - **Composable handlers:** Write plain `async fn`s accepting 0–4 extractors
-//!   ([`Query<T>`], [`Path<T>`], [`PathParams`], [`Json<T>`], [`TraceId`],
+//! - **Composable handlers:** Write plain `async fn`s accepting 0–6 extractors
+//!   ([`State<S>`], [`Query<T>`], [`Path<T>`], [`PathParams`], [`Json<T>`], [`TraceId`],
 //!   [`UserRoles`], [`ClientOids`], [`ClientSan`], [`JwtClaims`], or raw
 //!   `Request<SrvBody>`) and returning any [`IntoResponse`] value (`Json<T>`,
 //!   `String`, `&'static str`, `(StatusCode, T)`, `Result<T, E>`, ...).
+//! - **Compile-time-safe app state (`State<S>`, `FromRef<T>`):** Attach shared
+//!   state once via [`WebRouter::with_state`] so pure `async fn` handlers receive
+//!   cloned sub-states with zero per-request `Extensions` / `TypeId` overhead.
 //! - **Single source of truth for WAF & RBAC rules:** Every registered route records
 //!   its `Inspection`-layer allowlist rule automatically (or via `*_with_waf`), and
 //!   routes registered with `*_with_roles` populate [`WebRouter::rbac_rules`] for the
@@ -35,7 +38,8 @@ use crate::{
 
 type BoxHandlerFuture =
     Pin<Box<dyn Future<Output = Result<Response<ServiceRespBody>, SrvError>> + Send>>;
-type BoxedHandler = Arc<dyn Fn(Request<SrvBody>) -> BoxHandlerFuture + Send + Sync>;
+type BoxedStatefulHandler<S> =
+    Arc<dyn Fn(Request<SrvBody>, S) -> BoxHandlerFuture + Send + Sync>;
 
 /// Boxed future returned by asynchronous request extractors ([`FromRequest`]).
 pub type BoxExtractFuture<T> = Pin<Box<dyn Future<Output = Result<T, ExtractError>> + Send>>;
@@ -227,23 +231,91 @@ fn build_text_response_with_header(
 // ============================================================================
 
 /// Extracts a typed value from the non-body parts of an incoming request
-/// (URI, query string, headers, extensions) without consuming the body.
-pub trait FromRequestParts: Sized {
-    /// Extracts `Self` from `req`, or returns a [`Rejection`].
-    fn from_request_parts(req: &Request<SrvBody>) -> Result<Self, Rejection>;
+/// (URI, query string, headers, extensions) or shared router state `S`
+/// without consuming the body.
+pub trait FromRequestParts<S = ()>: Sized {
+    /// Extracts `Self` from `req` and `state`, or returns a [`Rejection`].
+    fn from_request_parts(req: &Request<SrvBody>, state: &S) -> Result<Self, Rejection>;
 }
 
-/// Extracts a typed value from an incoming request, optionally consuming the body.
+/// Extracts a typed value from an incoming request (and shared router state `S`),
+/// optionally consuming the body.
 ///
 /// Always placed as the **last** argument in multi-argument handlers.
-pub trait FromRequest: Sized {
-    /// Asynchronously extracts `Self` from `req`.
-    fn from_request(req: Request<SrvBody>) -> BoxExtractFuture<Self>;
+pub trait FromRequest<S = ()>: Sized {
+    /// Asynchronously extracts `Self` from `req` and `state`.
+    fn from_request(req: Request<SrvBody>, state: &S) -> BoxExtractFuture<Self>;
 }
 
-impl FromRequest for Request<SrvBody> {
-    fn from_request(req: Request<SrvBody>) -> BoxExtractFuture<Self> {
+impl<S> FromRequest<S> for Request<SrvBody> {
+    fn from_request(req: Request<SrvBody>, _state: &S) -> BoxExtractFuture<Self> {
         Box::pin(std::future::ready(Ok(req)))
+    }
+}
+
+/// Extracts a sub-state `Self` from a shared reference to an outer router state `T`.
+///
+/// A blanket identity implementation (`impl<T: Clone> FromRef<T> for T`) is provided
+/// automatically, so `State<Arc<AppState>>` works directly with `.with_state(Arc::new(...))`.
+/// For composite application states, implement `FromRef<AppState>` for individual
+/// sub-states (such as a database pool or actor handle) so endpoint handlers only
+/// depend on the state slice they actually use.
+pub trait FromRef<T> {
+    /// Converts a shared reference to `input` into an owned `Self` (typically a cheap `Arc` clone).
+    fn from_ref(input: &T) -> Self;
+}
+
+impl<T: Clone> FromRef<T> for T {
+    fn from_ref(input: &T) -> Self {
+        input.clone()
+    }
+}
+
+/// Extractor for shared application state attached to a [`WebRouter`] via [`WebRouter::with_state`].
+///
+/// Can appear in **any** argument position (first, middle, or last) of an `async fn`
+/// or closure handler. Wrap non-trivial state in [`Arc`] so per-request extraction is
+/// an `O(1)` atomic reference-count increment with zero `Extensions` map lookups.
+///
+/// ```rust
+/// use std::sync::Arc;
+/// use std::sync::atomic::{AtomicU64, Ordering};
+/// use praeco_rs::web::{State, WebRouter};
+///
+/// type HitCounter = Arc<AtomicU64>;
+///
+/// async fn count(State(hits): State<HitCounter>) -> String {
+///     let n = hits.fetch_add(1, Ordering::Relaxed) + 1;
+///     format!("hits={n}")
+/// }
+///
+/// let counter: HitCounter = Arc::new(AtomicU64::new(0));
+/// let router: WebRouter = WebRouter::new()
+///     .get("/count", count)
+///     .expect("valid route")
+///     .with_state(counter);
+/// let _svc = router.into_service();
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct State<S>(pub S);
+
+impl<OuterState, InnerState> FromRequestParts<OuterState> for State<InnerState>
+where
+    InnerState: FromRef<OuterState>,
+{
+    fn from_request_parts(_req: &Request<SrvBody>, state: &OuterState) -> Result<Self, Rejection> {
+        Ok(Self(InnerState::from_ref(state)))
+    }
+}
+
+impl<OuterState, InnerState> FromRequest<OuterState> for State<InnerState>
+where
+    InnerState: FromRef<OuterState> + Send + 'static,
+{
+    fn from_request(req: Request<SrvBody>, state: &OuterState) -> BoxExtractFuture<Self> {
+        let res = <Self as FromRequestParts<OuterState>>::from_request_parts(&req, state)
+            .map_err(ExtractError::from);
+        Box::pin(std::future::ready(res))
     }
 }
 
@@ -269,17 +341,17 @@ impl PathParams {
     }
 }
 
-impl FromRequestParts for PathParams {
-    fn from_request_parts(req: &Request<SrvBody>) -> Result<Self, Rejection> {
+impl<S> FromRequestParts<S> for PathParams {
+    fn from_request_parts(req: &Request<SrvBody>, _state: &S) -> Result<Self, Rejection> {
         Ok(req.extensions().get::<Self>().cloned().unwrap_or_default())
     }
 }
 
-impl FromRequest for PathParams {
-    fn from_request(req: Request<SrvBody>) -> BoxExtractFuture<Self> {
-        Box::pin(std::future::ready(
-            Self::from_request_parts(&req).map_err(ExtractError::from),
-        ))
+impl<S> FromRequest<S> for PathParams {
+    fn from_request(req: Request<SrvBody>, state: &S) -> BoxExtractFuture<Self> {
+        let res =
+            <Self as FromRequestParts<S>>::from_request_parts(&req, state).map_err(ExtractError::from);
+        Box::pin(std::future::ready(res))
     }
 }
 
@@ -289,12 +361,12 @@ impl FromRequest for PathParams {
 #[derive(Clone, Debug)]
 pub struct Path<T>(pub T);
 
-impl<T> FromRequestParts for Path<T>
+impl<T, S> FromRequestParts<S> for Path<T>
 where
     T: FromStr,
     T::Err: Display,
 {
-    fn from_request_parts(req: &Request<SrvBody>) -> Result<Self, Rejection> {
+    fn from_request_parts(req: &Request<SrvBody>, _state: &S) -> Result<Self, Rejection> {
         let Some(params) = req.extensions().get::<PathParams>() else {
             return Err(Rejection::new(
                 StatusCode::BAD_REQUEST,
@@ -328,15 +400,15 @@ where
     }
 }
 
-impl<T> FromRequest for Path<T>
+impl<T, S> FromRequest<S> for Path<T>
 where
     T: FromStr + Send + 'static,
     T::Err: Display,
 {
-    fn from_request(req: Request<SrvBody>) -> BoxExtractFuture<Self> {
-        Box::pin(std::future::ready(
-            Self::from_request_parts(&req).map_err(ExtractError::from),
-        ))
+    fn from_request(req: Request<SrvBody>, state: &S) -> BoxExtractFuture<Self> {
+        let res =
+            <Self as FromRequestParts<S>>::from_request_parts(&req, state).map_err(ExtractError::from);
+        Box::pin(std::future::ready(res))
     }
 }
 
@@ -359,8 +431,8 @@ where
 #[derive(Clone, Debug)]
 pub struct Query<T>(pub T);
 
-impl<T: DeserializeOwned> FromRequestParts for Query<T> {
-    fn from_request_parts(req: &Request<SrvBody>) -> Result<Self, Rejection> {
+impl<T: DeserializeOwned, S> FromRequestParts<S> for Query<T> {
+    fn from_request_parts(req: &Request<SrvBody>, _state: &S) -> Result<Self, Rejection> {
         let raw_query = req.uri().query().unwrap_or("");
         serde_urlencoded::from_str(raw_query)
             .map(Query)
@@ -373,11 +445,11 @@ impl<T: DeserializeOwned> FromRequestParts for Query<T> {
     }
 }
 
-impl<T: DeserializeOwned + Send + 'static> FromRequest for Query<T> {
-    fn from_request(req: Request<SrvBody>) -> BoxExtractFuture<Self> {
-        Box::pin(std::future::ready(
-            Self::from_request_parts(&req).map_err(ExtractError::from),
-        ))
+impl<T: DeserializeOwned + Send + 'static, S> FromRequest<S> for Query<T> {
+    fn from_request(req: Request<SrvBody>, state: &S) -> BoxExtractFuture<Self> {
+        let res =
+            <Self as FromRequestParts<S>>::from_request_parts(&req, state).map_err(ExtractError::from);
+        Box::pin(std::future::ready(res))
     }
 }
 
@@ -385,8 +457,8 @@ impl<T: DeserializeOwned + Send + 'static> FromRequest for Query<T> {
 #[derive(Clone, Debug)]
 pub struct TraceId(pub Option<String>);
 
-impl FromRequestParts for TraceId {
-    fn from_request_parts(req: &Request<SrvBody>) -> Result<Self, Rejection> {
+impl<S> FromRequestParts<S> for TraceId {
+    fn from_request_parts(req: &Request<SrvBody>, _state: &S) -> Result<Self, Rejection> {
         let value = req
             .headers()
             .get("x-trace-id")
@@ -396,11 +468,11 @@ impl FromRequestParts for TraceId {
     }
 }
 
-impl FromRequest for TraceId {
-    fn from_request(req: Request<SrvBody>) -> BoxExtractFuture<Self> {
-        Box::pin(std::future::ready(
-            Self::from_request_parts(&req).map_err(ExtractError::from),
-        ))
+impl<S> FromRequest<S> for TraceId {
+    fn from_request(req: Request<SrvBody>, state: &S) -> BoxExtractFuture<Self> {
+        let res =
+            <Self as FromRequestParts<S>>::from_request_parts(&req, state).map_err(ExtractError::from);
+        Box::pin(std::future::ready(res))
     }
 }
 
@@ -421,8 +493,8 @@ impl UserRoles {
     }
 }
 
-impl FromRequestParts for UserRoles {
-    fn from_request_parts(req: &Request<SrvBody>) -> Result<Self, Rejection> {
+impl<S> FromRequestParts<S> for UserRoles {
+    fn from_request_parts(req: &Request<SrvBody>, _state: &S) -> Result<Self, Rejection> {
         let roles = crate::middleware::rbac::extract_user_roles_from_extensions(req.extensions())
             .map(<[UserRole]>::to_vec)
             .unwrap_or_default();
@@ -430,11 +502,11 @@ impl FromRequestParts for UserRoles {
     }
 }
 
-impl FromRequest for UserRoles {
-    fn from_request(req: Request<SrvBody>) -> BoxExtractFuture<Self> {
-        Box::pin(std::future::ready(
-            Self::from_request_parts(&req).map_err(ExtractError::from),
-        ))
+impl<S> FromRequest<S> for UserRoles {
+    fn from_request(req: Request<SrvBody>, state: &S) -> BoxExtractFuture<Self> {
+        let res =
+            <Self as FromRequestParts<S>>::from_request_parts(&req, state).map_err(ExtractError::from);
+        Box::pin(std::future::ready(res))
     }
 }
 
@@ -443,8 +515,8 @@ impl FromRequest for UserRoles {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClientOids(pub Vec<String>);
 
-impl FromRequestParts for ClientOids {
-    fn from_request_parts(req: &Request<SrvBody>) -> Result<Self, Rejection> {
+impl<S> FromRequestParts<S> for ClientOids {
+    fn from_request_parts(req: &Request<SrvBody>, _state: &S) -> Result<Self, Rejection> {
         let oids = req
             .extensions()
             .get::<OidCertExtension>()
@@ -459,11 +531,11 @@ impl FromRequestParts for ClientOids {
     }
 }
 
-impl FromRequest for ClientOids {
-    fn from_request(req: Request<SrvBody>) -> BoxExtractFuture<Self> {
-        Box::pin(std::future::ready(
-            Self::from_request_parts(&req).map_err(ExtractError::from),
-        ))
+impl<S> FromRequest<S> for ClientOids {
+    fn from_request(req: Request<SrvBody>, state: &S) -> BoxExtractFuture<Self> {
+        let res =
+            <Self as FromRequestParts<S>>::from_request_parts(&req, state).map_err(ExtractError::from);
+        Box::pin(std::future::ready(res))
     }
 }
 
@@ -471,8 +543,8 @@ impl FromRequest for ClientOids {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClientSan(pub Option<String>);
 
-impl FromRequestParts for ClientSan {
-    fn from_request_parts(req: &Request<SrvBody>) -> Result<Self, Rejection> {
+impl<S> FromRequestParts<S> for ClientSan {
+    fn from_request_parts(req: &Request<SrvBody>, _state: &S) -> Result<Self, Rejection> {
         let san = req
             .extensions()
             .get::<SanCertExtension>()
@@ -481,11 +553,11 @@ impl FromRequestParts for ClientSan {
     }
 }
 
-impl FromRequest for ClientSan {
-    fn from_request(req: Request<SrvBody>) -> BoxExtractFuture<Self> {
-        Box::pin(std::future::ready(
-            Self::from_request_parts(&req).map_err(ExtractError::from),
-        ))
+impl<S> FromRequest<S> for ClientSan {
+    fn from_request(req: Request<SrvBody>, state: &S) -> BoxExtractFuture<Self> {
+        let res =
+            <Self as FromRequestParts<S>>::from_request_parts(&req, state).map_err(ExtractError::from);
+        Box::pin(std::future::ready(res))
     }
 }
 
@@ -493,17 +565,17 @@ impl FromRequest for ClientSan {
 #[derive(Clone, Debug, Default)]
 pub struct JwtClaims(pub Option<Claims>);
 
-impl FromRequestParts for JwtClaims {
-    fn from_request_parts(req: &Request<SrvBody>) -> Result<Self, Rejection> {
+impl<S> FromRequestParts<S> for JwtClaims {
+    fn from_request_parts(req: &Request<SrvBody>, _state: &S) -> Result<Self, Rejection> {
         Ok(Self(req.extensions().get::<Claims>().cloned()))
     }
 }
 
-impl FromRequest for JwtClaims {
-    fn from_request(req: Request<SrvBody>) -> BoxExtractFuture<Self> {
-        Box::pin(std::future::ready(
-            Self::from_request_parts(&req).map_err(ExtractError::from),
-        ))
+impl<S> FromRequest<S> for JwtClaims {
+    fn from_request(req: Request<SrvBody>, state: &S) -> BoxExtractFuture<Self> {
+        let res =
+            <Self as FromRequestParts<S>>::from_request_parts(&req, state).map_err(ExtractError::from);
+        Box::pin(std::future::ready(res))
     }
 }
 
@@ -516,8 +588,8 @@ impl FromRequest for JwtClaims {
 #[derive(Clone, Debug)]
 pub struct Json<T>(pub T);
 
-impl<T: DeserializeOwned + Send + 'static> FromRequest for Json<T> {
-    fn from_request(req: Request<SrvBody>) -> BoxExtractFuture<Self> {
+impl<T: DeserializeOwned + Send + 'static, S> FromRequest<S> for Json<T> {
+    fn from_request(req: Request<SrvBody>, _state: &S) -> BoxExtractFuture<Self> {
         Box::pin(async move {
             let body_bytes = req.collect().await.map_err(ExtractError::Server)?.to_bytes();
             serde_json::from_slice(&body_bytes).map(Json).map_err(|err| {
@@ -537,23 +609,24 @@ impl<T: Serialize> IntoResponse for Json<T> {
 }
 
 // ============================================================================
-//  Handler Trait (0..=4 Extractors)
+//  Handler Trait (0..=6 Extractors)
 // ============================================================================
 
-/// Trait implemented by async endpoint handlers accepting 0–4 extractors and
+/// Trait implemented by async endpoint handlers accepting 0–6 extractors and
 /// returning any [`IntoResponse`] value.
-pub trait Handler<T>: Send + Sync + 'static {
-    /// Runs request extraction, invokes the handler, and converts its result into a response.
-    fn call(&self, req: Request<SrvBody>) -> BoxHandlerFuture;
+pub trait Handler<T, S = ()>: Send + Sync + 'static {
+    /// Runs request extraction, invokes the handler with `state`, and converts its result into a response.
+    fn call(&self, req: Request<SrvBody>, state: S) -> BoxHandlerFuture;
 }
 
-impl<F, Fut, Res> Handler<()> for F
+impl<F, Fut, Res, S> Handler<(), S> for F
 where
     F: Fn() -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Res> + Send + 'static,
     Res: IntoResponse,
+    S: Send + 'static,
 {
-    fn call(&self, _req: Request<SrvBody>) -> BoxHandlerFuture {
+    fn call(&self, _req: Request<SrvBody>, _state: S) -> BoxHandlerFuture {
         let fut = self();
         Box::pin(async move { fut.await.into_response() })
     }
@@ -561,24 +634,25 @@ where
 
 macro_rules! impl_handler {
     ( [$($part:ident : $part_var:ident),*], $last:ident : $last_var:ident ) => {
-        impl<F, Fut, Res, $($part,)* $last> Handler<($($part,)* $last,)> for F
+        impl<F, Fut, Res, S, $($part,)* $last> Handler<($($part,)* $last,), S> for F
         where
             F: Fn($($part,)* $last) -> Fut + Send + Sync + Clone + 'static,
             Fut: Future<Output = Res> + Send + 'static,
             Res: IntoResponse,
-            $($part: FromRequestParts + Send + 'static,)*
-            $last: FromRequest + Send + 'static,
+            S: Send + Sync + 'static,
+            $($part: FromRequestParts<S> + Send + 'static,)*
+            $last: FromRequest<S> + Send + 'static,
         {
-            fn call(&self, req: Request<SrvBody>) -> BoxHandlerFuture {
+            fn call(&self, req: Request<SrvBody>, state: S) -> BoxHandlerFuture {
                 $(
-                    let $part_var = match $part::from_request_parts(&req) {
+                    let $part_var = match $part::from_request_parts(&req, &state) {
                         Ok(val) => val,
                         Err(rejection) => return Box::pin(async move { rejection.into_response() }),
                     };
                 )*
                 let handler = self.clone();
                 Box::pin(async move {
-                    let $last_var = match $last::from_request(req).await {
+                    let $last_var = match $last::from_request(req, &state).await {
                         Ok(val) => val,
                         Err(err) => return err.into_response(),
                     };
@@ -593,6 +667,8 @@ impl_handler!([], T1: t1);
 impl_handler!([T1: t1], T2: t2);
 impl_handler!([T1: t1, T2: t2], T3: t3);
 impl_handler!([T1: t1, T2: t2, T3: t3], T4: t4);
+impl_handler!([T1: t1, T2: t2, T3: t3, T4: t4], T5: t5);
+impl_handler!([T1: t1, T2: t2, T3: t3, T4: t4, T5: t5], T6: t6);
 
 // ============================================================================
 //  WebRouter
@@ -600,14 +676,44 @@ impl_handler!([T1: t1, T2: t2, T3: t3], T4: t4);
 
 /// Method-aware HTTP router that compiles into Praeco's [`BoxedCloneService`]
 /// and tracks WAF allowlist rules for the `Inspection` middleware.
-#[derive(Clone, Default)]
-pub struct WebRouter {
-    routes: HashMap<Method, matchit::Router<BoxedHandler>>,
+///
+/// The optional type parameter `S` (default `()`) tracks shared router state at
+/// compile time. Call [`Self::with_state`] to bind `S` and convert `WebRouter<S>`
+/// into a [`WebRouter<()>`] ready for [`Self::into_service`] or
+/// [`crate::ServiceRegistry::register_web`].
+pub struct WebRouter<S = ()> {
+    routes: HashMap<Method, matchit::Router<usize>>,
+    handlers: Vec<BoxedStatefulHandler<S>>,
     waf_rules: HashMap<Method, HashMap<String, Vec<String>>>,
     rbac_rules: HashMap<String, Vec<UserRole>>,
 }
 
-impl WebRouter {
+impl<S> Clone for WebRouter<S> {
+    fn clone(&self) -> Self {
+        Self {
+            routes: self.routes.clone(),
+            handlers: self.handlers.clone(),
+            waf_rules: self.waf_rules.clone(),
+            rbac_rules: self.rbac_rules.clone(),
+        }
+    }
+}
+
+impl<S> Default for WebRouter<S> {
+    fn default() -> Self {
+        Self {
+            routes: HashMap::new(),
+            handlers: Vec::new(),
+            waf_rules: HashMap::new(),
+            rbac_rules: HashMap::new(),
+        }
+    }
+}
+
+impl<S> WebRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
     /// Creates an empty router.
     pub fn new() -> Self {
         Self::default()
@@ -627,7 +733,7 @@ impl WebRouter {
         handler: H,
     ) -> Result<Self, WebRouterError>
     where
-        H: Handler<T>,
+        H: Handler<T, S>,
     {
         let (waf_key, waf_regex) = derive_default_waf_rule(path);
         self.route_with_waf(method, path, &waf_key, &waf_regex, handler)
@@ -644,7 +750,7 @@ impl WebRouter {
         handler: H,
     ) -> Result<Self, WebRouterError>
     where
-        H: Handler<T>,
+        H: Handler<T, S>,
     {
         self.register_route(method, path, waf_key, waf_regex, None, handler)
     }
@@ -659,7 +765,7 @@ impl WebRouter {
         handler: H,
     ) -> Result<Self, WebRouterError>
     where
-        H: Handler<T>,
+        H: Handler<T, S>,
     {
         let (waf_key, waf_regex) = derive_default_waf_rule(path);
         self.register_route(method, path, &waf_key, &waf_regex, Some(roles), handler)
@@ -677,7 +783,7 @@ impl WebRouter {
         handler: H,
     ) -> Result<Self, WebRouterError>
     where
-        H: Handler<T>,
+        H: Handler<T, S>,
     {
         self.register_route(method, path, waf_key, waf_regex, Some(roles), handler)
     }
@@ -692,17 +798,19 @@ impl WebRouter {
         handler: H,
     ) -> Result<Self, WebRouterError>
     where
-        H: Handler<T>,
+        H: Handler<T, S>,
     {
-        let boxed: BoxedHandler = Arc::new(move |req| handler.call(req));
+        let route_id = self.handlers.len();
         self.routes
             .entry(method.clone())
             .or_default()
-            .insert(path, boxed)
+            .insert(path, route_id)
             .map_err(|source| WebRouterError::InvalidRoute {
                 path: path.to_owned(),
                 source,
             })?;
+        let boxed: BoxedStatefulHandler<S> = Arc::new(move |req, state| handler.call(req, state));
+        self.handlers.push(boxed);
 
         self.waf_rules
             .entry(method.clone())
@@ -723,7 +831,7 @@ impl WebRouter {
     /// Shorthand for registering a `GET` route with an auto-derived WAF rule.
     pub fn get<H, T>(self, path: &str, handler: H) -> Result<Self, WebRouterError>
     where
-        H: Handler<T>,
+        H: Handler<T, S>,
     {
         self.route(Method::GET, path, handler)
     }
@@ -737,7 +845,7 @@ impl WebRouter {
         handler: H,
     ) -> Result<Self, WebRouterError>
     where
-        H: Handler<T>,
+        H: Handler<T, S>,
     {
         self.route_with_waf(Method::GET, path, waf_key, waf_regex, handler)
     }
@@ -750,7 +858,7 @@ impl WebRouter {
         handler: H,
     ) -> Result<Self, WebRouterError>
     where
-        H: Handler<T>,
+        H: Handler<T, S>,
     {
         self.route_with_roles(Method::GET, path, roles, handler)
     }
@@ -765,7 +873,7 @@ impl WebRouter {
         handler: H,
     ) -> Result<Self, WebRouterError>
     where
-        H: Handler<T>,
+        H: Handler<T, S>,
     {
         self.route_with_waf_and_roles(Method::GET, path, waf_key, waf_regex, roles, handler)
     }
@@ -773,7 +881,7 @@ impl WebRouter {
     /// Shorthand for registering a `POST` route with an auto-derived WAF rule.
     pub fn post<H, T>(self, path: &str, handler: H) -> Result<Self, WebRouterError>
     where
-        H: Handler<T>,
+        H: Handler<T, S>,
     {
         self.route(Method::POST, path, handler)
     }
@@ -787,7 +895,7 @@ impl WebRouter {
         handler: H,
     ) -> Result<Self, WebRouterError>
     where
-        H: Handler<T>,
+        H: Handler<T, S>,
     {
         self.route_with_waf(Method::POST, path, waf_key, waf_regex, handler)
     }
@@ -800,7 +908,7 @@ impl WebRouter {
         handler: H,
     ) -> Result<Self, WebRouterError>
     where
-        H: Handler<T>,
+        H: Handler<T, S>,
     {
         self.route_with_roles(Method::POST, path, roles, handler)
     }
@@ -815,7 +923,7 @@ impl WebRouter {
         handler: H,
     ) -> Result<Self, WebRouterError>
     where
-        H: Handler<T>,
+        H: Handler<T, S>,
     {
         self.route_with_waf_and_roles(Method::POST, path, waf_key, waf_regex, roles, handler)
     }
@@ -823,7 +931,7 @@ impl WebRouter {
     /// Shorthand for registering a `PUT` route with an auto-derived WAF rule.
     pub fn put<H, T>(self, path: &str, handler: H) -> Result<Self, WebRouterError>
     where
-        H: Handler<T>,
+        H: Handler<T, S>,
     {
         self.route(Method::PUT, path, handler)
     }
@@ -836,7 +944,7 @@ impl WebRouter {
         handler: H,
     ) -> Result<Self, WebRouterError>
     where
-        H: Handler<T>,
+        H: Handler<T, S>,
     {
         self.route_with_roles(Method::PUT, path, roles, handler)
     }
@@ -844,7 +952,7 @@ impl WebRouter {
     /// Shorthand for registering a `DELETE` route with an auto-derived WAF rule.
     pub fn delete<H, T>(self, path: &str, handler: H) -> Result<Self, WebRouterError>
     where
-        H: Handler<T>,
+        H: Handler<T, S>,
     {
         self.route(Method::DELETE, path, handler)
     }
@@ -857,7 +965,7 @@ impl WebRouter {
         handler: H,
     ) -> Result<Self, WebRouterError>
     where
-        H: Handler<T>,
+        H: Handler<T, S>,
     {
         self.route_with_roles(Method::DELETE, path, roles, handler)
     }
@@ -865,7 +973,7 @@ impl WebRouter {
     /// Shorthand for registering a `PATCH` route with an auto-derived WAF rule.
     pub fn patch<H, T>(self, path: &str, handler: H) -> Result<Self, WebRouterError>
     where
-        H: Handler<T>,
+        H: Handler<T, S>,
     {
         self.route(Method::PATCH, path, handler)
     }
@@ -878,11 +986,41 @@ impl WebRouter {
         handler: H,
     ) -> Result<Self, WebRouterError>
     where
-        H: Handler<T>,
+        H: Handler<T, S>,
     {
         self.route_with_roles(Method::PATCH, path, roles, handler)
     }
 
+    /// Binds shared application state `state` to all routes registered on this router
+    /// at compile time and returns a stateless [`WebRouter<()>`] ready for
+    /// [`Self::into_service`] or [`crate::ServiceRegistry::register_web`].
+    ///
+    /// Wrap non-trivial state in [`Arc`] so each request performs a single `O(1)` atomic
+    /// reference-count increment without cloning underlying pools or data structures.
+    /// The underlying `matchit` radix trees, WAF allowlists, and RBAC rules are moved
+    /// without rebuilding.
+    pub fn with_state(self, state: S) -> WebRouter<()> {
+        let handlers = self
+            .handlers
+            .into_iter()
+            .map(|handler| {
+                let st = state.clone();
+                let bound: BoxedStatefulHandler<()> =
+                    Arc::new(move |req, ()| handler(req, st.clone()));
+                bound
+            })
+            .collect();
+
+        WebRouter {
+            routes: self.routes,
+            handlers,
+            waf_rules: self.waf_rules,
+            rbac_rules: self.rbac_rules,
+        }
+    }
+}
+
+impl<S> WebRouter<S> {
     /// Builds an [`AllowedPathes`] WAF allowlist covering all routes registered
     /// on this router, ready to attach to `ServerConfig::allowed_pathes`.
     pub fn allowed_pathes(&self) -> AllowedPathes {
@@ -902,13 +1040,17 @@ impl WebRouter {
     pub fn rbac_rules(&self) -> HashMap<String, Vec<UserRole>> {
         self.rbac_rules.clone()
     }
+}
 
+impl WebRouter<()> {
     /// Converts this router into a [`BoxedCloneService`] compatible with
     /// [`crate::build_service_stack_with_base`].
     pub fn into_service(self) -> BoxedCloneService {
         let routes = Arc::new(self.routes);
+        let handlers = Arc::new(self.handlers);
         tower::service_fn(move |mut req: Request<SrvBody>| {
             let routes = Arc::clone(&routes);
+            let handlers = Arc::clone(&handlers);
             async move {
                 let matched_route = routes
                     .get(req.method())
@@ -919,12 +1061,18 @@ impl WebRouter {
                             .iter()
                             .map(|(k, v)| (k.to_owned(), v.to_owned()))
                             .collect();
-                        (Arc::clone(matched.value), params)
+                        (*matched.value, params)
                     });
 
-                if let Some((handler, params)) = matched_route {
+                if let Some((route_id, params)) = matched_route {
+                    let Some(handler) = handlers.get(route_id).cloned() else {
+                        return text_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Internal Server Error\n",
+                        );
+                    };
                     req.extensions_mut().insert(PathParams(params));
-                    return handler(req).await;
+                    return handler(req, ()).await;
                 }
 
                 // Check if another HTTP method matches the same path -> 405 Method Not Allowed
@@ -1165,6 +1313,223 @@ mod tests {
         assert_eq!(json["oids"], serde_json::json!(["1"]));
         assert_eq!(json["san"], "alice.example.com");
         assert_eq!(json["sub"], "alice");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_state_extractor_positions_and_stateless_coexistence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::sync::RwLock;
+
+        struct AppData {
+            label: &'static str,
+            hits: AtomicU64,
+            note: RwLock<String>,
+        }
+
+        type SharedState = Arc<AppData>;
+
+        async fn sole_state(State(s): State<SharedState>) -> String {
+            let note = s.note.read().await;
+            format!(
+                "{}:{}:{}",
+                s.label,
+                s.hits.load(Ordering::SeqCst),
+                note.as_str()
+            )
+        }
+
+        async fn five_args(
+            State(s): State<SharedState>,
+            Path(id): Path<u64>,
+            Query(ItemQuery { name, count }): Query<ItemQuery>,
+            UserRoles(roles): UserRoles,
+            TraceId(tid): TraceId,
+        ) -> String {
+            let has_admin = roles.iter().any(|r| r.0 == "Admin");
+            format!(
+                "{}:{id}:{name}:{}:{has_admin}:{}",
+                s.label,
+                count.unwrap_or(0),
+                tid.as_deref().unwrap_or("none")
+            )
+        }
+
+        async fn middle_state(
+            Path(id): Path<u64>,
+            State(s): State<SharedState>,
+            Json(body): Json<EchoBody>,
+        ) -> (StatusCode, String) {
+            let n = s.hits.fetch_add(1, Ordering::SeqCst) + 1;
+            *s.note.write().await = body.msg.clone();
+            (StatusCode::CREATED, format!("{id}:{n}:{}", body.msg))
+        }
+
+        async fn last_state(TraceId(tid): TraceId, State(s): State<SharedState>) -> String {
+            format!(
+                "{}:{}:{}",
+                tid.as_deref().unwrap_or("none"),
+                s.label,
+                s.hits.load(Ordering::SeqCst)
+            )
+        }
+
+        async fn stateless_health() -> &'static str {
+            "healthy"
+        }
+
+        async fn after_state() -> &'static str {
+            "chained-after-with-state"
+        }
+
+        let state = Arc::new(AppData {
+            label: "portal",
+            hits: AtomicU64::new(0),
+            note: RwLock::new("init".to_string()),
+        });
+
+        let router = WebRouter::new()
+            .get_with_roles("/sole", &["*"], sole_state)?
+            .get("/five/{id}", five_args)?
+            .post("/middle/{id}", middle_state)?
+            .get("/last", last_state)?
+            .get("/healthz", stateless_health)?
+            .with_state(state)
+            .get("/after", after_state)?;
+
+        // Verify WAF and RBAC metadata survive `.with_state(...)` and post-state chaining.
+        let allowed = router.allowed_pathes();
+        assert!(allowed.get.as_ref().is_some_and(|m| m.contains_key("/sole")));
+        assert!(allowed.get.as_ref().is_some_and(|m| m.contains_key("/after")));
+        assert!(allowed.post.as_ref().is_some_and(|m| m.contains_key("/middle/*")));
+        assert_eq!(
+            router.rbac_rules().get("GET /sole"),
+            Some(&vec![UserRole("*".to_string())])
+        );
+
+        let svc = router.into_service();
+
+        // 1. Sole argument
+        let res = svc.clone().oneshot(make_req(Method::GET, "/sole", None)).await?;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.collect().await?.to_bytes(), Bytes::from_static(b"portal:0:init"));
+
+        // 2. First argument in 5-extractor signature
+        let mut req_five = make_req(Method::GET, "/five/9?name=alpha&count=4", None);
+        let mut roles = crate::configuration::RoleVec::<6>::new();
+        roles.push(UserRole("Admin".to_string()));
+        req_five.extensions_mut().insert(Arc::new(roles));
+        req_five.headers_mut().insert("x-trace-id", "tr-5".parse()?);
+        let res = svc.clone().oneshot(req_five).await?;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.collect().await?.to_bytes(),
+            Bytes::from_static(b"portal:9:alpha:4:true:tr-5")
+        );
+
+        // 3. Middle argument mutating shared state before Json body extraction
+        let res = svc
+            .clone()
+            .oneshot(make_req(Method::POST, "/middle/7", Some(br#"{"msg":"updated"}"#)))
+            .await?;
+        assert_eq!(res.status(), StatusCode::CREATED);
+        assert_eq!(res.collect().await?.to_bytes(), Bytes::from_static(b"7:1:updated"));
+
+        // 4. Subsequent sole-state & last-argument requests observe the mutated state
+        let res = svc.clone().oneshot(make_req(Method::GET, "/sole", None)).await?;
+        assert_eq!(res.collect().await?.to_bytes(), Bytes::from_static(b"portal:1:updated"));
+
+        let mut req_last = make_req(Method::GET, "/last", None);
+        req_last.headers_mut().insert("x-trace-id", "tr-last".parse()?);
+        let res = svc.clone().oneshot(req_last).await?;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.collect().await?.to_bytes(), Bytes::from_static(b"tr-last:portal:1"));
+
+        // 5 & 6. Stateless before & chained after `.with_state(...)`
+        let res = svc.clone().oneshot(make_req(Method::GET, "/healthz", None)).await?;
+        assert_eq!(res.collect().await?.to_bytes(), Bytes::from_static(b"healthy"));
+
+        let res = svc.oneshot(make_req(Method::GET, "/after", None)).await?;
+        assert_eq!(
+            res.collect().await?.to_bytes(),
+            Bytes::from_static(b"chained-after-with-state")
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_from_ref_substate_extraction() -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[derive(Clone)]
+        struct DbConfig {
+            dsn: String,
+        }
+
+        type MetricsCounter = Arc<AtomicU64>;
+
+        #[derive(Clone)]
+        struct CompositeState {
+            db: DbConfig,
+            metrics: MetricsCounter,
+        }
+
+        impl FromRef<CompositeState> for DbConfig {
+            fn from_ref(input: &CompositeState) -> Self {
+                input.db.clone()
+            }
+        }
+
+        impl FromRef<CompositeState> for MetricsCounter {
+            fn from_ref(input: &CompositeState) -> Self {
+                Arc::clone(&input.metrics)
+            }
+        }
+
+        async fn read_db(State(db): State<DbConfig>) -> String {
+            db.dsn
+        }
+
+        async fn bump_metric(State(metrics): State<MetricsCounter>) -> String {
+            metrics.fetch_add(1, Ordering::SeqCst).to_string()
+        }
+
+        async fn read_full(State(all): State<CompositeState>) -> String {
+            format!(
+                "{}:{}",
+                all.db.dsn,
+                all.metrics.load(Ordering::SeqCst)
+            )
+        }
+
+        let composite = CompositeState {
+            db: DbConfig {
+                dsn: "postgres://orders".to_string(),
+            },
+            metrics: Arc::new(AtomicU64::new(10)),
+        };
+
+        let svc = WebRouter::new()
+            .get("/db", read_db)?
+            .post("/metric", bump_metric)?
+            .get("/all", read_full)?
+            .with_state(composite)
+            .into_service();
+
+        let res = svc.clone().oneshot(make_req(Method::GET, "/db", None)).await?;
+        assert_eq!(res.collect().await?.to_bytes(), Bytes::from_static(b"postgres://orders"));
+
+        let res = svc.clone().oneshot(make_req(Method::POST, "/metric", None)).await?;
+        assert_eq!(res.collect().await?.to_bytes(), Bytes::from_static(b"10"));
+
+        let res = svc.oneshot(make_req(Method::GET, "/all", None)).await?;
+        assert_eq!(
+            res.collect().await?.to_bytes(),
+            Bytes::from_static(b"postgres://orders:11")
+        );
 
         Ok(())
     }

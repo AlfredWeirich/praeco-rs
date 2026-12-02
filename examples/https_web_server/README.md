@@ -3,7 +3,7 @@
 Eigenständiges Beispiel-Crate, das `praeco-rs` mit `default-features = false, features = ["web"]` und **ohne `Config.toml`** einbindet:
 
 - **Dual-Stack HTTPS:** HTTP/1.1 + HTTP/2 (TCP) und HTTP/3 (QUIC/UDP) auf Port `8443` (konfigurierbar via `PORT`).
-- **Universeller Router & Extractors (`praeco_rs::web`):** Endpunkte sind schlanke `async fn`s mit typisierten Extractors (`Query<T>`, `Path<T>`, `Json<T>`, `TraceId`, `UserRoles`, `ClientOids`, `ClientSan`, `JwtClaims`), `IntoResponse` und automatischer `AllowedPathes`- & `Rbac`-Ableitung für WAF und RBAC-Middleware.
+- **Universeller Router & Extractors (`praeco_rs::web`):** Endpunkte sind schlanke `async fn`s mit typisierten Extractors (`State<S>` inkl. `FromRef<T>`, `Query<T>`, `Path<T>`, `Json<T>`, `TraceId`, `UserRoles`, `ClientOids`, `ClientSan`, `JwtClaims`), `IntoResponse` und automatischer `AllowedPathes`- & `Rbac`-Ableitung für WAF und RBAC-Middleware.
 - **Saubere Trennung:** `src/main.rs` verdrahtet nur noch die Routen und startet den Server; Endpunkte & DTOs liegen in `src/endpoints.rs`, Server-Konfiguration und Shutdown in `src/bootstrap.rs`.
 - **Sicherheitslayer & OID-RBAC:** `TraceId`, `SecurityHeaders`, `AltSvc`, `IpFilter` (`127.0.0.1/32`, `::1/128`), `RateLimiter:TokenBucket`, `ConcurrencyLimit`, `MaxPayload`, `Decompression`, `Inspection` (`AllowedPathes`), optional `JwtAuth` (`OptionalJwt` via `PRAECO_JWT_PUBLIC_KEY`) sowie fail-closed `Rbac` (`RbacLayer` + `OptionalClientCert` via `PRAECO_CLIENT_CA`).
 

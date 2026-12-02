@@ -1,7 +1,7 @@
 # Implementierungsplan: Hybrid `Web`-Backend (`ServiceRegistry`) & Deklarative Router-Backends
 
 **Stand:** 01.12.2026  
-**Status:** In Umsetzung auf Branch `feat/web-backend` (**Alle Schritte 1–6 abgeschlossen**; Roadmap-Punkte 1 & 4 aus [Readme.md](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/Readme.md#L125-L140))  
+**Status:** In Umsetzung auf Branch `feat/web-backend` (**Alle Schritte 1–7 abgeschlossen**; Roadmap-Punkte 1 & 4 aus [Readme.md](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/Readme.md#L125-L140))  
 **Neue externe Crate-Dependencies:** `0` (nutzt ausschließlich bestehende Workspace-Crates: `tower`, `tower-http`, `matchit`, `hyper`, `bytes`, `arc-swap`)  
 **Bezug im Code:**
 - Web-Router & Extraktoren: [server/src/web.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/web.rs)
@@ -321,6 +321,22 @@ enabled = ["TraceId", "PathSanitizer", "Inspection", "Rbac", "Compression"]
   - `cargo test -p praeco-rs --features "web,cache-l2-chaos" --lib` (**335 passed, 0 failed**).
   - `cargo test -p praeco-rs --features "web,cache-l2-dragonfly" --test integration_tests` (**23 passed, 0 failed**).
 
+### Schritt 7: Compile-Time-sicherer App-State (`State<S>`, `FromRef<T>` & `WebRouter::with_state`) *( ✅ abgeschlossen)*
+- **Dateien:** [server/src/web.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/web.rs), [examples/hybrid_web_portal/src/main.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/examples/hybrid_web_portal/src/main.rs), [server/tests/integration_tests.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/tests/integration_tests.rs), [WebBackend.md](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/WebBackend.md), [ReadmeWeb.md](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/ReadmeWeb.md), [Readme.md](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/Readme.md), [examples/https_web_server/README.md](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/examples/https_web_server/README.md), [server/CHANGELOG.md](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/CHANGELOG.md).
+- **Umgesetzt:**
+  - `FromRef<T>` (inkl. Blanket-Impl `impl<T: Clone> FromRef<T> for T`) und `State<S>` (`FromRequestParts<OuterState>` & `FromRequest<OuterState>`, in jeder Parameterposition nutzbar) in `server/src/web.rs`.
+  - `FromRequestParts<S = ()>`, `FromRequest<S = ()>` und `Handler<T, S = ()>` (erweitert auf `0..=6` Extraktoren) sowie `WebRouter<S = ()>` mit `matchit::Router<usize>` + `.with_state(state: S) -> WebRouter<()>` (bindet State compile-time-sicher per `Arc`-Clone ohne Umbau von Radix-Trees/WAF/RBAC; 100 % abwärtskompatibel zu zustandslosen `WebRouter`-Aufrufern und `ServiceRegistry::register_web`).
+  - Refactoring von `examples/hybrid_web_portal/src/main.rs` auf reine top-level `async fn`-Handler (`list_orders`, `get_order`, `create_order`) mit `State<OrderStore>` + `.with_state(seeded_orders())`.
+  - Neue Unit-Tests (`test_state_extractor_positions_and_stateless_coexistence`, `test_from_ref_substate_extraction`), `State<S>`-Doctest sowie Integrationstest `test_service_registry_stateful_web_router_with_from_ref` (`service = "Web"` & `backend_type = "web"`).
+- **Verifiziert:**
+  - `cargo check --workspace --tests`, `cargo check -p praeco-rs --tests --no-default-features`, `cargo check -p praeco-rs --tests --features "web,cache-l2-chaos"` → **exit 0**.
+  - `cargo clippy --workspace --all-targets -- -D warnings` & `cargo clippy -p praeco-rs --all-targets --features "web,cache-l2-chaos" -- -D warnings` → **exit 0**.
+  - `cargo doc --workspace --no-deps` & `cargo doc -p praeco-rs --features "web,cache-l2-chaos" --no-deps` → **exit 0** (`0` Rustdoc-Warnings in `server/src/web.rs` und `examples/hybrid_web_portal`).
+  - `cargo test -p praeco-rs --features web --doc` → **2 passed, 0 failed** (`web::Query`, `web::State`).
+  - `cargo test -p hybrid_web_portal` (**1 passed, 0 failed**), `cargo test -p https_web_server` (**2 passed, 0 failed**).
+  - `cargo test -p praeco-rs --features "web,cache-l2-chaos" --lib` → **337 passed, 0 failed** (inkl. `web::tests`: **4 passed**).
+  - `cargo test -p praeco-rs --features "web,cache-l2-dragonfly" --test integration_tests` → **24 passed, 0 failed** (inkl. **T-08** `test_service_registry_stateful_web_router_with_from_ref`).
+
 ---
 
 ## 7. Teststrategie & Vollständige Testmatrix
@@ -336,6 +352,7 @@ Alle neuen Funktionen werden auf fünf Ebenen abgesichert – komplett ohne exte
 | **T-05** | **L1 + L2 Cache vor `Web` & `StaticFiles`**<br>`server/tests/integration_tests.rs` | `--features "web,cache-l2-dragonfly"` | - Zwei Nodes über `InMemoryL2Cluster`: `GET /api/orders/42` auf Node A ruft den Rust-`WebRouter` genau 1× auf (`MISS`), Node B antwortet aus L2 (`HIT-L2`) ohne Handler-Aufruf.<br>- `POST /api/orders/create` auf `backend_type = "web"` triggert deklarative `[Server.Layers.Cache.invalidations]` und invalidiert Node A + Node B.<br>- `Compression` (`gzip`/`br`) + `Cache` vor `static_files` und `web` über echte HTTP/1.1- und HTTP/2-`tokio::io::duplex`-Verbindungen. |
 | **T-06** | **`SIGHUP`-Reload & Admin `/status`**<br>`server/tests/integration_tests.rs` & `admin.rs` | `--features web` | - Live-Stack-Reload (Strangler-Fig-Umschaltung): Route `/api/orders/` wechselt im Betrieb von `rest` → `web` und per Rollback zurück `web` → `rest` via `ArcSwap`.<br>- Fehlerhafter `SIGHUP`-Dry-Run mit unbekanntem `handler = "missing"` wird abgelehnt; bestehender Stack bedient Requests unterbrechungsfrei weiter (`S-02`).<br>- `/status` listet `web`/`static_files`/`redirect`/`mock`-Routen korrekt auf; `/metrics` enthält keine fehlerhaften leeren Upstream-Serien. |
 | **T-07** | **End-to-End Beispiel-Crate**<br>`examples/hybrid_web_portal` | Workspace-Crate | - Eigene Integrationstests in `examples/hybrid_web_portal` (`cargo test -p hybrid_web_portal`), analog zu `examples/https_web_server`, die die reale `Config.toml` des Beispiels laden und alle Routen durchtesten. |
+| **T-08** | **App-State & `FromRef`-Extraktoren**<br>`server/src/web.rs` & `server/tests/integration_tests.rs` | `--features web` | - `State<S>` in Allein-, Erst- (inkl. 5-Argument-Signatur), Mittel- und Letztposition mit geteilter Zustandsmutation, koexistierenden zustandslosen Routen sowie Chaining nach `.with_state(...)`.<br>- `FromRef<T>`-Substate-Extraktion (`CompositeState` → `State<DbConfig>`, `State<MetricsCounter>`).<br>- `test_service_registry_stateful_web_router_with_from_ref`: End-to-End-Test über `ServiceRegistry` für `service = "Web"` (inkl. vererbter WAF-/RBAC-Regeln) und `backend_type = "web"` im `Router`. |
 
 ---
 
