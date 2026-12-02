@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Feature release enabling hybrid in-process web and gRPC application hosting alongside declarative edge routing, controlled from a single `Config.toml`. Custom binaries can register in-process `WebRouter` or `BoxedCloneService` handlers via `ServiceRegistry` and mount them either as a dedicated `service = "Web"` server or as routes inside `service = "Router"` alongside declarative `static_files` (with optional SPA fallback), `redirect`, `mock` responses, upstream REST/gRPC pools, and `/_admin`—with zero extra network hops and full access to Praeco's TLS/H3 termination, WAF, JWT/mTLS/RBAC, compression, L1/L2 caching, and `SIGHUP` hot-reload pipeline.
+Feature release enabling developers to embed custom Rust modules (`WebRouter` or Tower/Tonic `BoxedCloneService` handlers) directly into a `praeco-rs` runtime via `ServiceRegistry` and build standalone applications backed by the full `praeco-rs` feature set—all controlled from a single `Config.toml`. Registered in-process modules can be exposed either as a dedicated `service = "Web"` server or as routes inside `service = "Router"` alongside declarative `static_files` (with optional SPA fallback), `redirect`, `mock` responses, upstream REST/gRPC pools, and `/_admin`, with zero extra network hops and full support for Praeco's TLS/H3 termination, WAF, JWT/mTLS/RBAC, compression, L1/L2 caching, and `SIGHUP` hot-reload pipeline.
 
 ### Added
 * **Hybrid `Config.toml` + In-Process `ServiceRegistry` (`src/registry.rs`, `src/stack.rs`, `src/configuration/mod.rs`, `src/lib.rs`):**
