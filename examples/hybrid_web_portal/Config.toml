@@ -58,6 +58,9 @@ ttl_seconds = 60
 scope = "public"
 expose_cache_header = true
 
+# Mutation invalidation: on `POST /api/orders`, `CacheLayer` wraps the response in
+# `InvalidateOnSuccessBody` and bumps `"hybrid_portal"`'s atomic O(1) `CacheKey` generation
+# counter once the HTTP `2xx` (`201 Created`) response stream reaches EOF without errors.
 [Server.Layers.Cache.invalidations]
 "POST /api/orders" = ["hybrid_portal"]
 

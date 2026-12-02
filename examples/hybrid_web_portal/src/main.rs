@@ -140,8 +140,26 @@ fn seeded_orders() -> Arc<RwLock<Vec<Order>>> {
 /// - `GET /api/orders` — lists orders (with optional `?currency=` filter) and echoes
 ///   Praeco's injected [`UserRoles`] and [`TraceId`] extensions.
 /// - `GET /api/orders/{id}` — returns a single order by numeric `id`, or `404 Not Found`.
-/// - `POST /api/orders` — appends a new [`Order`] and returns `201 Created`; `Config.toml`
-///   automatically invalidates the `"hybrid_portal"` cache namespace on `POST /api/orders`.
+/// - `POST /api/orders` — appends a new [`Order`] and returns `201 Created`.
+///
+/// # How Automatic Cache Invalidation Works
+/// Notice that the Rust handlers contain **no cache-invalidation code** at all:
+/// 1. `Config.toml` enables `"Cache"` with `namespace = "hybrid_portal"`, caches
+///    `GET /api/orders*`, and declares `"POST /api/orders" = ["hybrid_portal"]`
+///    under `[Server.Layers.Cache.invalidations]`.
+/// 2. On `POST /api/orders`, Praeco's outer `CacheLayer` matches that invalidation
+///    rule before calling `orders_api` and wraps the call in `CacheFuture::Invalidate`.
+/// 3. Once the handler returns HTTP `2xx` (`201 Created`) and the response body
+///    finishes streaming cleanly to EOF without transport/stream errors
+///    (`InvalidateOnSuccessBody`), Praeco calls
+///    `SharedResponseCache::invalidate_namespace("hybrid_portal")`.
+/// 4. `invalidate_namespace` atomically increments the namespace generation counter in
+///    O(1) (without scanning Moka entries). Because `(global_generation,
+///    namespace_generation)` is part of every `CacheKey`, all previously cached
+///    `GET /api/orders*` responses immediately become cache `MISS`es (and any
+///    concurrent in-flight reads from the old generation are fenced against writing
+///    stale entries back). If Dragonfly L2 is enabled, this invalidation is also
+///    broadcast via Pub/Sub.
 fn build_registry() -> anyhow::Result<ServiceRegistry> {
     // Share the same backing store across all three route closures.
     let store_list = seeded_orders();
@@ -217,6 +235,9 @@ fn build_registry() -> anyhow::Result<ServiceRegistry> {
                         amount_cents: payload.amount_cents,
                     };
                     orders.push(created.clone());
+                    // No manual cache purge here: returning 201 Created causes Praeco's outer
+                    // `CacheLayer` (`InvalidateOnSuccessBody`) to bump `"hybrid_portal"` once this
+                    // JSON body finishes streaming cleanly to EOF.
                     (
                         StatusCode::CREATED,
                         Json(serde_json::json!({
@@ -368,6 +389,8 @@ mod tests {
             ))
             .await?;
         assert_eq!(r_post.status(), StatusCode::CREATED);
+        // Drain the `201 Created` body to EOF: `CacheLayer` (`InvalidateOnSuccessBody`) commits
+        // the O(1) namespace generation bump only after the response stream ends without error.
         let _ = r_post.into_body().collect().await?;
 
         let r_orders_after = stack
