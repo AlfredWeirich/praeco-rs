@@ -253,6 +253,8 @@ pub struct AdminServerStatus {
     pub name: String,
     pub protocol: String,
     pub service: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_handler: Option<String>,
     pub authentication: String,
     pub listen: String,
     pub enabled_layers: Vec<String>,
@@ -267,6 +269,8 @@ pub struct AdminServerStatus {
 pub struct AdminRouteStatus {
     pub prefix: String,
     pub backend_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handler: Option<String>,
     pub strategy: String,
     pub cooldown_seconds: u64,
     pub max_retries: usize,
@@ -485,11 +489,31 @@ pub fn collect_admin_status(fallback_server: Option<&ServerConfig>) -> AdminStat
 
         let mut routes = Vec::new();
         for route in &srv.parsed_routes {
-            // Skip internal admin self-routes in upstream health counts
-            if route.backend_type == RouteBackendType::Admin {
+            if route.backend_type != RouteBackendType::Admin {
+                summary.total_routes += 1;
+            }
+            if route.backend_type.is_local_backend() {
+                let handler = match route.local_backend.as_ref() {
+                    Some(crate::configuration::ParsedLocalBackend::Web { handler, .. }) => {
+                        Some(handler.clone())
+                    }
+                    _ => None,
+                };
+                routes.push(AdminRouteStatus {
+                    prefix: route.prefix.clone(),
+                    backend_type: route.backend_type.as_str().to_string(),
+                    handler,
+                    strategy: "Local".to_string(),
+                    cooldown_seconds: 0,
+                    max_retries: 0,
+                    failure_threshold: 0,
+                    max_retry_buffer_bytes: 0,
+                    active_health_check_interval: 0,
+                    failover_retries: 0,
+                    upstreams: Vec::new(),
+                });
                 continue;
             }
-            summary.total_routes += 1;
             for (sub_key, backend_type, target) in route.iter_targets() {
                 let display_prefix = match sub_key {
                     Some(k) => format!("{} [target:{}]", route.prefix, k),
@@ -509,6 +533,7 @@ pub fn collect_admin_status(fallback_server: Option<&ServerConfig>) -> AdminStat
             name: srv.name.clone(),
             protocol: format!("{:?}", srv.protocol),
             service: format!("{:?}", srv.service),
+            web_handler: srv.web_handler.clone(),
             authentication: format!("{:?}", srv.authentication),
             listen,
             enabled_layers: srv.layers.enabled.clone(),
@@ -1172,7 +1197,8 @@ fn collect_route_target_status(
 
     AdminRouteStatus {
         prefix,
-        backend_type: format!("{:?}", backend_type),
+        backend_type: backend_type.as_str().to_string(),
+        handler: None,
         strategy: format!("{:?}", target.strategy),
         cooldown_seconds: cooldown,
         max_retries: target.max_retries,
@@ -2445,6 +2471,159 @@ mod tests {
                 .to_vec(),
         )?;
         assert!(off_metrics_text.contains("praeco_cache_l2_state 0\n"));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_admin_status_and_metrics_report_local_routes_without_ghost_upstreams()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{BoxCloneSyncServiceExt, ServiceRegistry, SrvBody, SrvError, build_infallible_response};
+
+        let mut registry = ServiceRegistry::new();
+        let dummy = tower::service_fn(|_req: hyper::Request<SrvBody>| async {
+            let body = http_body_util::Full::new(bytes::Bytes::from_static(b"ok"))
+                .map_err(SrvError::from)
+                .boxed();
+            Ok::<_, SrvError>(build_infallible_response(StatusCode::OK, None, body))
+        })
+        .boxed_clone_sync();
+        registry.register_service("orders_web", dummy)?;
+
+        let tmp_dir = std::env::temp_dir().join(format!("praeco_admin_t06_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir)?;
+        std::fs::write(tmp_dir.join("index.html"), b"ok")?;
+        let tmp_str = tmp_dir.to_string_lossy().replace('\\', "\\\\");
+
+        let router_toml = format!(
+            r#"
+            name = "hybrid_admin_router"
+            enabled = true
+            protocol = "http"
+            service = "Router"
+            authentication = "None"
+            ip = "127.0.0.1"
+            port = 8080
+
+            [Layers]
+            enabled = ["Rbac"]
+
+            [rbac]
+            "/*" = ["*"]
+            "/_admin/*" = ["Admin"]
+
+            [ReverseRoutes."/"]
+            backend_type = "static_files"
+            root_dir = "{tmp_str}"
+            spa_fallback = true
+
+            [ReverseRoutes."/old"]
+            backend_type = "redirect"
+            redirect_target = "/"
+
+            [ReverseRoutes."/stub"]
+            backend_type = "mock"
+            mock_body = "pong"
+
+            [ReverseRoutes."/api/orders/"]
+            backend_type = "web"
+            handler = "orders_web"
+
+            [ReverseRoutes."/api/"]
+            backend_type = "rest"
+            upstreams = ["http://127.0.0.1:9099"]
+
+            [ReverseRoutes."/_admin"]
+            backend_type = "admin"
+
+            [RouterParams]
+            protocol = "http"
+            "#
+        );
+
+        let web_toml = r#"
+            name = "dedicated_web_srv"
+            enabled = true
+            protocol = "http"
+            service = "Web"
+            web_handler = "orders_web"
+            authentication = "None"
+            ip = "127.0.0.1"
+            port = 8081
+
+            [Layers]
+            enabled = []
+        "#;
+
+        let mut router_srv: ServerConfig = toml::from_str(&router_toml)?;
+        router_srv.finalize_with_registry(Some(&registry))?;
+        let mut web_srv: ServerConfig = toml::from_str(web_toml)?;
+        web_srv.finalize_with_registry(Some(&registry))?;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // Verify JSON /status on the hybrid Router server
+        let status_uri: Uri = "http://127.0.0.1:9090/status".parse()?;
+        let status_resp = handle_admin_request(&status_uri, &Method::GET, &HeaderMap::new(), Some(&router_srv));
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_json: serde_json::Value =
+            serde_json::from_slice(&status_resp.into_body().collect().await.unwrap().to_bytes())?;
+
+        // 5 non-admin routes (/, /old, /stub, /api/orders/, /api/), 1 upstream (http://127.0.0.1:9099/)
+        assert_eq!(status_json["summary"]["total_routes"], 5);
+        assert_eq!(status_json["summary"]["total_upstreams"], 1);
+
+        let routes = status_json["servers"][0]["routes"].as_array().unwrap();
+        let find_route = |prefix: &str| {
+            routes
+                .iter()
+                .find(|r| r["prefix"] == prefix)
+                .unwrap_or_else(|| panic!("missing route '{prefix}'"))
+        };
+
+        assert_eq!(find_route("/")["backend_type"], "static_files");
+        assert_eq!(find_route("/")["strategy"], "Local");
+        assert!(find_route("/")["upstreams"].as_array().unwrap().is_empty());
+
+        assert_eq!(find_route("/old")["backend_type"], "redirect");
+        assert_eq!(find_route("/old")["strategy"], "Local");
+        assert!(find_route("/old")["upstreams"].as_array().unwrap().is_empty());
+
+        assert_eq!(find_route("/stub")["backend_type"], "mock");
+        assert_eq!(find_route("/stub")["strategy"], "Local");
+        assert!(find_route("/stub")["upstreams"].as_array().unwrap().is_empty());
+
+        assert_eq!(find_route("/api/orders/")["backend_type"], "web");
+        assert_eq!(find_route("/api/orders/")["handler"], "orders_web");
+        assert_eq!(find_route("/api/orders/")["strategy"], "Local");
+        assert!(find_route("/api/orders/")["upstreams"].as_array().unwrap().is_empty());
+
+        assert_eq!(find_route("/_admin")["backend_type"], "admin");
+        assert_eq!(find_route("/_admin")["strategy"], "Local");
+        assert!(find_route("/_admin")["upstreams"].as_array().unwrap().is_empty());
+
+        assert_eq!(find_route("/api/")["backend_type"], "rest");
+        assert_eq!(find_route("/api/")["upstreams"].as_array().unwrap().len(), 1);
+
+        // Prometheus metrics emit upstream series ONLY for "/api/", never ghost entries for local routes
+        let metrics_uri: Uri = "http://127.0.0.1:9090/metrics".parse()?;
+        let metrics_resp = handle_admin_request(&metrics_uri, &Method::GET, &HeaderMap::new(), Some(&router_srv));
+        let metrics_text = String::from_utf8(
+            metrics_resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        )?;
+        assert!(metrics_text.contains(r#"praeco_upstream_alive{server="hybrid_admin_router",route="/api/",upstream="http://127.0.0.1:9099/"}"#));
+        for local_prefix in ["/api/orders/", "/old", "/stub", "/_admin", "route=\"/\""] {
+            assert!(
+                !metrics_text.contains(&format!("route=\"{local_prefix}\""))
+                    && !metrics_text.contains(local_prefix),
+                "unexpected upstream metric for local route {local_prefix} in:\n{metrics_text}"
+            );
+        }
+
+        // Verify standalone Web server reports `web_handler`
+        let web_status = collect_admin_status(Some(&web_srv));
+        let web_srv_json = serde_json::to_value(&web_status.servers[0])?;
+        assert_eq!(web_srv_json["service"], "Web");
+        assert_eq!(web_srv_json["web_handler"], "orders_web");
 
         Ok(())
     }

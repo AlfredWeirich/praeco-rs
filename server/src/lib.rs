@@ -75,10 +75,14 @@ pub use middleware::{
 };
 pub use runner::{
     CONNECTION_DRAIN_TIMEOUT, DualStackHandles, ServerReloadUpdate, run_dual_stack, run_servers,
-    run_tunnel, run_tunnel_with_timeout, run_tunnel_with_timeout_and_base_oid, spawn_dual_stack,
-    spawn_router_health_checks, spawn_router_health_checks_in, start_single_server,
-    start_single_server_reloadable, start_single_server_with_socket_signal,
+    run_servers_with_registry, run_tunnel, run_tunnel_with_timeout,
+    run_tunnel_with_timeout_and_base_oid, run_with_config_and_registry,
+    run_with_config_registry_and_signals, spawn_dual_stack, spawn_router_health_checks,
+    spawn_router_health_checks_in, start_single_server, start_single_server_reloadable,
+    start_single_server_with_socket_signal,
 };
+#[cfg(feature = "cli")]
+pub use runner::{run_cli_with_registry, setup_tracing};
 pub use stack::{
     apply_layers, build_rustls_config, build_service_stack, build_service_stack_with_base,
     build_service_stack_with_registry, build_tunnel_tls_connector, resolve_tunnel_peer,

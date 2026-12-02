@@ -1,7 +1,7 @@
 # Implementierungsplan: Hybrid `Web`-Backend (`ServiceRegistry`) & Deklarative Router-Backends
 
 **Stand:** 01.12.2026  
-**Status:** In Umsetzung auf Branch `feat/web-backend` (**Schritte 1–4 abgeschlossen**; Roadmap-Punkte 1 & 4 aus [Readme.md](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/Readme.md#L125-L140))  
+**Status:** In Umsetzung auf Branch `feat/web-backend` (**Schritte 1–5 abgeschlossen**; Roadmap-Punkte 1 & 4 aus [Readme.md](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/Readme.md#L125-L140))  
 **Neue externe Crate-Dependencies:** `0` (nutzt ausschließlich bestehende Workspace-Crates: `tower`, `tower-http`, `matchit`, `hyper`, `bytes`, `arc-swap`)  
 **Bezug im Code:**
 - Web-Router & Extraktoren: [server/src/web.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/web.rs)
@@ -297,13 +297,17 @@ enabled = ["TraceId", "PathSanitizer", "Inspection", "Rbac", "Compression"]
   - Integrationstests (`--features "web,cache-l2-dragonfly"`): `test_unified_hybrid_router_combines_all_six_backend_types` (**T-04**, **1 passed**), `test_l1_l2_cache_and_compression_in_front_of_web_and_static_files_over_duplex` (**T-05**, **1 passed** über HTTP/1.1 `gzip` + HTTP/2 `br` + `InMemoryL2Cluster`-Invalidierung), sowie `test_service_type_web_*` und `test_router_strangler_fig_web_*` (je **1 passed**).
   - `cargo check` (`--workspace --tests`, `--no-default-features`, `--features "web,cache-l2-chaos"`) und `cargo clippy -- -D warnings` (Workspace & `--features "web,cache-l2-chaos"`) grün.
 
-### Schritt 5: Gemeinsame Runtime (`run_with_config_and_registry`), `SIGHUP` & Admin `/status`
-- **Dateien:** `server/src/runner.rs`, `server/src/server.rs`, `server/src/middleware/admin.rs`, `server/src/lib.rs`.
-- **Inhalt:**
-  - Extraktion der `main_async`-Reload-/Shutdown-Schleife nach `runner::run_with_config_and_registry` + `#[cfg(feature = "cli")] run_cli_with_registry` (bzw. `setup_tracing` wiederverwendbar machen).
-  - `server.rs` nutzt `run_cli_with_registry(ServiceRegistry::new())`.
-  - `admin.rs`: saubere Darstellung lokaler `backend_type`-Routen in `/status` ohne Geister-Einträge in Upstream-Metriken.
-- **Verifikation:** `SIGHUP`-Dry-Run-/Hot-Swap-Tests und `admin.rs`-Unit-Tests.
+### Schritt 5: Gemeinsame Runtime (`run_with_config_and_registry`), `SIGHUP` & Admin `/status` *( ✅ abgeschlossen)*
+- **Dateien:** [server/src/runner.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/runner.rs), [server/src/server.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/server.rs), [server/src/middleware/admin.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/middleware/admin.rs), [server/src/configuration/mod.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/configuration/mod.rs), [server/src/lib.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/src/lib.rs), [server/tests/integration_tests.rs](file:///Users/fredi/Data/Projekte/Rust/260225_Tower_Hyper_Rustls_refactor_client_gprc/server/tests/integration_tests.rs).
+- **Umgesetzt:**
+  - `run_servers_with_registry`, `run_with_config_and_registry`, `run_with_config_registry_and_signals` sowie `#[cfg(feature = "cli")] run_cli_with_registry` / `setup_tracing` in `runner.rs` (und Re-Exports in `lib.rs`); `apply_config_reload` lädt per `Config::load_with_registry(..., Some(registry))` und führt Fail-Closed-Dry-Runs vor `ArcSwap`-Hot-Swap durch (`S-02`).
+  - `server/src/server.rs` auf den schlanken Einstiegspunkt `praeco_rs::run_cli_with_registry(praeco_rs::ServiceRegistry::new())` reduziert; `spawn_router_health_checks_in` überspringt unnötige TLS-Client-Pools bei rein lokalen/passiven Routern.
+  - `RouteBackendType::as_str()` in `configuration/mod.rs` und saubere Darstellung in `admin.rs`: `AdminServerStatus.web_handler`, `AdminRouteStatus.handler`, kanonische `backend_type`-Strings (`"web"`, `"static_files"`, `"redirect"`, `"mock"`, `"admin"`), `strategy: "Local"` und leere `upstreams: []` ohne Geister-Serien in Prometheus `/metrics`.
+- **Verifiziert:**
+  - `cargo test -p praeco-rs --features web --lib middleware::admin` (**12 passed, 0 failed**, inkl. `test_admin_status_and_metrics_report_local_routes_without_ghost_upstreams`).
+  - `cargo test -p praeco-rs --lib runner::tests::test_dual_fmt_layers` (**1 passed, 0 failed**).
+  - Integrationstests (`--features "web,cache-l2-dragonfly"`): `test_live_reload_strangler_fig_switch_fail_closed_dry_run_and_rollback` (**T-06**, **1 passed**: Live-Switch `rest` → `web`, `/_admin/status`, Fail-Closed-Dry-Run bei `missing_handler`, Rollback `web` → `rest`) sowie `test_unified_hybrid_router_combines_all_six_backend_types` (**1 passed**).
+  - `cargo check` (`--workspace --tests`, `--no-default-features`, `--features "web,cache-l2-chaos"`) und `cargo clippy -- -D warnings` (Workspace Default & `--features "web,cache-l2-chaos"`) grün.
 
 ### Schritt 6: Beispiel-Crate `examples/hybrid_web_portal` & Dokumentation
 - **Dateien:** `examples/hybrid_web_portal/` (neu im Workspace), `Config.md`, `Readme.md`, `server/CHANGELOG.md`.

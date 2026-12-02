@@ -859,6 +859,22 @@ pub enum RouteBackendType {
 }
 
 impl RouteBackendType {
+    /// Returns the canonical `Config.toml` identifier string for this backend type.
+    #[inline]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Rest => "rest",
+            Self::GrpcPassthrough => "grpc_passthrough",
+            Self::GrpcTranscoding => "grpc_transcoding",
+            Self::Admin => "admin",
+            Self::Aggregate => "aggregate",
+            Self::Web => "web",
+            Self::StaticFiles => "static_files",
+            Self::Redirect => "redirect",
+            Self::Mock => "mock",
+        }
+    }
+
     /// Returns `true` for routes answered directly in-process without external upstream sockets.
     #[inline]
     pub const fn is_local_backend(&self) -> bool {

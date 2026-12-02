@@ -33,16 +33,20 @@ use crate::{
     connection_tracker::{AcquireError, ConnectionTracker},
     middleware::router::build_grpc_pool,
     stack::{
-        build_rustls_config_preserving_sessions, build_service_stack, build_tunnel_tls_connector,
-        serve_http_connection,
+        build_rustls_config_preserving_sessions, build_service_stack_with_registry,
+        build_tunnel_tls_connector, serve_http_connection,
     },
     tls_conf::{PreservedTlsSessionState, extract_client_metadata_with_base},
 };
 
 /// Spawns and drives all enabled [`ServerConfig`] instances in `config` until
-/// `cancel_token` is cancelled, then waits for graceful shutdown.
-#[tracing::instrument(skip(config, cancel_token))]
-pub async fn run_servers(config: Arc<Config>, cancel_token: CancellationToken) {
+/// `cancel_token` is cancelled, resolving any `Web` handlers from `registry`.
+#[tracing::instrument(skip(config, registry, cancel_token))]
+pub async fn run_servers_with_registry(
+    config: Arc<Config>,
+    registry: &crate::ServiceRegistry,
+    cancel_token: CancellationToken,
+) {
     let mut server_join_set = JoinSet::new();
 
     for server_config in &config.servers {
@@ -51,7 +55,7 @@ pub async fn run_servers(config: Arc<Config>, cancel_token: CancellationToken) {
         }
 
         let server_config_arc = Arc::new(server_config.clone());
-        let service_stack = match build_service_stack(&server_config_arc) {
+        let service_stack = match build_service_stack_with_registry(&server_config_arc, registry) {
             Ok(svc) => svc,
             Err(e) => {
                 error!(
@@ -99,6 +103,13 @@ pub async fn run_servers(config: Arc<Config>, cancel_token: CancellationToken) {
             error!("Server task panicked or failed prematurely: {:?}", e);
         }
     }
+}
+
+/// Spawns and drives all enabled [`ServerConfig`] instances in `config` until
+/// `cancel_token` is cancelled, then waits for graceful shutdown.
+#[tracing::instrument(skip(config, cancel_token))]
+pub async fn run_servers(config: Arc<Config>, cancel_token: CancellationToken) {
+    run_servers_with_registry(config, &crate::ServiceRegistry::new(), cancel_token).await;
 }
 
 /// Default maximum time in-flight connections (and HTTP/3 streams) get to finish
@@ -724,6 +735,16 @@ pub fn spawn_router_health_checks_in(
     let Some(router_params) = &server_config.router_params else {
         return;
     };
+
+    let has_active_checks = server_config.parsed_routes.iter().any(|route| {
+        !route.backend_type.is_local_backend()
+            && route.iter_targets().any(|(_, _, target)| {
+                target.active_health_check_interval > 0 && !target.upstreams.is_empty()
+            })
+    });
+    if !has_active_checks {
+        return;
+    }
 
     // --- 1. TLS Context Initialization for Upstreams ---
     let root_store = match common::build_root_store(&router_params.ssl_root_certificate) {
@@ -1969,11 +1990,579 @@ async fn run_tunnel_with_dynamic_state(
     Ok(())
 }
 
+/// A running server instance managed by the mission-control hot-reload loop.
+struct ActiveServer {
+    /// Cancels the server (stops accepting and drains connections).
+    cancel_token: CancellationToken,
+    /// Configuration the instance was started with.
+    config: Arc<ServerConfig>,
+    /// Hot-swappable service stack.
+    stack: Arc<ArcSwap<BoxedCloneService>>,
+    /// Broadcasts live configuration and TLS/CRL updates to the running server on `SIGHUP`.
+    reload_tx: tokio::sync::watch::Sender<ServerReloadUpdate>,
+    /// Client PKI snapshot and session cache/ticketer handles preserved across compatible reloads (`P2-08`).
+    tls_resumption: Option<PreservedTlsSessionState>,
+    /// Resolves as soon as the server's listening sockets (or tunnel session)
+    /// are released, even while slow connections are still draining.
+    sockets_released: oneshot::Receiver<()>,
+}
+
+/// Spawns `start_single_server_reloadable` into `join_set` and returns a
+/// receiver that resolves as soon as the server releases its listening sockets.
+fn spawn_reloadable_server(
+    join_set: &mut JoinSet<()>,
+    config: Arc<ServerConfig>,
+    cancel_token: CancellationToken,
+    stack: Arc<ArcSwap<BoxedCloneService>>,
+    reload_rx: tokio::sync::watch::Receiver<ServerReloadUpdate>,
+    wait_for: Option<oneshot::Receiver<()>>,
+) -> oneshot::Receiver<()> {
+    let (released_tx, released_rx) = oneshot::channel();
+    join_set.spawn(async move {
+        if let Some(previous) = wait_for {
+            let _ = previous.await;
+        }
+        start_single_server_reloadable(config, cancel_token, stack, Some(released_tx), reload_rx)
+            .await;
+    });
+    released_rx
+}
+
+/// Performs a fail-closed reload dry-run against `registry` and atomically swaps active
+/// stacks/listeners on success. On any validation or build error, the previous running
+/// configuration remains completely intact (`S-02`).
+async fn apply_config_reload(
+    config_path: &str,
+    registry: &crate::ServiceRegistry,
+    active_servers: &mut HashMap<String, ActiveServer>,
+    server_join_set: &mut JoinSet<()>,
+) {
+    info!(
+        "Initiating hot-reload from '{}' (ServiceRegistry entries: {})...",
+        config_path,
+        registry.len()
+    );
+
+    // 1. Reload configuration from disk without modifying global CONFIG yet.
+    let new_config = match Config::load_with_registry(config_path, Some(registry)) {
+        Ok(c) => c,
+        Err(e) => {
+            error!("Failed to reload config, ignoring reload request: {:?}", e);
+            return;
+        }
+    };
+
+    info!(
+        "Successfully parsed and validated new config from '{}'",
+        config_path
+    );
+
+    // 2. DRY-RUN PASS: Build all service stacks and TLS configurations first.
+    let mut reload_errors = Vec::new();
+    let mut built_stacks = HashMap::new();
+
+    for new_server in &new_config.servers {
+        if !new_server.enabled {
+            continue;
+        }
+        let server_config_arc = Arc::new(new_server.clone());
+
+        let (built_tls, built_resumption) =
+            if new_server.protocol == Protocol::Https || new_server.tunnel.is_some() {
+                let prev_resumption = active_servers
+                    .get(&new_server.name)
+                    .and_then(|old| old.tls_resumption.as_ref());
+                match build_rustls_config_preserving_sessions(new_server, prev_resumption) {
+                    Ok((tls_cfg, next_resumption)) => {
+                        (Some(Arc::new(tls_cfg)), Some(next_resumption))
+                    }
+                    Err(e) => {
+                        error!(
+                            "{}: FAILED to build TLS config (dry-run): {:?}",
+                            new_server.name, e
+                        );
+                        reload_errors
+                            .push((new_server.name.clone(), format!("TLS config error: {e}")));
+                        continue;
+                    }
+                }
+            } else {
+                (None, None)
+            };
+
+        match build_service_stack_with_registry(&server_config_arc, registry) {
+            Ok(svc) => {
+                built_stacks.insert(
+                    new_server.name.clone(),
+                    (server_config_arc, svc, built_tls, built_resumption),
+                );
+            }
+            Err(e) => {
+                error!(
+                    "{}: FAILED to build service stack (dry-run): {:?}",
+                    new_server.name, e
+                );
+                reload_errors.push((new_server.name.clone(), e.to_string()));
+            }
+        }
+    }
+
+    #[cfg(feature = "cache-l2-dragonfly")]
+    if let Err(e) = crate::validate_l2_cache_reload(new_config.cache.as_ref()).await {
+        error!("[cache.l2]: FAILED dry-run validation: {:?}", e);
+        reload_errors.push(("[cache.l2]".to_string(), e.to_string()));
+    }
+
+    if !reload_errors.is_empty() {
+        error!(
+            "Hot-reload aborted! {} server(s) failed dry-run validation:",
+            reload_errors.len()
+        );
+        for (name, err) in &reload_errors {
+            error!(" - {}: {}", name, err);
+        }
+        error!("Keeping previous configuration completely intact.");
+        return;
+    }
+
+    // 3. APPLY PASS: Atomic config swap and diff/manage listeners.
+    info!("Dry-run passed. Applying new configuration...");
+    Config::update_global(new_config.clone());
+    #[cfg(feature = "cache-l2-dragonfly")]
+    crate::reconcile_global_l2_cache(new_config.cache.as_ref()).await;
+    let mut next_active_servers = HashMap::new();
+
+    for (name, (server_config_arc, service_stack, built_tls, built_resumption)) in built_stacks {
+        let new_server = &server_config_arc;
+        let needs_restart = match active_servers.get(&name) {
+            None => true,
+            Some(old) => {
+                old.config.ip != new_server.ip
+                    || old.config.port != new_server.port
+                    || old.config.protocol != new_server.protocol
+                    || old.config.tunnel != new_server.tunnel
+            }
+        };
+
+        if needs_restart {
+            let wait_for = active_servers.remove(&name).and_then(|old| {
+                info!(
+                    "Stopping previous instance of '{}' for restart",
+                    old.config.name
+                );
+                old.cancel_token.cancel();
+                let same_bind = (old.config.ip == new_server.ip
+                    && old.config.port == new_server.port)
+                    || (old.config.tunnel.is_some() && new_server.tunnel.is_some());
+                same_bind.then_some(old.sockets_released)
+            });
+
+            info!("Starting server '{}'...", new_server.name);
+            let cancel_token = CancellationToken::new();
+            let cancel_token_for_active = cancel_token.clone();
+            let dynamic_stack = Arc::new(ArcSwap::from_pointee(service_stack));
+            let (reload_tx, reload_rx) = tokio::sync::watch::channel(ServerReloadUpdate {
+                config: server_config_arc.clone(),
+                tls_config: built_tls,
+            });
+
+            let sockets_released = spawn_reloadable_server(
+                server_join_set,
+                server_config_arc.clone(),
+                cancel_token,
+                dynamic_stack.clone(),
+                reload_rx,
+                wait_for,
+            );
+            next_active_servers.insert(
+                name,
+                ActiveServer {
+                    cancel_token: cancel_token_for_active,
+                    config: server_config_arc,
+                    stack: dynamic_stack,
+                    reload_tx,
+                    tls_resumption: built_resumption,
+                    sockets_released,
+                },
+            );
+        } else if let Some(mut active) = active_servers.remove(&name) {
+            active.stack.store(Arc::new(service_stack));
+            let _ = active.reload_tx.send(ServerReloadUpdate {
+                config: server_config_arc.clone(),
+                tls_config: built_tls,
+            });
+            info!(
+                "Hot-swapped service stack, TLS/CRL, limits, and health checks for '{}'",
+                new_server.name
+            );
+
+            active.config = server_config_arc;
+            active.tls_resumption = built_resumption;
+            next_active_servers.insert(name, active);
+        }
+    }
+
+    // 4. Stop drained/removed listeners.
+    for (_name, active) in active_servers.drain() {
+        info!("Stopping server '{}'", active.config.name);
+        active.cancel_token.cancel();
+    }
+
+    *active_servers = next_active_servers;
+    info!("Hot-reload complete.");
+}
+
+/// Asynchronous mission-control loop managing server tasks, `SIGHUP` / `Notify` hot-reloads
+/// against `registry`, and graceful shutdown via `shutdown_token`, `Ctrl-C`, or `SIGTERM`.
+///
+/// This allows both the standalone `praeco-rs` binary and embedded hybrid binaries to share
+/// identical hot-reload and socket-draining behavior.
+pub async fn run_with_config_registry_and_signals(
+    config: Arc<Config>,
+    config_path: impl Into<String>,
+    registry: crate::ServiceRegistry,
+    shutdown_token: CancellationToken,
+    reload_notify: Option<Arc<tokio::sync::Notify>>,
+) -> Result<(), anyhow::Error> {
+    let config_path = config_path.into();
+
+    #[cfg(feature = "cache-l2-dragonfly")]
+    crate::reconcile_global_l2_cache(config.cache.as_ref()).await;
+
+    let mut server_join_set = JoinSet::new();
+    let mut active_servers: HashMap<String, ActiveServer> = HashMap::new();
+
+    for server_config in &config.servers {
+        if !server_config.enabled {
+            continue;
+        }
+
+        let cancel_token = CancellationToken::new();
+        let server_config_arc = Arc::new(server_config.clone());
+
+        let (initial_tls, initial_resumption) =
+            if server_config.protocol == Protocol::Https || server_config.tunnel.is_some() {
+                match build_rustls_config_preserving_sessions(&server_config_arc, None) {
+                    Ok((tls_cfg, resumption)) => (Some(Arc::new(tls_cfg)), Some(resumption)),
+                    Err(e) => {
+                        error!(
+                            "{}: Failed to build initial TLS config: {:?}",
+                            server_config.name, e
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                (None, None)
+            };
+
+        let service_stack = match build_service_stack_with_registry(&server_config_arc, &registry) {
+            Ok(svc) => svc,
+            Err(e) => {
+                error!(
+                    "{}: Failed to build initial service stack: {:?}",
+                    server_config.name, e
+                );
+                continue;
+            }
+        };
+        let dynamic_stack = Arc::new(ArcSwap::from_pointee(service_stack));
+        let (reload_tx, reload_rx) = tokio::sync::watch::channel(ServerReloadUpdate {
+            config: server_config_arc.clone(),
+            tls_config: initial_tls,
+        });
+
+        let sockets_released = spawn_reloadable_server(
+            &mut server_join_set,
+            server_config_arc.clone(),
+            cancel_token.clone(),
+            dynamic_stack.clone(),
+            reload_rx,
+            None,
+        );
+        active_servers.insert(
+            server_config.name.clone(),
+            ActiveServer {
+                cancel_token,
+                config: server_config_arc,
+                stack: dynamic_stack,
+                reload_tx,
+                tls_resumption: initial_resumption,
+                sockets_released,
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
+    loop {
+        #[cfg(unix)]
+        let sigterm_fut = sigterm.recv();
+        #[cfg(not(unix))]
+        let sigterm_fut = std::future::pending::<Option<()>>();
+
+        #[cfg(unix)]
+        let sighup_fut = sighup.recv();
+        #[cfg(not(unix))]
+        let sighup_fut = std::future::pending::<Option<()>>();
+
+        let notify_fut = async {
+            match reload_notify.as_ref() {
+                Some(n) => n.notified().await,
+                None => std::future::pending().await,
+            }
+        };
+
+        tokio::select! {
+            _ = shutdown_token.cancelled() => {
+                info!("Shutdown signal received (CancellationToken). Starting graceful shutdown...");
+                break;
+            }
+            _ = tokio::signal::ctrl_c() => {
+                info!("Shutdown signal received (Ctrl+C). Starting graceful shutdown...");
+                break;
+            }
+            _ = sigterm_fut => {
+                info!("Shutdown signal received (SIGTERM). Starting graceful shutdown...");
+                break;
+            }
+            _ = sighup_fut => {
+                info!("Received SIGHUP signal.");
+                apply_config_reload(&config_path, &registry, &mut active_servers, &mut server_join_set).await;
+            }
+            _ = notify_fut => {
+                info!("Received programmatic reload notification.");
+                apply_config_reload(&config_path, &registry, &mut active_servers, &mut server_join_set).await;
+            }
+        }
+    }
+
+    for (_, active) in active_servers {
+        active.cancel_token.cancel();
+    }
+
+    while let Some(res) = server_join_set.join_next().await {
+        if let Err(e) = res {
+            error!("Server task panicked or failed prematurely: {:?}", e);
+        }
+    }
+
+    #[cfg(feature = "cache-l2-dragonfly")]
+    crate::shutdown_global_l2_cache().await;
+
+    info!("All servers shut down cleanly.");
+    Ok(())
+}
+
+/// Runs all enabled servers with `Config.toml` hot-reload (`SIGHUP`) and graceful shutdown
+/// support, resolving `service = "Web"` and `backend_type = "web"` handlers from `registry`.
+///
+/// # Errors
+///
+/// Returns an error if OS signal handlers fail to register.
+pub async fn run_with_config_and_registry(
+    config: Arc<Config>,
+    config_path: impl Into<String>,
+    registry: crate::ServiceRegistry,
+) -> Result<(), anyhow::Error> {
+    run_with_config_registry_and_signals(
+        config,
+        config_path,
+        registry,
+        CancellationToken::new(),
+        None,
+    )
+    .await
+}
+
+/// Distinct `FormatFields` newtype for the file `fmt::Layer` so its `FormattedFields<N>`
+/// span extension does not collide with `stdout_layer`'s `FormattedFields<DefaultFields>`
+/// (which otherwise causes `on_record` to append recorded fields like `traceparent` twice
+/// and leaks ANSI escapes into the file log).
+#[cfg(feature = "cli")]
+#[derive(Default)]
+struct FileFormatFields(tracing_subscriber::fmt::format::DefaultFields);
+
+#[cfg(feature = "cli")]
+impl<'writer> tracing_subscriber::fmt::FormatFields<'writer> for FileFormatFields {
+    fn format_fields<R: tracing_subscriber::field::RecordFields>(
+        &self,
+        writer: tracing_subscriber::fmt::format::Writer<'writer>,
+        fields: R,
+    ) -> std::fmt::Result {
+        self.0.format_fields(writer, fields)
+    }
+}
+
+/// Configures the global tracing subscriber for stdout, optional rolling file logging, and
+/// optional OpenTelemetry (`OTLP`) export.
+///
+/// Returns an optional `WorkerGuard` (which flushes async file logs when dropped) and an
+/// optional `SdkTracerProvider` (which should be shut down on exit).
+#[cfg(feature = "cli")]
+pub fn setup_tracing(
+    config: &Config,
+) -> Result<
+    (
+        Option<tracing_appender::non_blocking::WorkerGuard>,
+        Option<opentelemetry_sdk::trace::SdkTracerProvider>,
+    ),
+    anyhow::Error,
+> {
+    use anyhow::Context as _;
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_otlp::WithExportConfig as _;
+    use opentelemetry_sdk::Resource;
+    use opentelemetry_sdk::trace::SdkTracerProvider;
+    use tracing_appender::rolling::RollingFileAppender;
+    use tracing_subscriber::{EnvFilter, Layer as _, Registry, fmt, layer::SubscriberExt as _};
+
+    let log_dir = config.log_dir.as_deref();
+    let enable_otlp = config.enable_opentelemetry.unwrap_or(false);
+    let jaeger_endpoint = config
+        .jaeger_endpoint
+        .as_deref()
+        .unwrap_or("http://localhost:4317");
+    let otel_log_level = config.otel_log_level.as_deref().unwrap_or("info");
+    let otel_sample_ratio = config.otel_sample_ratio.unwrap_or(1.0);
+
+    let console_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let telemetry_filter = EnvFilter::new(otel_log_level);
+
+    let stdout_layer = fmt::layer().with_ansi(true).with_filter(console_filter);
+
+    let (telemetry_layer, tracer_provider) = if enable_otlp {
+        let sampler = if (otel_sample_ratio - 1.0).abs() < f64::EPSILON {
+            opentelemetry_sdk::trace::Sampler::AlwaysOn
+        } else {
+            opentelemetry_sdk::trace::Sampler::ParentBased(Box::new(
+                opentelemetry_sdk::trace::Sampler::TraceIdRatioBased(otel_sample_ratio),
+            ))
+        };
+
+        let exporter = opentelemetry_otlp::SpanExporter::builder()
+            .with_tonic()
+            .with_endpoint(jaeger_endpoint)
+            .build()
+            .context("Failed to initialize OTLP exporter")?;
+
+        let resource = Resource::builder().with_service_name("praeco-rs").build();
+
+        let provider = SdkTracerProvider::builder()
+            .with_batch_exporter(exporter)
+            .with_sampler(sampler)
+            .with_resource(resource)
+            .build();
+
+        opentelemetry::global::set_tracer_provider(provider.clone());
+        opentelemetry::global::set_text_map_propagator(
+            opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+        );
+
+        let tracer = provider.tracer("praeco-rs");
+        let layer = tracing_opentelemetry::layer()
+            .with_tracer(tracer)
+            .with_filter(telemetry_filter);
+        (Some(layer), Some(provider))
+    } else {
+        (None, None)
+    };
+
+    if let Some(dir) = log_dir {
+        let file_appender = RollingFileAppender::builder()
+            .rotation(tracing_appender::rolling::Rotation::DAILY)
+            .filename_prefix("praeco")
+            .filename_suffix("log")
+            .build(dir)?;
+
+        let (non_blocking_appender, guard) = tracing_appender::non_blocking(file_appender);
+
+        let file_layer = fmt::layer()
+            .fmt_fields(FileFormatFields::default())
+            .with_ansi(false)
+            .with_writer(non_blocking_appender)
+            .with_filter(
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            );
+
+        let subscriber = Registry::default()
+            .with(telemetry_layer)
+            .with(stdout_layer)
+            .with(file_layer);
+
+        tracing::subscriber::set_global_default(subscriber)?;
+
+        Ok((Some(guard), tracer_provider))
+    } else {
+        let subscriber = Registry::default().with(telemetry_layer).with(stdout_layer);
+        tracing::subscriber::set_global_default(subscriber)?;
+        Ok((None, tracer_provider))
+    }
+}
+
+/// Shared CLI entry point for both the standard `praeco-rs` binary (passing an empty
+/// [`ServiceRegistry`](crate::ServiceRegistry)) and hybrid Rust binaries registering
+/// custom `WebRouter` / Tower / Tonic handlers.
+///
+/// Parses `argv[1]` (default `"Config.toml"`), installs `aws-lc-rs`, initializes
+/// configuration via [`Config::init_with_registry`], builds the multi-threaded Tokio
+/// runtime, configures tracing/OTLP, and runs [`run_with_config_and_registry`].
+#[cfg(feature = "cli")]
+pub fn run_cli_with_registry(registry: crate::ServiceRegistry) -> Result<(), anyhow::Error> {
+    use anyhow::Context as _;
+
+    crate::middleware::admin::init_process_start_time();
+    let arg = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "Config.toml".to_string());
+
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .map_err(|_| anyhow::anyhow!("Failed to install rustls crypto provider"))?;
+    }
+
+    let config = Config::init_with_registry(&arg, Some(&registry))?;
+
+    let tokio_threads = config
+        .tokio_threads
+        .filter(|&n| n > 0)
+        .unwrap_or_else(num_cpus::get);
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(tokio_threads)
+        .enable_all()
+        .build()
+        .context("Failed to build Tokio runtime")?;
+
+    let _rt_guard = runtime.enter();
+
+    let (_tracing_guard, tracer_provider) = setup_tracing(&config)?;
+
+    info!(
+        "Configuration loaded from: {} ({} servers, {} registered handlers)",
+        arg,
+        config.servers.len(),
+        registry.len()
+    );
+
+    let res = runtime.block_on(run_with_config_and_registry(config, arg, registry));
+    if let Some(provider) = tracer_provider {
+        let _ = provider.shutdown();
+    }
+    res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::configuration::UpstreamNode;
     use crate::middleware::EchoService;
+    use crate::stack::build_service_stack;
     use crate::{BoxCloneSyncServiceExt, build_rustls_config};
     use std::sync::Once;
 
@@ -2686,6 +3275,79 @@ mod tests {
                 status: StatusCode::OK,
                 health_score_ok: false,
             }
+        );
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn test_dual_fmt_layers_do_not_duplicate_recorded_traceparent() {
+        use std::io;
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::{Registry, fmt, layer::SubscriberExt};
+
+        #[derive(Clone, Default)]
+        struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl SharedWriter {
+            fn into_string(self) -> String {
+                String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+            }
+        }
+
+        impl io::Write for SharedWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> fmt::MakeWriter<'a> for SharedWriter {
+            type Writer = SharedWriter;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let stdout_buf = SharedWriter::default();
+        let file_buf = SharedWriter::default();
+
+        let stdout_layer = fmt::layer().with_ansi(true).with_writer(stdout_buf.clone());
+        let file_layer = fmt::layer()
+            .fmt_fields(super::FileFormatFields::default())
+            .with_ansi(false)
+            .with_writer(file_buf.clone());
+
+        let subscriber = Registry::default().with(stdout_layer).with(file_layer);
+
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!(
+                "request",
+                http.method = "GET",
+                traceparent = tracing::field::Empty
+            );
+            let _enter = span.enter();
+            tracing::Span::current().record(
+                "traceparent",
+                "00-ac4746a75cdeaa2ef4f0be9bfa7bee9a-03fe4ad60e39c2cb-01",
+            );
+            tracing::info!("handled request");
+        });
+
+        let stdout_out = stdout_buf.into_string();
+        let file_out = file_buf.into_string();
+
+        let tp = "00-ac4746a75cdeaa2ef4f0be9bfa7bee9a-03fe4ad60e39c2cb-01";
+        assert_eq!(stdout_out.matches(tp).count(), 1, "stdout: {stdout_out}");
+        assert_eq!(file_out.matches("traceparent=").count(), 1, "file: {file_out}");
+        assert_eq!(file_out.matches(tp).count(), 1, "file: {file_out}");
+        assert!(
+            !file_out.contains('\x1b'),
+            "file log must not contain ANSI escapes: {file_out}"
         );
     }
 }

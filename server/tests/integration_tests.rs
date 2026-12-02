@@ -4094,3 +4094,253 @@ async fn test_l1_l2_cache_and_compression_in_front_of_web_and_static_files_over_
     cancel.cancel();
     Ok(())
 }
+
+/// Verifies Step 5 / T-06 (`run_with_config_registry_and_signals`, Strangler-Fig live reload,
+/// fail-closed `SIGHUP` dry-run against `ServiceRegistry`, rollback, and `/_admin/status`):
+/// 1. Initial `Config.toml` routes `/api/orders/` to `backend_type = "rest"` (legacy upstream).
+/// 2. Live reload (`Notify` / `SIGHUP` path) switches `/api/orders/` -> `backend_type = "web"`
+///    (`"new_orders"`) via `ArcSwap` with zero listener restart; `/_admin/status` reflects it.
+/// 3. Broken `Config.toml` (`handler = "missing_handler"`) fails dry-run fail-closed (`S-02`);
+///    existing `"new_orders"` stack continues serving uninterrupted.
+/// 4. Rollback `Config.toml` switches `/api/orders/` back to `rest` live.
+#[cfg(feature = "web")]
+#[tokio::test]
+async fn test_live_reload_strangler_fig_switch_fail_closed_dry_run_and_rollback()
+-> Result<(), Box<dyn std::error::Error>> {
+    use praeco_rs::web::{Json, Path, WebRouter};
+    use praeco_rs::{ServiceRegistry, run_with_config_registry_and_signals};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    ensure_crypto_provider();
+
+    let tmp = Step4ScopedTempDir::new("praeco_it_t06_reload");
+    let cfg_path = tmp.path().join("Config.toml");
+    let cfg_path_str = cfg_path.to_string_lossy().to_string();
+
+    let legacy_hits = Arc::new(AtomicUsize::new(0));
+    let legacy_hits_ref = Arc::clone(&legacy_hits);
+    let (legacy_addr, cancel_legacy) = spawn_mock_http_backend(move |_n, path| {
+        let hit = legacy_hits_ref.fetch_add(1, Ordering::SeqCst) + 1;
+        (
+            StatusCode::OK,
+            format!(r#"{{"source":"legacy","path":"{path}","hits":{hit}}}"#),
+        )
+    })
+    .await?;
+
+    // Reserve an ephemeral free TCP port on 127.0.0.1 for the reloadable server listener
+    let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let listen_addr = probe.local_addr()?;
+    drop(probe);
+
+    let new_orders = WebRouter::new().get("/api/orders/{id}", |Path(id): Path<u64>| async move {
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "source": "rust_web",
+                "order_id": id,
+            })),
+        )
+    })?;
+
+    let mut registry = ServiceRegistry::new();
+    registry.register_web("new_orders", new_orders)?;
+
+    let toml_rest_v1 = format!(
+        r#"
+        [[Server]]
+        name = "live_reload_portal"
+        ip = "127.0.0.1"
+        port = {port}
+        protocol = "http"
+        authentication = "None"
+        service = "Router"
+        enabled = true
+
+        [Server.Layers]
+        enabled = ["TraceId", "Rbac"]
+
+        [Server.rbac]
+        "/*" = ["*"]
+
+        [Server.ReverseRoutes."/api/orders/"]
+        backend_type = "rest"
+        upstreams = ["http://{legacy_addr}"]
+
+        [Server.ReverseRoutes."/_admin"]
+        backend_type = "admin"
+
+        [Server.RouterParams]
+        protocol = "http"
+        authentication = "None"
+        "#,
+        port = listen_addr.port(),
+    );
+
+    let toml_web_v2 = format!(
+        r#"
+        [[Server]]
+        name = "live_reload_portal"
+        ip = "127.0.0.1"
+        port = {port}
+        protocol = "http"
+        authentication = "None"
+        service = "Router"
+        enabled = true
+
+        [Server.Layers]
+        enabled = ["TraceId", "Rbac"]
+
+        [Server.rbac]
+        "/*" = ["*"]
+
+        [Server.ReverseRoutes."/api/orders/"]
+        backend_type = "web"
+        handler = "new_orders"
+        strip_prefix = false
+
+        [Server.ReverseRoutes."/_admin"]
+        backend_type = "admin"
+        "#,
+        port = listen_addr.port(),
+    );
+
+    let toml_broken_v3 = format!(
+        r#"
+        [[Server]]
+        name = "live_reload_portal"
+        ip = "127.0.0.1"
+        port = {port}
+        protocol = "http"
+        authentication = "None"
+        service = "Router"
+        enabled = true
+
+        [Server.Layers]
+        enabled = ["TraceId", "Rbac"]
+
+        [Server.rbac]
+        "/*" = ["*"]
+
+        [Server.ReverseRoutes."/api/orders/"]
+        backend_type = "web"
+        handler = "missing_handler"
+        "#,
+        port = listen_addr.port(),
+    );
+
+    std::fs::write(&cfg_path, &toml_rest_v1)?;
+    let initial_cfg = Config::load_with_registry(&cfg_path_str, Some(&registry))?;
+
+    let shutdown_token = CancellationToken::new();
+    let reload_notify = Arc::new(tokio::sync::Notify::new());
+    let runner_handle = tokio::spawn(run_with_config_registry_and_signals(
+        initial_cfg,
+        cfg_path_str.clone(),
+        registry,
+        shutdown_token.clone(),
+        Some(Arc::clone(&reload_notify)),
+    ));
+
+    let http_get_json = |path: String| async move {
+        let mut attempts = 0u32;
+        let stream = loop {
+            match tokio::net::TcpStream::connect(listen_addr).await {
+                Ok(s) => break s,
+                Err(_) if attempts < 60 => {
+                    attempts += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Err(e) => return Err::<serde_json::Value, Box<dyn std::error::Error>>(e.into()),
+            }
+        };
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let resp = sender
+            .send_request(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(path)
+                    .header(hyper::header::HOST, listen_addr.to_string())
+                    .body(Empty::<Bytes>::new())?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await?.to_bytes();
+        drop(sender);
+        let _ = conn_task.await;
+        Ok(serde_json::from_slice(&bytes)?)
+    };
+
+    // 1. Initial REST routing (1 legacy upstream hit)
+    let j1 = http_get_json("/api/orders/42".to_string()).await?;
+    assert_eq!(j1["source"], "legacy");
+    assert_eq!(j1["path"], "/42");
+    assert_eq!(legacy_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Live Strangler-Fig switch REST -> Web (`"new_orders"`)
+    std::fs::write(&cfg_path, &toml_web_v2)?;
+    reload_notify.notify_one();
+
+    let mut switched = None;
+    for _ in 0..80 {
+        let j = http_get_json("/api/orders/42".to_string()).await?;
+        if j["source"] == "rust_web" {
+            switched = Some(j);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let j2 = switched.expect("live reload must switch /api/orders/ from rest to web");
+    assert_eq!(j2["order_id"], 42);
+    let hits_after_switch = legacy_hits.load(Ordering::SeqCst);
+
+    // Verify Admin `/_admin/status` shows backend_type = "web" and handler = "new_orders"
+    let status_json = http_get_json("/_admin/status".to_string()).await?;
+    let portal_srv = status_json["servers"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|s| s["name"] == "live_reload_portal"))
+        .expect("live_reload_portal server must appear in /_admin/status");
+    let orders_route = portal_srv["routes"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|r| r["prefix"] == "/api/orders/"))
+        .expect("/api/orders/ route must appear in /_admin/status");
+    assert_eq!(orders_route["backend_type"], "web");
+    assert_eq!(orders_route["handler"], "new_orders");
+    assert_eq!(orders_route["strategy"], "Local");
+
+    // 3. Broken Config.toml fails dry-run fail-closed; `"new_orders"` stays uninterrupted
+    std::fs::write(&cfg_path, &toml_broken_v3)?;
+    reload_notify.notify_one();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let j3 = http_get_json("/api/orders/42".to_string()).await?;
+    assert_eq!(j3["source"], "rust_web");
+    assert_eq!(j3["order_id"], 42);
+    assert_eq!(legacy_hits.load(Ordering::SeqCst), hits_after_switch);
+
+    // 4. Rollback Config.toml back to REST (`rest`)
+    std::fs::write(&cfg_path, &toml_rest_v1)?;
+    reload_notify.notify_one();
+
+    let mut rolled_back = None;
+    for _ in 0..80 {
+        let j = http_get_json("/api/orders/42".to_string()).await?;
+        if j["source"] == "legacy" {
+            rolled_back = Some(j);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let j4 = rolled_back.expect("live rollback must switch /api/orders/ back to rest");
+    assert_eq!(j4["source"], "legacy");
+    assert!(legacy_hits.load(Ordering::SeqCst) > hits_after_switch);
+
+    // 5. Graceful shutdown
+    shutdown_token.cancel();
+    let runner_res = runner_handle.await?;
+    assert!(runner_res.is_ok());
+    cancel_legacy.cancel();
+    Ok(())
+}
