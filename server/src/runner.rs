@@ -2504,13 +2504,72 @@ pub fn setup_tracing(
     }
 }
 
-/// Shared CLI entry point for both the standard `praeco-rs` binary (passing an empty
-/// [`ServiceRegistry`](crate::ServiceRegistry)) and hybrid Rust binaries registering
-/// custom `WebRouter` / Tower / Tonic handlers.
+/// Shared CLI entry point for both the standard `praeco-rs` binary and custom
+/// hybrid Rust applications integrating with `Config.toml` (`features = ["cli"]`).
 ///
-/// Parses `argv[1]` (default `"Config.toml"`), installs `aws-lc-rs`, initializes
-/// configuration via [`Config::init_with_registry`], builds the multi-threaded Tokio
-/// runtime, configures tracing/OTLP, and runs [`run_with_config_and_registry`].
+/// # Registry Modes
+///
+/// - **Pure declarative proxy/edge mode (empty registry):** Pass an empty
+///   [`ServiceRegistry::new()`](crate::ServiceRegistry::new) (or
+///   [`ServiceRegistry::default()`](crate::ServiceRegistry::default)), matching what the
+///   bundled `praeco-rs` binary does in `src/server.rs`. All `Config.toml` server and
+///   local router backends (`rest`, `grpc_passthrough`, `grpc_transcoding`, `aggregate`,
+///   `static_files`, `redirect`, `mock`, `admin`, `idp`) remain available.
+/// - **Hybrid application mode (populated registry):** Populate a
+///   [`ServiceRegistry`](crate::ServiceRegistry) via `register_web` *(feature `web`)*,
+///   `register_service`, or `register_service_with_rules` before calling this function so
+///   `Config.toml` can bind `service = "Web"` (`web_handler = "..."`) or
+///   `backend_type = "web"` (`handler = "..."`) to your in-process handlers. Every
+///   subsequent `SIGHUP` dry-run reload validates updated `Config.toml` files against
+///   the same registry.
+///
+/// # Startup & Lifecycle Sequence
+///
+/// 1. Records process start time (`init_process_start_time`) for `/_admin` telemetry.
+/// 2. Reads an optional config path from `argv[1]`, defaulting to `"Config.toml"`.
+/// 3. Installs `rustls` `aws-lc-rs` as the process default crypto provider if unset.
+/// 4. Loads, validates, and resolves `Config.toml` (and `includes`) against `registry`
+///    via [`Config::init_with_registry`].
+/// 5. Builds a multi-threaded Tokio runtime sized by `config.tokio_threads` (falling back
+///    to `num_cpus::get()` when `0` or unset).
+/// 6. Initializes `tracing` stdout/file subscribers and optional OpenTelemetry OTLP export.
+/// 7. Executes [`run_with_config_and_registry`] until `SIGINT`/`SIGTERM` shutdown and
+///    flushes any active OTLP `SdkTracerProvider` before exiting.
+///
+/// When embedding `praeco-rs` without the `cli` feature (`default-features = false`), use
+/// [`run_with_config_and_registry`] or [`run_servers_with_registry`] inside your own
+/// Tokio runtime instead.
+///
+/// # Errors
+///
+/// Returns an error if `Config.toml` cannot be loaded or fails fail-closed schema,
+/// certificate, or `ServiceRegistry` handler validation, if the Tokio runtime or
+/// tracing subscriber fails to initialize, or if OS signal / listener setup fails.
+///
+/// # Examples
+///
+/// Pure declarative mode with an empty registry:
+///
+/// ```rust,no_run
+/// fn main() -> anyhow::Result<()> {
+///     let empty_registry = praeco_rs::ServiceRegistry::new();
+///     praeco_rs::run_cli_with_registry(empty_registry)
+/// }
+/// ```
+///
+/// Hybrid mode registering an in-process `WebRouter` *(requires `features = ["cli", "web"]`)*:
+///
+/// ```rust,ignore
+/// use praeco_rs::{ServiceRegistry, run_cli_with_registry};
+/// use praeco_rs::web::WebRouter;
+///
+/// fn main() -> anyhow::Result<()> {
+///     let router = WebRouter::new().get("/hello", || async { "Hello from Rust\n" })?;
+///     let mut registry = ServiceRegistry::new();
+///     registry.register_web("hello_app", router)?;
+///     run_cli_with_registry(registry)
+/// }
+/// ```
 #[cfg(feature = "cli")]
 pub fn run_cli_with_registry(registry: crate::ServiceRegistry) -> Result<(), anyhow::Error> {
     use anyhow::Context as _;
