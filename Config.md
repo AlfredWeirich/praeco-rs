@@ -97,7 +97,7 @@ kill -HUP <PID_OF_PRAECO>
 
 #### Under the Hood: The Crash-Safe Dry-Run Process
 1. **File Reading & Strict Schema Validation:** The configuration file specified at launch (and all globbed `includes`) is read and parsed into memory with `#[serde(deny_unknown_fields)]` enabled on `Config`, `ServerConfig`, `RelayConfig`, layers, and routes—so typos or unknown configuration keys fail fast instead of silently falling back to defaults.
-2. **Regex Pre-Compilation:** All regular expressions in `[Server.AllowedPathes]` and path patterns in `[Server.rbac]` are compiled.
+2. **Regex Pre-Compilation & Registry Resolution:** All regular expressions in `[Server.AllowedPathes]` and path patterns in `[Server.rbac]` are compiled. When running with a [`ServiceRegistry`](server/src/registry.rs) (via `run_cli_with_registry` / `Config::load_with_registry`), Praeco also verifies fail-closed that every `web_handler` (`service = "Web"`) and route `handler` (`backend_type = "web"`) is registered, preloads `mock_body_file` payloads into memory, and inherits omitted WAF/RBAC defaults from `WebRouter`.
 3. **Eager Cryptographic Validation:** Server TLS certificate chains, private keys, client CA roots, CRLs, and JWT public/private keys are read and validated from disk. If a certificate file is missing or contains invalid PEM data, the process stops here.
 4. **Middleware Ordering & Constraint Checks:** The middleware stack of every server is validated (e.g. verifying that `TraceId` is first and CORS credentials rules are satisfied).
 5. **Atomic Swap:** Only if **all** validation checks pass, Praeco swaps the running configuration in memory via an `arc-swap` atomic pointer swap (`Config::update_global`).
@@ -424,7 +424,7 @@ Determines what handles the request once it passes all middleware layers:
 | `"StaticFiles"` | High-performance static asset server with SPA client-side routing fallback. | `[Server.StaticFilesParams]` |
 | `"Idp"` | Built-in Identity Provider issuing Ed25519-signed JWTs via QR-code or mTLS. | `[Server.IdpParams]` |
 | `"Web"` | In-process Rust `WebRouter` or Tower/Tonic `BoxedCloneService` registered in `ServiceRegistry` (`web_handler = "..."`). Automatically inherits default `Inspection` WAF and `Rbac` rules from `WebRouter` when omitted in TOML. | `web_handler` |
-| `"Router"` | Reverse proxy & hybrid router with upstream connection pooling, load balancing, health checks, gRPC transcoding, and local in-process backends (`web`, `static_files`, `redirect`, `mock`, `admin`). | `[Server.ReverseRoutes]` |
+| `"Router"` | Reverse proxy & hybrid router with upstream connection pooling, load balancing, health checks, gRPC transcoding, and local in-process backends (`web`, `static_files`, `redirect`, `mock`, `admin`). | `[Server.ReverseRoutes]` *(plus `[Server.RouterParams]` when upstream proxy routes exist; optional for pure-local routers)* |
 
 ---
 
@@ -554,6 +554,9 @@ Can be mounted in two ways:
 - **Per-Server PKI:** `praeco_server_cert_days_remaining`
 - **Per-Upstream:** `praeco_upstream_circuit_state`, `praeco_upstream_alive`, `praeco_upstream_active_connections`, `praeco_upstream_requests_total`, `praeco_upstream_failures_total`, `praeco_upstream_circuit_trips_total`, `praeco_upstream_ema_response_ms`, `praeco_upstream_consecutive_failures`
 
+> [!NOTE]
+> In `/status` JSON, standalone `service = "Web"` servers expose `"web_handler"`, and local router routes (`web`, `static_files`, `redirect`, `mock`, `admin`) report `backend_type`, `strategy: "Local"`, `upstreams: []` (plus `"handler"` for `backend_type = "web"`). Local routes do not emit `praeco_upstream_*` series in `/metrics`.
+
 ---
 
 ### Static File Server & SPA Routing (`service = "StaticFiles"`)
@@ -606,14 +609,42 @@ The built-in IdP issues Ed25519-signed JWTs via device mTLS authentication or vi
 
 ### Hybrid Embedded Rust Web Service (`service = "Web"`)
 
-Terminates Praeco's full middleware pipeline directly into a named in-process `WebRouter` or Tower/Tonic `BoxedCloneService` registered via [`ServiceRegistry`](server/src/registry.rs) — with zero loopback network hops and full access to Praeco `SIGHUP` hot-reloads, `includes`, TLS/mTLS/CRL, Relay tunnels, RBAC, Inspection WAF, and L1/L2 caching.
+Terminates Praeco's full middleware pipeline directly into a named in-process `WebRouter` or Tower/Tonic `BoxedCloneService` registered via [`ServiceRegistry`](server/src/registry.rs) — with zero loopback network hops and full access to Praeco `SIGHUP` hot-reloads, `includes`, TLS/mTLS/CRL, Relay tunnels, RBAC, Inspection WAF, and L1/L2 caching. For the Rust API (`WebRouter<S>`, `State<S>`, `FromRef<T>`, `ServiceRegistry`, and `run_cli_with_registry`), see [ReadmeWeb.md](ReadmeWeb.md).
 
 | Parameter | Data Type | Requirement | Default Value | Description & Runtime Behavior |
 | :--- | :--- | :--- | :--- | :--- |
-| `web_handler` | String | **Mandatory** for `service = "Web"` | *None* | Name of the handler registered in `ServiceRegistry` (ASCII alphanumeric, `-`, `_`, `.`; resolved once at startup/`SIGHUP` dry-run; fail-closed if missing). |
+| `web_handler` | String | **Mandatory** for `service = "Web"` *(forbidden on other `service` types)* | *None* | Name of the handler registered in `ServiceRegistry` (`[A-Za-z0-9_:-]`: ASCII alphanumeric, `_`, `-`, `:`; resolved once at startup/`SIGHUP` dry-run; fail-closed if missing or invalid). |
 
-- **Default Rule Inheritance & Ops Override:** When `register_web("orders_api", router)` is used, `ServerConfig::finalize_with_registry` automatically inherits `[Server.AllowedPathes]` (when omitted in TOML) and `[Server.rbac]` (when `"Rbac"` is in `enabled` layers and `[Server.rbac]` is omitted in TOML). Explicit `[Server.AllowedPathes]` or `[Server.rbac]` sections in `Config.toml` always take precedence.
+- **Default Rule Inheritance & Ops Override:** When `register_web("orders_api", router)` is used, `ServerConfig::finalize_with_registry` automatically inherits `[Server.AllowedPathes]` (when omitted in TOML) and `[Server.rbac]` (when `"Rbac"` is in `enabled` layers and `[Server.rbac]` is omitted in TOML). Defining explicit `[Server.AllowedPathes]` or `[Server.rbac]` tables in `Config.toml` always overrides the embedded defaults (for zero-downtime `SIGHUP` ops overrides).
 - **No `[Server.ReverseRoutes]`:** Combining multiple handlers, static assets, redirects, or proxy upstreams on one listener uses `service = "Router"` with `backend_type = "web"`.
+
+```toml
+[[Server]]
+name = "orders_service"
+ip = "127.0.0.1"
+port = 8443
+enabled = true
+protocol = "https"
+authentication = "OptionalJwt"
+service = "Web"
+web_handler = "orders_api"
+
+[Server.server_certs]
+ssl_certificate = "certs/fullchain.pem"
+ssl_certificate_key = "certs/privkey.pem"
+
+[Server.Layers]
+enabled = ["TraceId", "Logger", "PathSanitizer", "Inspection", "JwtAuth", "Rbac", "Compression", "Cache"]
+
+[Server.Layers.JWT]
+jwt_public_keys = ["certs/idp_public.pem"]
+expected_issuer = "praeco-idp"
+expected_audience = "orders"
+optional = true
+
+# [Server.AllowedPathes] and [Server.rbac] may be omitted here:
+# Praeco inherits both automatically from `WebRouter` ("orders_api") unless explicitly defined in Config.toml.
+```
 
 ---
 
@@ -622,7 +653,7 @@ Terminates Praeco's full middleware pipeline directly into a named in-process `W
 Handles reverse proxying, load balancing, circuit breaking, gRPC transcoding, and declarative local backends.
 
 #### Route Definitions (`[Server.ReverseRoutes."/prefix"]`)
-Routes are matched using **longest prefix first**. For upstream proxy backends (`rest`, `grpc_*`), the matched prefix is stripped from the upstream request URI unless configured otherwise; local `web` routes default to `strip_prefix = false`, while `static_files` defaults to `strip_prefix = true`.
+Routes are matched using **longest prefix first**, with automatic **slash-boundary counterpart matching** (`"/api/orders/"` matches both `"/api/orders"` and `"/api/orders/..."` without falling through to shorter catch-alls such as `"/api/"`). For upstream proxy backends (`rest`, `grpc_*`), the matched prefix is forwarded according to upstream proxy rules; for local routes, `web` defaults to `strip_prefix = false` and `static_files` defaults to `strip_prefix = true` (stripping along segment boundaries, normalizing an empty remainder to `"/"`, and preserving query parameters).
 
 | Parameter | Data Type | Requirement | Default Value | Description & Runtime Behavior |
 | :--- | :--- | :--- | :--- | :--- |
@@ -650,19 +681,19 @@ Local route backends sit **behind** Praeco's entire security and caching middlew
 
 | `backend_type` | Parameter | Data Type | Requirement | Default | Description & Security Invariants |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `"web"` | `handler` | String | **Mandatory** | *None* | Handler name registered in `ServiceRegistry` (resolved fail-closed at startup/`SIGHUP`; preserves `Authorization`, `Cookie`, and all Praeco `Extensions` for `praeco_rs::web` extractors). |
-| `"web"` | `strip_prefix` | Boolean | Optional | `false` | When `true`, strips the route prefix cleanly before calling the `WebRouter` while preserving query parameters. |
+| `"web"` | `handler` | String | **Mandatory** | *None* | Handler name registered in `ServiceRegistry` (`[A-Za-z0-9_:-]`, resolved fail-closed at startup/`SIGHUP`; preserves `Authorization`, `Cookie`, and all Praeco `Extensions` for `praeco_rs::web` extractors). |
+| `"web"` | `strip_prefix` | Boolean | Optional | `false` | When `true`, strips the route prefix cleanly on segment boundaries before calling the `WebRouter` (normalizing empty remainders to `"/"` and preserving query parameters). |
 | `"static_files"` (`"static"`) | `root_dir` | String | **Mandatory** | *None* | Local directory served via `ServeDir` (protected by `PathSanitizerLayer` + `RouterService` traversal checks returning `400 Bad Request` on `..` / `%2e%2e`). |
 | `"static_files"` | `spa_fallback` | Boolean | Optional | `false` | Falls back unknown `GET`/`HEAD` paths to `<root_dir>/<index_file>` for SPA client-side routing. |
 | `"static_files"` | `index_file` | String | Optional | `"index.html"` | Plain filename without `/`, `\`, or `..` used for directory requests and SPA fallback. |
-| `"static_files"` | `strip_prefix` | Boolean | Optional | `true` | Strips the route mount prefix (e.g. `"/assets/"` → `"/app.js"` reads `<root_dir>/app.js`). |
+| `"static_files"` | `strip_prefix` | Boolean | Optional | `true` | Strips the route mount prefix on segment boundaries (e.g. `"/assets/"` → `"/app.js"` reads `<root_dir>/app.js`). |
 | `"redirect"` | `redirect_target` | String | **Mandatory** | *None* | Target path (`"/new"` — protocol-relative `"//evil"` and `"/\\evil"` rejected) or explicit `http://`/`https://` URL (CRLF/control-char protected). |
 | `"redirect"` | `redirect_status` | Integer | Optional | `308` | Allowed HTTP redirect status codes: `301`, `302`, `307`, or `308`. |
 | `"redirect"` | `preserve_path` | Boolean | Optional | `false` | Appends the canonicalized request suffix after the route prefix (plus query params) onto `redirect_target`. |
 | `"mock"` (`"stub"`) | `mock_status` | Integer | Optional | `200` | HTTP status code returned (`100..=599`). |
 | `"mock"` | `mock_content_type` | String | Optional | `"application/json"` | Response `Content-Type` header (validated without control characters). |
-| `"mock"` | `mock_body` | String | Optional | `None` | Inline static response body (`Bytes`). Mutually exclusive with `mock_body_file`. |
-| `"mock"` | `mock_body_file` | String | Optional | `None` | File read once into memory at config load/`SIGHUP`. Mutually exclusive with `mock_body`. |
+| `"mock"` | `mock_body` | String | Optional | `None` | Inline static response body (`Bytes`). Mutually exclusive with `mock_body_file` (omitting both sends an empty body, e.g. for `204`). |
+| `"mock"` | `mock_body_file` | String | Optional | `None` | File read once into memory at config load/`SIGHUP`. Mutually exclusive with `mock_body` (omitting both sends an empty body). |
 
 ```toml
 # Strangler-Fig Portal on one listener (optional [Server.RouterParams] omitted):
@@ -684,6 +715,9 @@ mock_body = '{"status":"stub"}'
 backend_type = "web"
 handler = "orders_api"
 ```
+
+> [!TIP]
+> See the runnable workspace example in [`examples/hybrid_web_portal/`](examples/hybrid_web_portal/Config.toml) (`cargo run -p hybrid_web_portal`, `cargo test -p hybrid_web_portal`) and the architecture guide [ReadmeWeb.md](ReadmeWeb.md) for a complete Strangler-Fig portal with `WebRouter<S>`, `State<S>`, `Cache` invalidations, `static_files`, `redirect`, `mock`, and `/_admin`.
 
 #### Upstream Connection Parameters (`[Server.RouterParams]`)
 
@@ -1749,4 +1783,102 @@ service = "Admin"
 
 [Server.Layers]
 enabled = []
+```
+
+### Hybrid Web Portal (`static_files`, `redirect`, `mock`, `web`, Legacy `rest` & `/_admin`)
+
+Combines declarative local routes, an in-process `WebRouter` (`orders_api` via `ServiceRegistry`), a legacy HTTP upstream under `/api/`, and `/_admin` on a single HTTPS listener (see [`examples/hybrid_web_portal/`](examples/hybrid_web_portal/Config.toml) and [ReadmeWeb.md](ReadmeWeb.md)).
+
+```toml
+[cache]
+enabled = true
+expose_cache_header = true
+max_bytes = 67108864
+default_ttl_seconds = 30
+
+[[Server]]
+name = "hybrid_web_portal"
+ip = "0.0.0.0"
+port = 443
+enabled = true
+protocol = "https"
+authentication = "OptionalJwt"
+service = "Router"
+
+[Server.server_certs]
+ssl_certificate = "certs/fullchain.pem"
+ssl_certificate_key = "certs/privkey.pem"
+
+[Server.Layers]
+enabled = ["TraceId", "Logger", "PathSanitizer", "Inspection", "JwtAuth", "Rbac", "Compression", "Cache"]
+
+[Server.Layers.JWT]
+jwt_public_keys = ["certs/idp_public.pem"]
+expected_issuer = "praeco-idp"
+expected_audience = "portal"
+optional = true
+
+[Server.AllowedPathes.GET]
+"/" = ["^/$"]
+"/app.js" = ['^/app\.js$']
+"/orders*" = ["^/orders(?:/.*)?$"]
+"/old*" = ["^/old(?:/.*)?$"]
+"/stub" = ["^/stub$"]
+"/api/orders" = ['^/api/orders(?:\?currency=(?:EUR|USD))?$']
+"/api/orders/*" = ["^/api/orders/[0-9]+$"]
+"/api/*" = ["^/api/.*$"]
+"/_admin*" = ["^/_admin(?:/(?:status|upstreams|metrics|healthz|health))?$"]
+
+[Server.AllowedPathes.POST]
+"/api/orders" = ["^/api/orders$"]
+
+[Server.rbac]
+"GET /*" = ["*"]
+"POST /api/orders" = ["Admin", "Seller"]
+"GET /_admin" = ["Admin"]
+"GET /_admin/*" = ["Admin"]
+
+[Server.Layers.Cache]
+namespace = "hybrid_portal"
+
+[Server.Layers.Cache.rules."GET /api/orders*"]
+ttl_seconds = 30
+scope = "per_role"
+
+[Server.Layers.Cache.invalidations]
+"POST /api/orders" = ["hybrid_portal"]
+
+[Server.ReverseRoutes."/"]
+backend_type = "static_files"
+root_dir = "public"
+spa_fallback = true
+
+[Server.ReverseRoutes."/old"]
+backend_type = "redirect"
+redirect_target = "/orders"
+redirect_status = 301
+
+[Server.ReverseRoutes."/stub"]
+backend_type = "mock"
+mock_status = 200
+mock_content_type = "application/json"
+mock_body = '{"service":"hybrid_web_portal","mode":"mock"}'
+
+[Server.ReverseRoutes."/api/orders/"]
+backend_type = "web"
+handler = "orders_api"
+strip_prefix = false
+
+# Strangler-Fig fallback to legacy upstream (longest-prefix keeps "/api/orders/" local)
+[Server.ReverseRoutes."/api/"]
+backend_type = "rest"
+upstreams = ["http://127.0.0.1:9000"]
+
+[Server.ReverseRoutes."/_admin"]
+backend_type = "admin"
+
+# Required only because "/api/" uses an upstream pool; omit when all routes are local.
+[Server.RouterParams]
+protocol = "http"
+authentication = "None"
 ```
