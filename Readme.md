@@ -39,7 +39,7 @@ With a local Dragonfly container (`./start_dragonfly.sh start && DURATION=3s ./b
 ---
 
 **Newly Added**: 
-* **Hybrid App Hosting (`ServiceRegistry`) & Declarative Local `Router` Backends (`v0.8.4` / Unreleased)**: Embed custom Rust modules (`WebRouter<S = ()>` with compile-time-safe `State<S>` / `FromRef<T>` + `.with_state(...)` for pure `async fn` handlers, or Tower/Tonic `BoxedCloneService` handlers) into a `praeco-rs` runtime via `ServiceRegistry` (`run_cli_with_registry` / `run_with_config_and_registry` / `build_service_stack_with_registry`) to build standalone applications with Praeco's full feature set (TLS/H3 termination, WAF, JWT/mTLS/RBAC, compression, L1/L2 caching, and `SIGHUP` dry-run hot-reloads)—controlled by a single `Config.toml`. Expose registered handlers as a dedicated `service = "Web"` server or mount them (`backend_type = "web"`) alongside declarative local `static_files` (with optional SPA fallback), `redirect` (`301`/`302`/`307`/`308`), and `mock` responses, upstream `rest`/`grpc`/`aggregate` pools, and `/_admin` (with clean local route reporting in `/status` and `/metrics`). See [`examples/hybrid_web_portal`](https://github.com/AlfredWeirich/praeco-rs/tree/main/examples/hybrid_web_portal).
+* **Hybrid App Hosting (`ServiceRegistry`) & Declarative Local `Router` Backends (`v0.8.4` / Unreleased)**: Embed custom Rust modules (`WebRouter<S = ()>` with compile-time-safe `State<S>` / `FromRef<T>` + `.with_state(...)` for pure `async fn` handlers, or Tower/Tonic `BoxedCloneService` handlers) into a `praeco-rs` runtime via `ServiceRegistry` (`run_cli_with_registry` / `run_with_config_and_registry` / `build_service_stack_with_registry`) to build standalone applications with Praeco's full feature set (TLS/H3 termination, WAF, JWT/mTLS/RBAC, compression, L1/L2 caching, and `SIGHUP` dry-run hot-reloads)—controlled by a single `Config.toml`. Expose registered handlers as a dedicated `service = "Web"` server or mount them (`backend_type = "web"`) alongside declarative local `static_files` (with optional SPA fallback), `redirect` (`301`/`302`/`307`/`308`), and `mock` responses, upstream `rest`/`grpc`/`aggregate` pools, and `/_admin` (with clean local route reporting in `/status` and `/metrics`). See [ReadmeWeb.md](ReadmeWeb.md) and [`examples/hybrid_web_portal`](examples/hybrid_web_portal).
 * **Distributed Dragonfly/Redis L2 Cache, `421` SNI Protection & Mandatory IdP `?aud` (`v0.8.3`)**:
   * **Optional Distributed L2 Cache (`--features cache-l2-dragonfly`)**: Added `[cache.l2]` and per-rule `l2` opt-in ([L2Cache.md](L2Cache.md)), `PRC2` wire codec with `async-compression` & zip-bomb guard (`cache/l2.rs`), atomic `L2WriteBudget` + 3-state fail-open `L2CircuitBreaker`, and [`DragonflyL2Backend`](server/src/middleware/cache/dragonfly.rs) supervised by `otp-actor` (`OneForOne`: `L2ConnectionActor` `0-ns` `cache_state()` fast-fail, micro-batching `L2WriterActor` with `on_stop` drain, Pub/Sub `L2InvalidationActor` with `origin_node_id` echo filtering & `K-07` generation-drop L1 resync, `tls`/`rediss` mTLS with `aws-lc-rs`, and `password_file`). Default builds keep zero L2 dependencies (`default-features` unaffected); wired into startup/`SIGHUP`/shutdown, `/status` (`.cache.l2`, credential-redacted), Prometheus `/metrics` (`praeco_cache_l2_*`, `outcome="hit_l2"`), cluster-wide `POST ?action=purge_cache`, and multi-node embedding (`SharedResponseCache::connect_with_dragonfly_l2`, `build_service_stack_with_*`). Verified via full-stack `duplex` tests, `--l2` benchmarks, and 4 live Dragonfly E2E/chaos tests (including parallel 2-OS-process clustering).
   * **RFC 9113/9114 `421 Misdirected Request` on SNI/Authority Mismatch**: Bound TLS-terminated HTTP/1.1, HTTP/2, QUIC/HTTP/3, and Yamux tunnel (`tunnel_sni_domain`) connections via `ConnectionHandler::with_expected_sni(...)`, returning `421 Misdirected Request` (`Cache-Control: no-store`) whenever `:authority`/`Host` mismatches, conflicts, duplicates, or is missing—preventing cross-domain `403` errors from browser connection coalescing on multi-domain SAN certificates.
@@ -60,7 +60,7 @@ With a local Dragonfly container (`./start_dragonfly.sh start && DURATION=3s ./b
 * **Built-in Admin & Telemetry Service (`Admin`)**: Dedicated `service = "Admin"` listener or router-mounted `backend_type = "admin"` exposing `/healthz` (`/health`), `/status`, `/upstreams`, and Prometheus `/metrics` (with strict label escaping against exposition format injection) with strict `404` routing, per-layer security block counters, circuit-breaker telemetry, clean local route reporting (`web`, `static_files`, `redirect`, `mock`), response latency EMA, and X.509 certificate / CRL expiration monitoring. Unauthenticated standalone `Admin` listeners are enforced loopback-only and read-only (`POST ?action=...` returns `403`), `backend_type = "admin"` requires authentication or explicit RBAC, and `POST` control actions enforce fail-closed `Sec-Fetch-Site` and `Origin` anti-CSRF checks plus `admin::audit` logging.
 * **Embeddable Library Crate & `cli` Feature Gate**: Decoupled listener/lifecycle orchestration (`praeco_rs::runner`) and stream-generic Tower stack assembly (`praeco_rs::stack`) from the CLI binary (`src/server.rs`). External Rust applications can depend on `praeco-rs = { version = "0.8.3", default-features = false }` without pulling in `mimalloc`, `tracing-subscriber`, or OTLP exporters, and run full gateway pipelines over TCP, QUIC, Yamux tunnels, or in-memory `tokio::io::duplex` streams.
 
-> **Full Changelogs:** See [`server/CHANGELOG.md`](https://github.com/AlfredWeirich/praeco-rs/blob/main/server/CHANGELOG.md) (`praeco-rs`), [`common/CHANGELOG.md`](https://github.com/AlfredWeirich/praeco-rs/blob/main/common/CHANGELOG.md) (`praeco-common`), and [`relay-server/CHANGELOG.md`](https://github.com/AlfredWeirich/praeco-rs/blob/main/relay-server/CHANGELOG.md) (`praeco-relay-server`).
+> **Full Changelogs:** See [`server/CHANGELOG.md`](server/CHANGELOG.md) (`praeco-rs`), [`common/CHANGELOG.md`](common/CHANGELOG.md) (`praeco-common`), and [`relay-server/CHANGELOG.md`](relay-server/CHANGELOG.md) (`praeco-relay-server`).
 
 ---
 
@@ -136,7 +136,7 @@ Today any valid client certificate may request any audience listed in `[Server.I
 Currently, `stdout_layer` is always attached to the `tracing_subscriber::Registry` even when `log_dir` is configured (in both `praeco-rs` and `praeco-relay-server`). Planned enhancement: add an optional global `log_stdout = true` setting so file-only deployments can disable ANSI terminal formatting and stdout I/O completely when `log_dir` is set.
 
 ### 4. Hybrid `Config.toml` + Embedded Rust Web Services (`ServiceRegistry`) — ✅ Implemented (`v0.8.4` / Unreleased)
-Custom Rust applications can register named `WebRouter` or `BoxedCloneService` handlers in `praeco_rs::ServiceRegistry` and run the standard `Config.toml` engine via `run_cli_with_registry`, `run_with_config_and_registry`, or `run_servers_with_registry`. `Config.toml` binds them as `service = "Web"` (`web_handler = "..."`, inheriting default WAF/RBAC rules) or as Strangler-Fig routes (`backend_type = "web"`, `handler = "..."`, optional `strip_prefix`) inside a `Router` — with zero per-request registry overhead, full `includes` & `SIGHUP` dry-run hot-reloads, relay tunnels, and L1/L2 caching. *(See [`examples/hybrid_web_portal`](https://github.com/AlfredWeirich/praeco-rs/tree/main/examples/hybrid_web_portal); dynamic WebAssembly / `wasi:http` plugins remain intentionally out of scope.)*
+Custom Rust applications can register named `WebRouter` or `BoxedCloneService` handlers in `praeco_rs::ServiceRegistry` and run the standard `Config.toml` engine via `run_cli_with_registry`, `run_with_config_and_registry`, or `run_servers_with_registry`. `Config.toml` binds them as `service = "Web"` (`web_handler = "..."`, inheriting default WAF/RBAC rules) or as Strangler-Fig routes (`backend_type = "web"`, `handler = "..."`, optional `strip_prefix`) inside a `Router` — with zero per-request registry overhead, full `includes` & `SIGHUP` dry-run hot-reloads, relay tunnels, and L1/L2 caching. *(See [ReadmeWeb.md](ReadmeWeb.md) and [`examples/hybrid_web_portal`](examples/hybrid_web_portal); dynamic WebAssembly / `wasi:http` plugins remain intentionally out of scope.)*
 
 ---
 
@@ -176,7 +176,7 @@ max_concurrent_requests = 1000
 
 > **Full Configuration Reference:**
 > The proxy offers extensive settings for mTLS, RBAC OIDs, JSON-to-gRPC transcoding, and rate limiting. 
-> **See [Config.md](https://github.com/AlfredWeirich/praeco-rs/blob/main/Config.md) for a complete documentation of all available parameters.**
+> **See [Config.md](Config.md) for a complete documentation of all available parameters.**
 
 ### Installation & Running
 
@@ -231,6 +231,8 @@ Key library entry points re-exported at the crate root:
 - `praeco_rs::web` *(feature `web`)* – composable `WebRouter<S = ()>` (`.get()`, `.post()`, `*_with_waf()`, `*_with_roles()`, `*_with_waf_and_roles()`, `.with_state()`, `.allowed_pathes()`, `.rbac_rules()`), `0–6`-argument Axum-style typed extractors (`State<S>`, `FromRef<T>`, `Query<T>`, `Path<T>`, `PathParams`, `Json<T>`, `TraceId`, `UserRoles`, `ClientOids`, `ClientSan`, `JwtClaims`), and `IntoResponse` for building embedded HTTPS/HTTP3 APIs directly behind Praeco's security stack.
 - `praeco_rs::middleware` & `praeco_rs::configuration` – standalone Tower layers (`IpFilterLayer`, `JwtAuthLayer`, `RbacLayer`, `TokenBucketRateLimiterLayer`, `RouterService`, …) and TOML config parsing/finalization.
 
+> **Web & Hybrid Application Guide:** For a detailed step-by-step walkthrough on building custom routers with `State<S>` / `FromRef<T>` (isolated vs. shared state across multiple routers), `ServiceRegistry`, and declarative `Config.toml` integration, see **[ReadmeWeb.md](ReadmeWeb.md)**.
+
 ```rust,no_run
 use tokio_util::sync::CancellationToken;
 
@@ -262,7 +264,7 @@ Aggregated gRPC Response -> user_name='Alice (42)', order_count=7, cache-control
 ```
 
 #### Programmatic Embedding Without `Config.toml` (HTTPS + HTTP/3 Web Server Crate)
-For a standalone binary crate embedding `praeco-rs` (`default-features = false, features = ["web"]`) as a hardened HTTPS + HTTP/3 (QUIC) web server with composable endpoint handlers, see [`examples/https_web_server`](https://github.com/AlfredWeirich/praeco-rs/tree/main/examples/https_web_server):
+For a standalone binary crate embedding `praeco-rs` (`default-features = false, features = ["web"]`) as a hardened HTTPS + HTTP/3 (QUIC) web server with composable endpoint handlers, see [`examples/https_web_server`](examples/https_web_server):
 
 - **What it does:** Keeps `src/main.rs` focused purely on wiring domain endpoints (`/`, `/healthz`, `/whoami`, `/admin/stats`, `/users/{id}`, `/greet?user_name=alice[&age=17]`, `POST /api/echo`) using `praeco_rs::web::{WebRouter, Path, Query, Json, TraceId, UserRoles, ClientOids, ClientSan, JwtClaims}` and `IntoResponse`, while `src/bootstrap.rs` encapsulates programmatic `ServerConfig` defaults, TLS 1.3 certs, and graceful `Ctrl+C` shutdown.
 - **Full Praeco security stack:** Every endpoint is automatically protected by Praeco's full hardened middleware pipeline (`TraceId`, `SecurityHeaders`, `AltSvc`, `IpFilter`, `RateLimiter:TokenBucket`, `ConcurrencyLimit`, `MaxPayload`, `Decompression`, `Rbac` from `router.rbac_rules()`, and `Inspection` WAF whose `AllowedPathes` rules are derived directly from `router.allowed_pathes()`) plus TCP/UDP dual-stack HTTP/1.1, HTTP/2, and HTTP/3 (QUIC) via `start_single_server`.
@@ -357,7 +359,7 @@ curl -k --http3-only https://127.0.0.1:8443/
 ```
 
 #### Hybrid `Config.toml` + Embedded Rust Portal (`examples/hybrid_web_portal`)
-For an executable workspace example combining declarative `Config.toml` routing (`static_files` SPA, `redirect`, `mock`, `admin`) with pure `async fn` handlers in an in-process Rust `WebRouter` using `State<OrderStore>` + `.with_state(...)` via `ServiceRegistry` + `run_cli_with_registry` (protected by `Inspection`, `Rbac`, `Compression`, and `Cache` with `POST` invalidation on a single listener), see [`examples/hybrid_web_portal`](https://github.com/AlfredWeirich/praeco-rs/tree/main/examples/hybrid_web_portal):
+For an executable workspace example combining declarative `Config.toml` routing (`static_files` SPA, `redirect`, `mock`, `admin`) with pure `async fn` handlers in an in-process Rust `WebRouter` using `State<OrderStore>` + `.with_state(...)` via `ServiceRegistry` + `run_cli_with_registry` (protected by `Inspection`, `Rbac`, `Compression`, and `Cache` with `POST` invalidation on a single listener), see [`examples/hybrid_web_portal`](examples/hybrid_web_portal) and **[ReadmeWeb.md](ReadmeWeb.md)**:
 
 ```bash
 cargo run -p hybrid_web_portal       # listens on http://127.0.0.1:8080
@@ -646,12 +648,13 @@ log_dir = "logs"
 
 This repository is organized as a Cargo workspace containing `praeco-rs` and companion crates/tools:
 
-* [`server/` (`praeco-rs`)](https://github.com/AlfredWeirich/praeco-rs/blob/main/server/Cargo.toml) – Core Zero-Trust API Gateway, library crate (`runner` + `stack` + optional `web` router), and CLI binary.
-* [`relay-server/` (`praeco-relay-server`)](https://github.com/AlfredWeirich/praeco-rs/blob/main/relay-server/README.md) – Standalone Layer-4 SNI Relay Server for outbound zero-trust reverse tunnels (`yamux` + `PROXY v2`).
-* [`common/` (`praeco-common`)](https://github.com/AlfredWeirich/praeco-rs/blob/main/common/Readme.md) – Shared JWT helpers (`jwt`), TLS/PKI builders (`tls`), HTTP client pool (`client`), `PROXY v2` parser/encoder, canonical IP normalization, and feature-gated `test-pki` ephemeral test PKI.
-* [`client/` (`praeco-client`)](https://github.com/AlfredWeirich/praeco-rs/blob/main/client/Readme.md) – High-performance HTTP/2, HTTP/3 (QUIC), and gRPC load/test client with mTLS support.
-* [`jwt_creator/`](https://github.com/AlfredWeirich/praeco-rs/blob/main/jwt_creator/Readme.md) – CLI utility for generating Ed25519 keys and signing test JWTs.
-* [`cert_decoder/`](https://github.com/AlfredWeirich/praeco-rs/blob/main/cert_decoder/Readme.md) – Helper tool to inspect X.509 certificates and custom PKI OIDs.
-* [`grpc_reflection/`](https://github.com/AlfredWeirich/praeco-rs/blob/main/grpc_reflection/Readme.md) – Example gRPC backend with Server Reflection for testing JSON-to-gRPC transcoding.
-* [`examples/https_web_server/`](https://github.com/AlfredWeirich/praeco-rs/blob/main/examples/https_web_server/README.md) – Standalone embedded HTTPS + HTTP/3 web server example using `praeco-rs` with `features = ["web"]`, `RbacLayer` (mTLS / `OptionalJwt`), and no `Config.toml`.
-* [`server/examples/aggregate_fanout/`](https://github.com/AlfredWeirich/praeco-rs/blob/main/server/examples/aggregate_fanout/README.md) – Standalone `backend_type = "aggregate"` fan-out gateway example combining gRPC-transcoding (via Reflection) and REST sub-targets.
+* [`server/` (`praeco-rs`)](server/Cargo.toml) – Core Zero-Trust API Gateway, library crate (`runner` + `stack` + optional `web` router), and CLI binary.
+* [`relay-server/` (`praeco-relay-server`)](relay-server/README.md) – Standalone Layer-4 SNI Relay Server for outbound zero-trust reverse tunnels (`yamux` + `PROXY v2`).
+* [`common/` (`praeco-common`)](common/Readme.md) – Shared JWT helpers (`jwt`), TLS/PKI builders (`tls`), HTTP client pool (`client`), `PROXY v2` parser/encoder, canonical IP normalization, and feature-gated `test-pki` ephemeral test PKI.
+* [`client/` (`praeco-client`)](client/Readme.md) – High-performance HTTP/2, HTTP/3 (QUIC), and gRPC load/test client with mTLS support.
+* [`jwt_creator/`](jwt_creator/Readme.md) – CLI utility for generating Ed25519 keys and signing test JWTs.
+* [`cert_decoder/`](cert_decoder/Readme.md) – Helper tool to inspect X.509 certificates and custom PKI OIDs.
+* [`grpc_reflection/`](grpc_reflection/Readme.md) – Example gRPC backend with Server Reflection for testing JSON-to-gRPC transcoding.
+* [`examples/https_web_server/`](examples/https_web_server/README.md) – Standalone embedded HTTPS + HTTP/3 web server example using `praeco-rs` with `features = ["web"]`, `RbacLayer` (mTLS / `OptionalJwt`), and no `Config.toml`.
+* [`examples/hybrid_web_portal/`](examples/hybrid_web_portal/src/main.rs) – Hybrid `Config.toml` + in-process `WebRouter` portal example combining `static_files`, `redirect`, `mock`, `web` (`State<OrderStore>`), and `/_admin` (see also [ReadmeWeb.md](ReadmeWeb.md)).
+* [`server/examples/aggregate_fanout/`](server/examples/aggregate_fanout/README.md) – Standalone `backend_type = "aggregate"` fan-out gateway example combining gRPC-transcoding (via Reflection) and REST sub-targets.
