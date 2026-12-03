@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Führt alle hermetic Test-Suites über alle Feature-Kombinationen des Workspace aus.
+# Optional werden mit `--with-dragonfly` auch die `#[ignore]` Live-Dragonfly-E2E-Tests gestartet.
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$ROOT_DIR"
+
+WITH_DRAGONFLY=false
+DRAGONFLY_STARTED=false
+
+usage() {
+    cat <<EOF
+Verwendung: ./$(basename "$0") [--with-dragonfly] [-h|--help]
+
+Optionen:
+  --with-dragonfly  Startet zusätzlich Dragonfly (./start_dragonfly.sh start)
+                    und führt die #[ignore] E2E-Tests in e2e_l2_dragonfly_tests aus.
+  -h, --help        Zeigt diese Hilfe an.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --with-dragonfly)
+            WITH_DRAGONFLY=true
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf "Unbekannte Option: %s\n\n" "$1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+cleanup() {
+    if [[ "$DRAGONFLY_STARTED" == "true" ]]; then
+        printf "\n==> Stoppe Dragonfly-Container...\n"
+        ./start_dragonfly.sh stop || true
+    fi
+}
+trap cleanup EXIT INT TERM
+
+step() {
+    printf "\n===============================================================================\n"
+    printf "==> %s\n" "$1"
+    printf "===============================================================================\n"
+}
+
+step "1/3 Workspace komplett (alle 11 Crates, Examples, E2E-Tunnel, Doctests)"
+cargo test --workspace
+
+step "2/3 praeco-rs minimal (--no-default-features: ohne cli & web)"
+cargo test -p praeco-rs --no-default-features
+
+step "3/3 praeco-rs volle Feature-Matrix (--features web,cache-l2-chaos)"
+cargo test -p praeco-rs --features "web,cache-l2-chaos"
+
+if [[ "$WITH_DRAGONFLY" == "true" ]]; then
+    step "4/4 Live-Dragonfly-E2E & Chaos-Tests (#[ignore])"
+    ./start_dragonfly.sh start
+    DRAGONFLY_STARTED=true
+    cargo test -p praeco-rs --features cache-l2-chaos --test e2e_l2_dragonfly_tests -- --ignored --nocapture
+fi
+
+printf "\nAlle ausgewaehlten Test-Suites erfolgreich abgeschlossen!\n"
