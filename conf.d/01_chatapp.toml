@@ -529,7 +529,7 @@
         cookie_name = "admin-jwt"
         cookie_domain = ".aweirich.eu"
         redirect_after_login = "https://wurzelwerk.admin.aweirich.eu/admin"
-        allowed_audiences = ["admin-dashboard", "praeco-admin"]
+        allowed_audiences = ["admin-dashboard"]
 
         # --- NEW: Claims Webhook (Dynamic Role Resolution) ---
         # If configured, the IdP queries this URL to dynamically resolve user roles
