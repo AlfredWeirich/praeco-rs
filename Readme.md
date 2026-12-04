@@ -114,7 +114,7 @@ With a local Dragonfly container (`./start_dragonfly.sh start && DURATION=3s ./b
 > [!WARNING]
 > **Where it falls short**: `praeco-rs` is a feature-rich Zero-Trust API Gateway, but has a few current limitations to keep in mind.
 
-- **No Per-Client Audience Authorization in the IdP**: The JWT `aud` claim only marks the target application (`?aud=...` is mandatory since `v0.8.3` and validated against `allowed_audiences`). The IdP does not restrict *which* client certificate may obtain *which* audience: every holder of a valid, non-revoked client certificate can request any listed audience. Effective permissions are still governed by roles (`oids`) and the target service's RBAC. See open point 2 on the roadmap.
+- **No Per-Client Audience Authorization in the IdP**: The JWT `aud` claim only marks the target application (`?aud=...` is mandatory since `v0.8.3` and validated against `allowed_audiences`). The IdP does not restrict *which* client certificate may obtain *which* audience: every holder of a valid, non-revoked client certificate can request any listed audience. Effective permissions are still governed by roles (`oids`) and the target service's RBAC. See open point 1 on the roadmap.
 - **Community & Maturity**: Pingora is backed by Cloudflare processing trillions of requests. `praeco-rs` is currently a bespoke, highly specialized enterprise solution. While its core leverages production-ready crates (`hyper`, `tower`), the proxy itself lacks the widespread community testing of older proxies.
 
 ---
@@ -123,20 +123,11 @@ With a local Dragonfly container (`./start_dragonfly.sh start && DURATION=3s ./b
 
 To elevate `praeco-rs` even further, the following points remain on the roadmap:
 
-### 1. Pluggable End-Services & Route Backends — ✅ Implemented (`v0.8.4` / Unreleased)
-Declarative `RouterService` routes in `[Server.ReverseRoutes.*]` now support local in-process backends directly behind Praeco's security and L1/L2 cache pipeline alongside `rest`, `grpc`, `aggregate`, and `admin` routes:
-- **`backend_type = "static_files"` (alias `"static"`):** Mount static assets or SPAs (`spa_fallback = true`, custom `index_file`, `strip_prefix = true`) on `/` or `/assets/` inside a unified `Router`.
-- **`backend_type = "redirect"`:** Fail-closed edge redirects (`301`/`302`/`307`/`308`) with optional `preserve_path = true` and open-redirect/CRLF validation.
-- **`backend_type = "mock"` (alias `"stub"`):** Static in-memory `Bytes` responses (`mock_status`, `mock_content_type`, `mock_body` or `mock_body_file`).
-
-### 2. Per-Client Audience Restriction via Claims Webhook (IdP)
+### 1. Per-Client Audience Restriction via Claims Webhook (IdP)
 Today any valid client certificate may request any audience listed in `[Server.IdpParams].allowed_audiences`. Planned solution: extend the Claims Webhook (`claims_webhook_url`) so that, besides `oids`, it returns the audiences the authenticated subject (`sub`) is allowed to obtain, e.g. request `{"sub": "...", "cert_oids": [...], "requested_aud": "admin-dashboard"}` → response `{"oids": ["1"], "allowed_audiences": ["admin-dashboard"]}`. The IdP would then intersect the result with the global `allowed_audiences` and reject non-permitted requests with `403 Forbidden` (fail-closed on webhook errors, consistent with `on_webhook_failure`). Alternative without a webhook: a static SAN/CN → audiences mapping in `IdpParams`.
 
-### 3. Configurable Stdout Logging Toggle (`log_stdout`)
+### 2. Configurable Stdout Logging Toggle (`log_stdout`)
 Currently, `stdout_layer` is always attached to the `tracing_subscriber::Registry` even when `log_dir` is configured (in both `praeco-rs` and `praeco-relay-server`). Planned enhancement: add an optional global `log_stdout = true` setting so file-only deployments can disable ANSI terminal formatting and stdout I/O completely when `log_dir` is set.
-
-### 4. Hybrid `Config.toml` + Embedded Rust Web Services (`ServiceRegistry`) — ✅ Implemented (`v0.8.4` / Unreleased)
-Custom Rust applications can register named `WebRouter` or `BoxedCloneService` handlers in `praeco_rs::ServiceRegistry` and run the standard `Config.toml` engine via `run_cli_with_registry`, `run_with_config_and_registry`, or `run_servers_with_registry`. `Config.toml` binds them as `service = "Web"` (`web_handler = "..."`, inheriting default WAF/RBAC rules) or as Strangler-Fig routes (`backend_type = "web"`, `handler = "..."`, optional `strip_prefix`) inside a `Router` — with zero per-request registry overhead, full `includes` & `SIGHUP` dry-run hot-reloads, relay tunnels, and L1/L2 caching. *(See [ReadmeWeb.md](ReadmeWeb.md) and [`examples/hybrid_web_portal`](examples/hybrid_web_portal); dynamic WebAssembly / `wasi:http` plugins remain intentionally out of scope.)*
 
 ---
 
@@ -362,7 +353,7 @@ curl -k --http3-only https://127.0.0.1:8443/
 For an executable workspace example combining declarative `Config.toml` routing (`static_files` SPA, `redirect`, `mock`, `admin`) with pure `async fn` handlers in an in-process Rust `WebRouter` using `State<OrderStore>` + `.with_state(...)` via `ServiceRegistry` + `run_cli_with_registry` (protected by `Inspection`, `Rbac`, `Compression`, and `Cache` with `POST` invalidation on a single listener), see [`examples/hybrid_web_portal`](examples/hybrid_web_portal) and **[ReadmeWeb.md](ReadmeWeb.md)**:
 
 ```bash
-cargo run -p hybrid_web_portal       # listens on http://127.0.0.1:8080
+cargo run -p hybrid_web_portal       # listens on http://127.0.0.1:8080 and https://127.0.0.1:8443 (H1/H2/H3)
 cargo test -p hybrid_web_portal
 
 # Exercise all 5 local routes behind one Config.toml pipeline:
@@ -374,6 +365,12 @@ curl -i  "http://127.0.0.1:8080/api/orders?currency=EUR&min_amount=100000&tenant
 curl -s  http://127.0.0.1:8080/api/orders -H "Content-Type: application/json" \
   -d '{"tenant":"acme","item":"TLS Token","currency":"EUR","amount_cents":9900}'
 curl -i  http://127.0.0.1:8080/_admin/status              # 403 Forbidden without "Admin" role
+
+# Dual-Stack HTTPS (HTTP/2) & HTTP/3 (QUIC) on port 8443 (shares L1 cache namespace):
+curl -i --http2 --cacert server_certs/self_signed/public_ca.pem \
+  "https://127.0.0.1:8443/api/orders?tenant=acme"
+cargo run -p praeco-client --bin client -- -s https -v h3 \
+  --ca server_certs/self_signed/public_ca.pem -u 127.0.0.1:8443 -p "/api/orders?tenant=acme" -i 1
 ```
 
 

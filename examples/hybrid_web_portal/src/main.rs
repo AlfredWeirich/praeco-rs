@@ -23,13 +23,17 @@
 //! ```bash
 //! cargo run -p hybrid_web_portal -- examples/hybrid_web_portal/Config.toml
 //! ```
-//! Der Server lauscht anschließend auf `http://127.0.0.1:8080`.
+//! Der Server lauscht anschließend parallel auf:
+//! - `http://127.0.0.1:8080` (HTTP/1.1 & h2c)
+//! - `https://127.0.0.1:8443` (Dual-Stack HTTPS: HTTP/1.1 + HTTP/2 auf TCP sowie **HTTP/3/QUIC auf UDP**, inkl. `Alt-Svc`)
+//!
+//! *(Hinweis: Der HTTPS-Listener nutzt `server_certs/self_signed/praeco_public.{pem,key}`; falls noch nicht vorhanden, einmalig `./server_certs/self_signed/create_self_signed.sh` ausführen.)*
 //!
 //! ### 2. Im Browser testen (SPA UI)
-//! Öffne `http://127.0.0.1:8080/` im Browser (oder `http://127.0.0.1:8080/orders` für
+//! Öffne `http://127.0.0.1:8080/` oder `https://127.0.0.1:8443/` im Browser (bzw. `/orders` für
 //! das SPA-Fallback-Routing).
 //!
-//! ### 3. Mit `curl` im zweiten Terminal testen
+//! ### 3. Mit `curl` & `praeco-client` (HTTP/1.1, HTTP/2 & HTTP/3) im zweiten Terminal testen
 //! ```bash
 //! # 1) Statische SPA-Startseite & SPA-Fallback (`static_files`)
 //! curl -i http://127.0.0.1:8080/
@@ -51,7 +55,23 @@
 //! curl -i "http://127.0.0.1:8080/api/orders?currency=EUR&min_amount=100000&tenant=acme"
 //! curl -i http://127.0.0.1:8080/api/orders/1
 //!
-//! # 6) Neue Bestellung anlegen (POST invalidiert den Cache-Namespace `hybrid_portal`; `tenant` defaultet auf `"acme"`)
+//! # 6) HTTPS (HTTP/2) & HTTP/3 (QUIC) auf Port 8443 — teilt sich den Cache-Namespace `hybrid_portal` mit Port 8080!
+//! curl -i --http2 --cacert server_certs/self_signed/public_ca.pem \
+//!   "https://127.0.0.1:8443/api/orders?tenant=acme"
+//!
+//! # HTTP/3 via eingebautem `praeco-client` (funktioniert auch unter macOS ohne Homebrew-curl):
+//! RUST_LOG=client=trace cargo run -p praeco-client --bin client -- \
+//!   -s https -v h3 \
+//!   --ca server_certs/self_signed/public_ca.pem \
+//!   -u 127.0.0.1:8443 \
+//!   -p "/api/orders?tenant=acme" \
+//!   -i 1
+//!
+//! # Alternativ HTTP/3 via Homebrew-curl (`brew install curl`):
+//! /opt/homebrew/opt/curl/bin/curl -i --http3-only --cacert server_certs/self_signed/public_ca.pem \
+//!   "https://127.0.0.1:8443/api/orders?tenant=acme"
+//!
+//! # 7) Neue Bestellung anlegen (POST invalidiert den Cache-Namespace `hybrid_portal` auf HTTP & HTTPS)
 //! curl -i -X POST http://127.0.0.1:8080/api/orders \
 //!   -H "Content-Type: application/json" \
 //!   -d '{"tenant":"acme","item":"Edge Sensor","currency":"EUR","amount_cents":19900}'
@@ -59,7 +79,7 @@
 //! # Danach liefert GET /api/orders wieder `x-praeco-cache: MISS` inkl. der neuen Bestellung:
 //! curl -i "http://127.0.0.1:8080/api/orders?tenant=acme"
 //!
-//! # 7) Security-Checks: WAF (`Inspection`) & RBAC (ohne Admin-Rolle -> 403 Forbidden)
+//! # 8) Security-Checks: WAF (`Inspection`) & RBAC (ohne Admin-Rolle -> 403 Forbidden)
 //! curl -i http://127.0.0.1:8080/api/orders                                   # fehlendes Pflichtfeld `tenant` -> 403
 //! curl -i "http://127.0.0.1:8080/api/orders?tenant=acme&currency=INVALID"    # ungültige Währung -> 403
 //! curl -i "http://127.0.0.1:8080/api/orders?tenant=acme&unknown=1"           # unbekannter Parameter -> 403

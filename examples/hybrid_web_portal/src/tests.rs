@@ -3,16 +3,54 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use common::test_pki::TestPki;
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::{Method, Request, StatusCode, header};
 use praeco_rs::{
-    SrvBody, SrvError, build_service_stack_with_registry,
-    configuration::{Config, RoleVec, UserRole},
+    SrvBody, SrvError, build_rustls_config, build_service_stack_with_registry,
+    configuration::{Config, Protocol, RoleVec, UserRole},
     configure_global_response_cache,
 };
 use tower::ServiceExt;
 
 use crate::build_registry;
+
+/// Keeps temporary PKI files alive for the duration of a test when local dev certs are absent.
+type EphemeralCertGuard = (TestPki, tempfile::TempDir);
+
+/// Loads `examples/hybrid_web_portal/Config.toml` hermetically: uses the workspace's
+/// self-signed certs when present, or substitutes an ephemeral [`TestPki`] into a
+/// temporary copy so `cargo test -p hybrid_web_portal` passes on clean checkouts.
+fn load_portal_config(
+    registry: &praeco_rs::ServiceRegistry,
+) -> anyhow::Result<(Arc<Config>, Option<EphemeralCertGuard>)> {
+    let cert_path = std::path::Path::new("../../server_certs/self_signed/praeco_public.pem");
+    let key_path = std::path::Path::new("../../server_certs/self_signed/praeco_public.key");
+    if cert_path.is_file() && key_path.is_file() {
+        let cfg = Config::load_with_registry("Config.toml", Some(registry))?;
+        return Ok((cfg, None));
+    }
+
+    let pki = TestPki::new();
+    let tmp = tempfile::tempdir()?;
+    let raw = std::fs::read_to_string("Config.toml")?;
+    let patched = raw
+        .replace(
+            "../../server_certs/self_signed/praeco_public.pem",
+            TestPki::s(&pki.praeco_public_pem),
+        )
+        .replace(
+            "../../server_certs/self_signed/praeco_public.key",
+            TestPki::s(&pki.praeco_public_key),
+        );
+    let tmp_cfg = tmp.path().join("Config.toml");
+    std::fs::write(&tmp_cfg, patched)?;
+    let cfg = Config::load_with_registry(
+        tmp_cfg.to_str().expect("utf-8 temp config path"),
+        Some(registry),
+    )?;
+    Ok((cfg, Some((pki, tmp))))
+}
 
 /// Constructs an HTTP request with an optional static JSON/byte payload for in-process
 /// Tower `ServiceExt::oneshot` testing against the Praeco service stack.
@@ -31,26 +69,35 @@ fn make_req(method: Method, uri: &str, body: Option<&'static [u8]>) -> Request<S
 }
 
 /// End-to-end in-process verification of `examples/hybrid_web_portal/Config.toml`:
-/// covers `static_files` + SPA fallback, `redirect`, `mock`, `web` (`WebRouter`) with
-/// L1 cache `MISS` -> `HIT` -> `POST` invalidation, WAF `Inspection`, and RBAC `/_admin/status`.
+/// covers both the HTTP (`:8080`) and Dual-Stack HTTPS/HTTP3 (`:8443`) listeners,
+/// `static_files` + SPA fallback, `redirect`, `mock`, `web` (`WebRouter`) with
+/// shared L1 cache `MISS` -> `HIT` (cross-listener) -> `POST` invalidation, `Alt-Svc`,
+/// WAF `Inspection`, and RBAC `/_admin/status`.
 #[tokio::test]
 async fn test_hybrid_web_portal_config_and_all_routes() -> anyhow::Result<()> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     praeco_rs::middleware::admin::init_process_start_time();
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     std::env::set_current_dir(manifest_dir)?;
 
     let registry = build_registry()?;
-    let config = Config::load_with_registry("Config.toml", Some(&registry))?;
+    let (config, _ephemeral_pki) = load_portal_config(&registry)?;
+    assert_eq!(
+        config.servers.len(),
+        2,
+        "expected HTTP (:8080) and HTTPS/HTTP3 (:8443) servers"
+    );
     configure_global_response_cache(config.cache.as_ref());
 
-    let srv_cfg = Arc::new(
-        config
-            .servers
-            .first()
-            .expect("hybrid_web_portal server configured")
-            .clone(),
-    );
+    let srv_cfg = Arc::new(config.servers[0].clone());
+    let https_srv_cfg = Arc::new(config.servers[1].clone());
+    assert_eq!(srv_cfg.protocol, Protocol::Http);
+    assert_eq!(https_srv_cfg.protocol, Protocol::Https);
+    assert_eq!(https_srv_cfg.port, Some(8443));
+    let _tls = build_rustls_config(&https_srv_cfg)?;
+
     let stack = build_service_stack_with_registry(&srv_cfg, &registry)?;
+    let https_stack = build_service_stack_with_registry(&https_srv_cfg, &registry)?;
 
     // 1. Static SPA root + client-side fallback `/orders` + asset `/app.js`
     let r_root = stack.clone().oneshot(make_req(Method::GET, "/", None)).await?;
@@ -119,6 +166,28 @@ async fn test_hybrid_web_portal_config_and_all_routes() -> anyhow::Result<()> {
         .await?;
     assert_eq!(r_orders_hit.status(), StatusCode::OK);
     assert_eq!(r_orders_hit.headers().get("x-praeco-cache").unwrap(), "HIT");
+
+    // Second listener (HTTPS/HTTP3 on :8443) advertises `Alt-Svc` for HTTP/3 and hits
+    // the exact same shared L1 cache namespace (`hybrid_portal`) populated via :8080.
+    let r_https_hit = https_stack
+        .clone()
+        .oneshot(make_req(
+            Method::GET,
+            "/api/orders?tenant=acme&currency=EUR",
+            None,
+        ))
+        .await?;
+    assert_eq!(r_https_hit.status(), StatusCode::OK);
+    assert_eq!(r_https_hit.headers().get("x-praeco-cache").unwrap(), "HIT");
+    let alt_svc = r_https_hit
+        .headers()
+        .get("alt-svc")
+        .expect("HTTPS listener should advertise HTTP/3 via Alt-Svc")
+        .to_str()?;
+    assert!(
+        alt_svc.contains("h3=\":8443\""),
+        "expected Alt-Svc to advertise h3=\":8443\", got {alt_svc}"
+    );
 
     // Reversed query parameter order + optional `min_amount` filter
     let r_orders_multi = stack
