@@ -369,9 +369,10 @@ cargo test -p hybrid_web_portal
 curl -i  http://127.0.0.1:8080/                           # SPA index.html (static_files)
 curl -i  http://127.0.0.1:8080/old                        # 301 Location: /orders (redirect)
 curl -s  http://127.0.0.1:8080/stub                       # static JSON stub (mock)
-curl -i  "http://127.0.0.1:8080/api/orders?currency=EUR"  # WebRouter (MISS -> HIT via Cache)
+curl -i  "http://127.0.0.1:8080/api/orders?tenant=acme&currency=EUR"  # WebRouter (MISS -> HIT via Cache)
+curl -i  "http://127.0.0.1:8080/api/orders?currency=EUR&min_amount=100000&tenant=acme"
 curl -s  http://127.0.0.1:8080/api/orders -H "Content-Type: application/json" \
-  -d '{"item":"TLS Token","currency":"EUR","amount_cents":9900}'
+  -d '{"tenant":"acme","item":"TLS Token","currency":"EUR","amount_cents":9900}'
 curl -i  http://127.0.0.1:8080/_admin/status              # 403 Forbidden without "Admin" role
 ```
 

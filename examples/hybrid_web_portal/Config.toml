@@ -32,7 +32,11 @@ enabled = ["TraceId", "Logger", "PathSanitizer", "Inspection", "Rbac", "Compress
 "/orders*" = ["^/orders(?:/.*)?$"]
 "/old*" = ["^/old(?:/.*)?$"]
 "/stub" = ["^/stub$"]
-"/api/orders" = ['^/api/orders(?:\?currency=(?:EUR|USD))?$']
+# Mandatory `tenant` + optional `currency` (EUR|USD) & `min_amount` (cents) in any order.
+# Edge-enforced: missing `tenant`, invalid values, or unknown keys return 403 Forbidden.
+# Tip: to return 400 Bad Request from `Query<OrdersQuery>` on missing `tenant` instead,
+# allow `tenant` inside the optional alternation rather than requiring it at the WAF layer.
+"/api/orders" = ['^/api/orders\?(?:(?:currency=(?:EUR|USD)|min_amount=[0-9]+)&)*tenant=[A-Za-z0-9_-]+(?:&(?:currency=(?:EUR|USD)|min_amount=[0-9]+))*$']
 "/api/orders/*" = ["^/api/orders/[0-9]+$"]
 "/_admin*" = ["^/_admin(?:/(?:status|upstreams|metrics|healthz|health))?$"]
 

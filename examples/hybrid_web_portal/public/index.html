@@ -13,11 +13,11 @@
         <li><code>/</code> &amp; <code>/app.js</code> &rarr; <code>backend_type = "static_files"</code> (SPA fallback)</li>
         <li><code>/old</code> &rarr; <code>backend_type = "redirect"</code> (301 &rarr; <code>/orders</code>)</li>
         <li><code>/stub</code> &rarr; <code>backend_type = "mock"</code> (static JSON response)</li>
-        <li><code>/api/orders</code> &rarr; <code>backend_type = "web"</code> (in-process <code>WebRouter</code>)</li>
+        <li><code>/api/orders?tenant=acme</code> &rarr; <code>backend_type = "web"</code> (in-process <code>WebRouter</code>; optional <code>&amp;currency=EUR|USD</code>, <code>&amp;min_amount=...</code>)</li>
         <li><code>/_admin/status</code> &rarr; <code>backend_type = "admin"</code> (RBAC-protected telemetry)</li>
       </ul>
       <div id="portal-output">Loading orders...</div>
     </main>
-    <script src="/app.js"></script>
+    <script type="module" src="/app.js"></script>
   </body>
 </html>
