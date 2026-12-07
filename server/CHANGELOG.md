@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+HTTP/2 & HTTP/3 reverse-proxy interoperability fixes and `SecurityHeaders` upstream preservation for full web applications (e.g. Nextcloud, PHP/Apache `http/1.1` backends) behind `RouterService`.
+
+### Added
+* **`preserve_upstream` & Optional Field Defaults on `[Server.Layers.SecurityHeaders]` (`src/configuration/mod.rs`, `src/middleware/security_headers.rs`, `Config.md`):**
+  * Added `preserve_upstream: bool` (default `false`) to `SecurityHeadersConfig`: when `true`, security headers already emitted by the upstream response (such as dynamic per-request nonce `Content-Security-Policy` or `X-Frame-Options: SAMEORIGIN`) are preserved via `entry(...).or_insert_with(...)`, while any missing headers and all gateway-generated short-circuit/error responses still receive Praeco's configured defaults.
+  * Added `#[serde(default = ...)]` fallbacks to all header fields in `SecurityHeadersConfig` so `[Server.Layers.SecurityHeaders]` tables only need to specify overridden fields; setting an individual header field to `""` omits that header from injection.
+
+### Fixed & Hardening
+* **Hop-by-Hop `HTTP/1.1` Upstream Request Version Normalization (`src/middleware/router/http_proxy.rs`):**
+  * Normalized outbound `ProxyMode::Http` request versions to `Version::HTTP_11` per RFC 9110 §2.5 instead of forwarding the inbound client's `HTTP/2`, `HTTP/3`, or `HTTP/1.0` version verbatim. Prevents `hyper_util::client::legacy::Client` `UserUnsupportedVersion` (`502 Bad Gateway`) failures when proxying HTTP/2 or HTTP/3 clients to HTTP/1.1-only upstreams (plaintext `http://` or TLS `alpn=http/1.1` backends such as Apache2 `mpm_prefork`), prevents `HTTP/1.0` clients from disabling upstream keep-alive connection pooling, and continues negotiating HTTP/2 via ALPN automatically when supported by the upstream.
+* **RFC 9113 §8.2.3 Multi-`Cookie` Header Coalescing (`src/middleware/router/headers.rs`):**
+  * Updated `prepare_proxy_headers` / `filter_cookie_header` to always coalesce multiple inbound HTTP/2 or HTTP/3 `cookie` header fields into a single `"; "`-delimited `Cookie` header whenever cookie forwarding is enabled—even when `strip_cookie_names` is empty or matches no cookies (retaining the zero-allocation fast path for single-header requests). Prevents HTTP/1.1 backends (e.g. Apache2 + PHP) from comma-folding separate `Cookie` lines and corrupting session/CSRF cookies.
+* **RFC 9110 §9.3.2 / RFC 9113 §8.1 Body-Less `HEAD` Responses (`src/lib.rs`):**
+  * Added `strip_body_for_head` in `ConnectionHandler::handle` so all `HEAD` responses (including gateway-generated `4xx`/`5xx` and `421 Misdirected Request` responses) preserve `Content-Length` while returning an `Empty` body (`is_end_stream() == true`), preventing invalid HTTP/2 `DATA` frame protocol errors on `HEAD` streams.
+
+---
+
 ## [0.9.0-rc.2] - 2026-12-07
 
 TLS & Post-Quantum Cryptography (PQC) handshake observability via the dedicated `praeco::tls` tracing target and lock-free `ServerMetrics` / Admin `/status` & Prometheus `/metrics` PQC counters.
