@@ -1,0 +1,51 @@
+[[Server]]
+# =============================================================================
+# Nextcloud Reverse Proxy (via SNI Relay Tunnel)
+# =============================================================================
+    name = "nextcloud"
+    enabled = true
+    protocol = "https"
+    service = "Router"
+    authentication = "None"
+
+    [Server.tunnel]
+    target_url = "tls://localhost:7001"
+    sni_domain = "nextcloud.aweirich.eu"
+    client_cert_path = "server_certs/self_signed/praeco_client.pem"
+    client_key_path = "server_certs/self_signed/praeco_client.key"
+    ca_cert_path = "server_certs/self_signed/relay_ca.pem"
+    max_yamux_streams = 4096
+    proxy_protocol = true
+
+    [Server.server_certs]
+    ssl_certificate = "server_certs/fullchain.pem"
+    ssl_certificate_key = "server_certs/privkey.pem"
+
+    [Server.Layers]
+    enabled = ["TraceId", "Logger", "IpFilter", "ConcurrencyLimit"]
+
+    [Server.Layers.IpFilter]
+    allow_cidrs = []
+    deny_cidrs  = []
+    trust_forwarded_headers = false
+
+    [Server.Layers.ConcurrencyLimit]
+    max_concurrent_requests = 1024
+
+    [Server.ReverseRoutes."/"]
+    # Intern per HTTPS an Nextcloud (192.168.178.14), dessen bestehendes Zertifikat
+    # aktuell auf www.aweirich.eu läuft -> dazu auf 192.168.178.10 in /etc/hosts:
+    # 192.168.178.14 www.aweirich.eu
+    upstreams = ["https://www.aweirich.eu:443"]
+    backend_type = "rest"
+    strip_cookies = false          # PFLICHT für Browser-Login
+    forward_authorization = true   # PFLICHT für WebDAV / CalDAV / CardDAV / Sync-Apps
+    retry_put_delete = false
+    max_retries = 0
+
+    [Server.RouterParams]
+    protocol = "https"
+    authentication = "None"
+    connect_timeout_seconds = 10
+    request_timeout_seconds = 300
+    idle_timeout_seconds = 90
