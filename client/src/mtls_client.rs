@@ -96,7 +96,9 @@ use tracing::{error, trace};
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     //console_subscriber::init();
-    tracing_subscriber::fmt::init();
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(env_filter).init();
 
     // Install the `aws-lc-rs` crypto provider as the process-wide default.
     // This is required by both `rustls` (TCP+TLS path) and `quinn` (QUIC path).
@@ -552,7 +554,26 @@ async fn run_h3(cli: &Cli) -> Result<(), Error> {
         .await
         .context("QUIC connection failed")?;
 
-    trace!("HTTP/3: QUIC connection established");
+    if tracing::enabled!(target: "praeco::tls", tracing::Level::INFO) {
+        let handshake_data = quinn_conn
+            .handshake_data()
+            .and_then(|hd| hd.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
+        let negotiated_alpn = handshake_data
+            .as_ref()
+            .and_then(|d| d.protocol.as_deref())
+            .map(common::sanitize_alpn_bytes)
+            .unwrap_or(std::borrow::Cow::Borrowed("none"));
+        tracing::info!(
+            target: "praeco::tls",
+            role = "client",
+            transport = "quic",
+            remote = %server_addr,
+            sni = %server_name,
+            tls_version = "TLSv1_3",
+            alpn = %negotiated_alpn,
+            "QUIC/TLS handshake negotiated"
+        );
+    }
 
     // ---- Step 4: Create H3 client over the QUIC connection ----
     // Wrap the quinn Connection in an h3-quinn adapter

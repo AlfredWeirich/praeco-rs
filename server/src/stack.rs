@@ -1051,6 +1051,40 @@ fn log_tls_handshake_error(server_name: &str, peer_addr: SocketAddr, err: &std::
     }
 }
 
+/// Records PQC/classical/resumed TLS handshake counters in [`ServerMetrics`] and, when
+/// `target: "praeco::tls"` is enabled at `INFO`, logs the negotiated TLS parameters.
+fn log_server_tls_negotiation(
+    server_name: &str,
+    peer_addr: SocketAddr,
+    session: &rustls::ServerConnection,
+) {
+    let is_pqc = session
+        .negotiated_key_exchange_group()
+        .is_some_and(|kx| common::is_pqc_kx_group(kx.name()));
+    let is_resumed = matches!(session.handshake_kind(), Some(rustls::HandshakeKind::Resumed));
+    crate::configuration::ServerMetrics::record_tls_handshake(server_name, is_pqc, is_resumed);
+
+    if !tracing::enabled!(target: "praeco::tls", Level::INFO) {
+        return;
+    }
+    let tls = common::TlsNegotiationSummary::from_common_state(session);
+    info!(
+        target: "praeco::tls",
+        server = %server_name,
+        role = "server",
+        transport = "tls",
+        peer = %peer_addr,
+        sni = %session.server_name().unwrap_or("-"),
+        tls_version = %tls.protocol_version,
+        cipher_suite = %tls.cipher_suite,
+        kx_group = %tls.kx_group,
+        pqc = tls.is_pqc,
+        alpn = %tls.alpn,
+        handshake = %tls.handshake_kind,
+        "TLS handshake negotiated"
+    );
+}
+
 /// Performs a bounded TLS handshake on `stream`, extracts client X.509 metadata
 /// (OIDs, PEM, SAN), constructs a [`ConnectionHandler`] from the latest
 /// [`ArcSwap`] service stack, and serves HTTP/1.1 or HTTP/2 traffic.
@@ -1110,6 +1144,7 @@ where
     match tls_result {
         Ok(Ok(tls_stream)) => {
             let (_, session) = tls_stream.get_ref();
+            log_server_tls_negotiation(server_name, peer_addr, session);
             let negotiated_sni: Option<Arc<str>> = session.server_name().map(Arc::from);
             let client_meta =
                 extract_client_metadata_with_base(session.peer_certificates(), pki_base_oid);
@@ -1164,6 +1199,7 @@ where
     match tls_result {
         Ok(Ok(tls_stream)) => {
             let (_, session) = tls_stream.get_ref();
+            log_server_tls_negotiation(server_name, peer_addr, session);
             let tls_sni = session.server_name();
             let expected_sni = if let Some(tunnel_sni) = tunnel_sni_domain {
                 if let Some(actual_sni) = tls_sni

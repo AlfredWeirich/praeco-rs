@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.9.0-rc.2] - 2026-12-07
+
+TLS & Post-Quantum Cryptography (PQC) handshake observability via the dedicated `praeco::tls` tracing target and lock-free `ServerMetrics` / Admin `/status` & Prometheus `/metrics` PQC counters.
+
+### Added
+* **Dedicated `praeco::tls` Handshake Tracing (`src/stack.rs`, `src/runner.rs`):**
+  * Logged negotiated TLS/mTLS parameters (`tls_version`, `cipher_suite`, `kx_group`, `pqc`, `alpn`, `handshake`) for inbound TLS connections and outbound relay control-plane tunnels, plus QUIC/HTTP/3 `tls_version`, `alpn`, and `sni`, under `target: "praeco::tls"` (with a zero-cost `tracing::enabled!` fast path so high-load deployments can independently filter via `RUST_LOG="info,praeco::tls=warn"`).
+* **Lock-Free PQC TLS Handshake Metrics (`src/configuration/mod.rs`, `src/stack.rs`, `src/middleware/admin.rs`):**
+  * Added `AtomicU64` counters `tls_handshakes_pqc`, `tls_handshakes_classical`, and `tls_handshakes_resumed` plus `ServerMetrics::record_tls_handshake`, incremented unconditionally on inbound TLS handshakes regardless of `RUST_LOG`.
+  * Exposed aggregate and per-server counters in Admin `/status` JSON (`summary.total_tls_handshakes_{pqc,classical,resumed}`, `servers[*].traffic_and_security.tls_handshakes_{pqc,classical,resumed}`) and Prometheus `/metrics` (`praeco_server_tls_handshakes_total{server,kx_type="pqc|classical"}`, `praeco_server_tls_handshakes_resumed_total{server}`).
+
+### Changed
+* Updated internal workspace dependencies to `praeco-common 0.7.0` and dev-dependency `praeco-relay-server 0.5.0`.
+
+---
+
 ## [0.9.0-rc.1] - 2026-12-04
 
 Feature release enabling developers to embed custom Rust modules (`WebRouter` or Tower/Tonic `BoxedCloneService` handlers) directly into a `praeco-rs` runtime via `ServiceRegistry` and build standalone applications backed by the full `praeco-rs` feature set—all controlled from a single `Config.toml`. Registered in-process modules can be exposed either as a dedicated `service = "Web"` server or as routes inside `service = "Router"` alongside declarative `static_files` (with optional SPA fallback), `redirect`, `mock` responses, upstream REST/gRPC pools, and `/_admin`, with zero extra network hops and full support for Praeco's TLS/H3 termination, WAF, JWT/mTLS/RBAC, compression, L1/L2 caching, and `SIGHUP` hot-reload pipeline.

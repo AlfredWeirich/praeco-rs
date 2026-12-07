@@ -11,6 +11,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.5.0] - 2026-12-07
+
+Control-plane mTLS / PQC handshake observability under the dedicated `praeco::tls` tracing target.
+
+### Added
+* **Control-Plane TLS / PQC Handshake Logging (`Cargo.toml`, `src/lib.rs`):**
+  * Enabled `praeco-common`'s lightweight `tls-inspect` feature and emitted negotiated control-plane mTLS handshake parameters (`tls_version`, `cipher_suite`, `kx_group`, `pqc`, `alpn`, `handshake`, `sni`, `client_ip`) under `target: "praeco::tls"` (filterable independently via `RUST_LOG="info,praeco::tls=warn"` or `RUST_LOG="warn,praeco::tls=info"`).
+
+### Changed
+* Updated internal dependency to `praeco-common 0.7.0`.
+
+---
+
 ## [0.4.0] - 2026-11-22
 
 Fail-closed CRL defaults, SIGHUP reload without initial CRL, O(1) rate-limit overflow protection, same-certificate dead-peer takeover metrics, single-pass CRL reload, and data-plane admission optimizations.

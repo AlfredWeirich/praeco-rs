@@ -23,6 +23,18 @@ cargo run -p praeco-client --release -- --help
 
 Use it to securely test your gateway routes that are protected by zero-trust OID-based RBAC policies.
 
+### TLS / PQC Handshake Log Filtering (`praeco::tls`)
+
+Negotiated TLS and QUIC handshake logs (`tls_version`, `cipher_suite`, `kx_group`, `pqc`, `alpn`, `handshake`) are emitted under the dedicated tracing target `praeco::tls` and can be filtered independently via `RUST_LOG` (defaulting to `info` when `RUST_LOG` is unset):
+
+```bash
+# Mute TLS/QUIC handshake logs during high-concurrency load tests:
+RUST_LOG="info,praeco::tls=warn" cargo run -p praeco-client --release -- ...
+
+# Show only TLS/QUIC handshake negotiation logs:
+RUST_LOG="warn,praeco::tls=info" cargo run -p praeco-client --release -- ...
+```
+
 ## Example (CLI)
 
 Below is an example of issuing an HTTP/3 (QUIC) POST request with mutual TLS (mTLS) certificates attached:

@@ -470,6 +470,25 @@ async fn handle_control_connection_with_reload<S>(
         }
     };
 
+    if tracing::enabled!(target: "praeco::tls", tracing::Level::INFO) {
+        let (_, session) = tls_stream.get_ref();
+        let tls = common::TlsNegotiationSummary::from_common_state(session);
+        info!(
+            target: "praeco::tls",
+            role = "relay_control_plane",
+            transport = "tls",
+            client_ip = %client_addr,
+            sni = %session.server_name().unwrap_or("-"),
+            tls_version = %tls.protocol_version,
+            cipher_suite = %tls.cipher_suite,
+            kx_group = %tls.kx_group,
+            pqc = tls.is_pqc,
+            alpn = %tls.alpn,
+            handshake = %tls.handshake_kind,
+            "Control-plane mTLS handshake negotiated"
+        );
+    }
+
     // --- Extract Client Certificate SANs, Validity (notAfter), and Serial (P0.2 & R-05) ---
     let leaf_cert = tls_stream
         .get_ref()

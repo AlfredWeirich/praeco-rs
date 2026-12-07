@@ -435,6 +435,12 @@ pub struct ServerMetrics {
     /// L2 write attempts dropped due to open circuit, byte budget, or mailbox backpressure.
     #[cfg(feature = "cache-l2-dragonfly")]
     pub cache_l2_writes_dropped: std::sync::atomic::AtomicU64,
+    /// Completed inbound TLS handshakes negotiating a post-quantum or hybrid ML-KEM group.
+    pub tls_handshakes_pqc: std::sync::atomic::AtomicU64,
+    /// Completed inbound TLS handshakes negotiating a classical key-exchange group (or TLS 1.2 resumption without KX).
+    pub tls_handshakes_classical: std::sync::atomic::AtomicU64,
+    /// Completed inbound TLS handshakes using session resumption (`HandshakeKind::Resumed`).
+    pub tls_handshakes_resumed: std::sync::atomic::AtomicU64,
     /// Packed microsecond EMA state distinguishing uninitialized from 0 ms (`Q2-08`).
     ema_state: EmaState,
 }
@@ -592,6 +598,27 @@ impl ServerMetrics {
         Self::for_server(server_name)
             .cache_l2_writes_dropped
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Records an inbound `rustls` TLS handshake outcome (post-quantum/hybrid vs. classical
+    /// key exchange, plus session resumption) in this server's lock-free metrics.
+    #[inline]
+    pub fn record_tls_handshake(server_name: &str, is_pqc: bool, is_resumed: bool) {
+        let metrics = Self::for_server(server_name);
+        if is_pqc {
+            metrics
+                .tls_handshakes_pqc
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            metrics
+                .tls_handshakes_classical
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if is_resumed {
+            metrics
+                .tls_handshakes_resumed
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Records the HTTP status class and end-to-end latency for a completed response.

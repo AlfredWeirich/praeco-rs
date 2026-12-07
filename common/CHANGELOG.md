@@ -11,6 +11,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.7.0] - 2026-12-07
+
+Zero-copy TLS/PQC handshake inspection helpers (`tls-inspect` feature) and TLS-instrumented `HttpsConnector` logging on target `praeco::tls`.
+
+### Added
+* **Zero-Copy TLS / PQC Inspection (`Cargo.toml`, `src/lib.rs`):**
+  * Added the lightweight `tls-inspect` feature (`dep:rustls`, implied by `tls`) exposing `TlsNegotiationSummary<'a>`, `is_pqc_kx_group`, and `sanitize_alpn_bytes` for zero-copy inspection of negotiated TLS protocol version, cipher suite, key-exchange group (including `X25519MLKEM768` / PQC detection), sanitized ALPN, and handshake kind.
+
+### Changed (Breaking Type Change for `0.7.0`)
+* **TLS-Instrumented `client::HttpsConnector<T>` (`src/client.rs`):**
+  * Replaced the `pub use hyper_rustls::HttpsConnector` re-export with a `pub struct HttpsConnector<T>` wrapper implementing `tower::Service<hyper::Uri>` that emits a `tracing::info!` event on target `"praeco::tls"` once per newly established HTTPS connection (with a zero-cost `tracing::enabled!` fast path). Callers relying on `build_hyper_client` remain source-compatible, while callers expecting the concrete `hyper_rustls::HttpsConnector<T>` type require updating.
+
+---
+
 ## [0.6.0] - 2026-11-22
 
 CRL parsing & expiration module, stricter fail-closed JWT/PKI defaults, and shared XFF IP extraction.

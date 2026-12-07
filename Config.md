@@ -190,6 +190,19 @@ tokio_threads = 16
 
 - **Log Level Filtering:**
   Both `stdout` and file logging evaluate the `RUST_LOG` environment variable (e.g. `RUST_LOG=info,praeco_rs=debug`), defaulting to `"info"` if unset.
+- **TLS / PQC Handshake Log Filtering (`praeco::tls`):**
+  All negotiated TLS and QUIC handshake logs (`tls_version`, `cipher_suite`, `kx_group`, `pqc`, `alpn`, `handshake`) across `praeco-rs`, `praeco-relay-server`, `praeco-client`, and `praeco-common` are emitted under the dedicated tracing target **`praeco::tls`**. In high-load production environments, handshake logs can be silenced or isolated independently from all other logs via `RUST_LOG` (`./start_praeco.sh` and `./start_relay.sh` automatically include `praeco::tls=${LOG_LEVEL}`):
+
+```bash
+# Mute TLS/QUIC handshake logs under high load while keeping all other info logs:
+RUST_LOG="info,praeco::tls=warn" praeco-rs
+
+# Inspect only TLS/QUIC handshake negotiation logs (e.g. verify X25519MLKEM768 / pqc=true):
+RUST_LOG="warn,praeco::tls=info" praeco-rs
+```
+
+> [!NOTE]
+> Muting `praeco::tls` logs (e.g. `praeco::tls=warn`) activates the zero-cost `tracing::enabled!` fast path on the handshake hot path, while the lock-free `ServerMetrics` PQC/classical/resumed handshake counters in Admin `/status` and Prometheus `/metrics` continue counting unconditionally.
 
 ```toml
 # Enable rolling daily logs in the /var/log/praeco directory
@@ -552,6 +565,7 @@ Can be mounted in two ways:
 - **Per-Server Cache Outcomes:** `praeco_server_cache_requests_total{server,outcome="hit|miss|coalesced|bypass"}`
 - **Per-Server Responses & Latency:** `praeco_server_responses_total{status_class="2xx|3xx|4xx|5xx"}`, `praeco_server_last_response_ms`, `praeco_server_ema_response_ms`
 - **Per-Server PKI:** `praeco_server_cert_days_remaining`
+- **Per-Server TLS / PQC Handshakes:** `praeco_server_tls_handshakes_total{kx_type="pqc|classical"}`, `praeco_server_tls_handshakes_resumed_total` (also exposed in `/status` JSON under `summary.total_tls_handshakes_{pqc,classical,resumed}` and `servers[*].traffic_and_security.tls_handshakes_{pqc,classical,resumed}`)
 - **Per-Upstream:** `praeco_upstream_circuit_state`, `praeco_upstream_alive`, `praeco_upstream_active_connections`, `praeco_upstream_requests_total`, `praeco_upstream_failures_total`, `praeco_upstream_circuit_trips_total`, `praeco_upstream_ema_response_ms`, `praeco_upstream_consecutive_failures`
 
 > [!NOTE]

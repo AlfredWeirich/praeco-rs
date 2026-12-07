@@ -1,6 +1,6 @@
 [package]
 name = "praeco-client"
-version = "0.5.1"
+version = "0.6.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Concurrent HTTP/1.1, HTTP/2, and HTTP/3 (QUIC) mTLS load-testing and diagnostic CLI client for querying Zero-Trust Praeco API Gateways with custom CA verification and OpenTelemetry tracing"

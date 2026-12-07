@@ -1,10 +1,72 @@
 use hyper::body::Body;
-pub use hyper_rustls::HttpsConnector;
-use hyper_rustls::HttpsConnectorBuilder;
-use hyper_util::client::legacy::{Client, connect::HttpConnector};
+use hyper_rustls::{HttpsConnectorBuilder, MaybeHttpsStream};
+use hyper_util::client::legacy::{
+    Client,
+    connect::{Connection, HttpConnector},
+};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use rustls::ClientConfig;
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// TLS-instrumented [`hyper_rustls::HttpsConnector`] wrapper that emits a `tracing::info!`
+/// entry on target `"praeco::tls"` summarizing the negotiated TLS parameters (`tls_version`,
+/// `cipher_suite`, `kx_group`, `pqc`, `alpn`, `handshake`) once per newly established HTTPS
+/// connection.
+#[derive(Clone, Debug)]
+pub struct HttpsConnector<T> {
+    inner: hyper_rustls::HttpsConnector<T>,
+}
+
+impl<T> tower::Service<hyper::Uri> for HttpsConnector<T>
+where
+    T: tower::Service<hyper::Uri>,
+    T::Response: Connection + hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
+    T::Future: Send + 'static,
+    T::Error: Into<BoxError>,
+{
+    type Response = MaybeHttpsStream<T::Response>;
+    type Error = BoxError;
+    type Future =
+        Pin<Box<dyn Future<Output = Result<MaybeHttpsStream<T::Response>, BoxError>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, dst: hyper::Uri) -> Self::Future {
+        let log_dst = dst.clone();
+        let fut = self.inner.call(dst);
+        Box::pin(async move {
+            let stream = fut.await?;
+            if tracing::enabled!(target: "praeco::tls", tracing::Level::INFO)
+                && let MaybeHttpsStream::Https(ref tls_io) = stream
+            {
+                let (_, session) = tls_io.inner().get_ref();
+                let tls = crate::TlsNegotiationSummary::from_common_state(session);
+                let remote = log_dst.authority().map(|a| a.as_str()).unwrap_or("-");
+                tracing::info!(
+                    target: "praeco::tls",
+                    role = "client",
+                    transport = "tls",
+                    remote = %remote,
+                    tls_version = %tls.protocol_version,
+                    cipher_suite = %tls.cipher_suite,
+                    kx_group = %tls.kx_group,
+                    pqc = tls.is_pqc,
+                    alpn = %tls.alpn,
+                    handshake = %tls.handshake_kind,
+                    "TLS handshake negotiated"
+                );
+            }
+            Ok(stream)
+        })
+    }
+}
 
 /// Configuration options for the hyper connection pool and transport.
 #[derive(Debug, Clone)]
@@ -128,7 +190,9 @@ where
         builder.http2_adaptive_window(true);
     }
 
-    builder.build(https_connector)
+    builder.build(HttpsConnector {
+        inner: https_connector,
+    })
 }
 
 #[cfg(test)]

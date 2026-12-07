@@ -1,6 +1,6 @@
 [package]
 name = "praeco-common"
-version = "0.6.0"
+version = "0.7.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Shared TLS/mTLS root-store builders, Hyper HTTP/1.1+HTTP/2 client pools, EdDSA JWT verification, HAProxy PROXY Protocol v2 codecs, and IPv6/IPv4 canonicalization helpers for the Praeco workspace"
@@ -27,6 +27,8 @@ rustls-pki-types = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "net"] }
+tower = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 x509-parser = { workspace = true, optional = true }
 
@@ -38,9 +40,10 @@ time = { workspace = true, optional = true }
 [features]
 default = ["client", "crl", "jwt", "tls"]
 crl = ["dep:rustls-pki-types", "dep:x509-parser"]
-tls = ["dep:anyhow", "dep:rustls", "dep:webpki-roots"]
+tls-inspect = ["dep:rustls"]
+tls = ["dep:anyhow", "dep:webpki-roots", "tls-inspect"]
 jwt = ["dep:anyhow", "dep:jsonwebtoken", "dep:serde"]
-client = ["tls", "dep:hyper", "dep:hyper-rustls", "dep:hyper-util"]
+client = ["tls", "dep:hyper", "dep:hyper-rustls", "dep:hyper-util", "dep:tower", "dep:tracing"]
 test-pki = ["dep:rcgen", "dep:tempfile", "dep:time"]
 
 [dev-dependencies]

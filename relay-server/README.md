@@ -98,6 +98,15 @@ enable_proxy_protocol = true
 Analog zu Praeco unterstützt der Relay-Server sowohl asynchrones Datei-Logging als auch **OpenTelemetry**:
 - **Datei-Logging (`log_dir`):** Wird `log_dir` in `RelayConfig.toml` angegeben, schreibt der Relay-Server über `tracing_appender` täglich rotierende, nicht-blockierende Logs (`relay.YYYY-MM-DD.log`) ohne ANSI-Farbcodes parallel zur Standardausgabe. Durch die Entkopplung über einen separaten Worker-Thread kommt es zu keinem Log-Interleaving bei parallelen Verbindungen.
 - **OpenTelemetry:** Sind die OTLP-Parameter konfiguriert und `enable_opentelemetry = true` gesetzt, schickt der Relay-Server seine strukturierten Kontext-Logs (wie z.B. SNI, Client IPs) direkt in das zentrale Jaeger-Backend. Das ermöglicht ein nahtloses Tracing über die gesamte Netzwerk-Infrastruktur hinweg!
+- **TLS-/PQC-Handshake-Filterung (`praeco::tls`):** Ausgehandelte Control-Plane-mTLS-Handshakes (`tls_version`, `cipher_suite`, `kx_group`, `pqc`, `alpn`, `handshake`) werden unter dem eigenen Tracing-Target `praeco::tls` geloggt (`./start_relay.sh` setzt `praeco::tls=${LOG_LEVEL}` automatisch). Über `RUST_LOG` lassen sie sich im Hochlastbetrieb unabhängig vom übrigen Logging steuern:
+
+```bash
+# Nur TLS-Handshake-Logs stummschalten:
+RUST_LOG="info,praeco::tls=warn" cargo run -p praeco-relay-server -- RelayConfig.toml
+
+# Nur TLS-Handshake-Logs sehen:
+RUST_LOG="warn,praeco::tls=info" cargo run -p praeco-relay-server -- RelayConfig.toml
+```
 
 ## Ausführen
 

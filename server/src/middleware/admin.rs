@@ -175,6 +175,9 @@ pub struct AdminSummary {
     pub total_failover_retries: u64,
     pub total_blocked_requests: u64,
     pub total_responses_5xx: u64,
+    pub total_tls_handshakes_pqc: u64,
+    pub total_tls_handshakes_classical: u64,
+    pub total_tls_handshakes_resumed: u64,
     pub revoked_jwt_tokens: usize,
 }
 
@@ -200,6 +203,9 @@ pub struct AdminServerTrafficSecurity {
     pub responses_5xx: u64,
     pub last_response_ms: u64,
     pub ema_response_ms: u64,
+    pub tls_handshakes_pqc: u64,
+    pub tls_handshakes_classical: u64,
+    pub tls_handshakes_resumed: u64,
 }
 
 /// Per-server PKI, TLS leaf certificate & mTLS CRL expiration status (Package 3).
@@ -376,6 +382,9 @@ pub fn collect_admin_status(fallback_server: Option<&ServerConfig>) -> AdminStat
         let srv_resp_5xx = srv_metrics.responses_5xx.load(ord);
         let srv_last_ms = srv_metrics.last_response_ms.load(ord);
         let srv_ema_ms = srv_metrics.ema_response_ms.load(ord);
+        let srv_tls_pqc = srv_metrics.tls_handshakes_pqc.load(ord);
+        let srv_tls_classical = srv_metrics.tls_handshakes_classical.load(ord);
+        let srv_tls_resumed = srv_metrics.tls_handshakes_resumed.load(ord);
         let srv_cache_hits = srv_metrics.cache_hits.load(ord);
         let srv_cache_misses = srv_metrics.cache_misses.load(ord);
         let srv_cache_coalesced = srv_metrics.cache_coalesced.load(ord);
@@ -437,6 +446,9 @@ pub fn collect_admin_status(fallback_server: Option<&ServerConfig>) -> AdminStat
         summary.active_server_connections += srv_active_conns;
         summary.total_rejected_connections += srv_rej_global + srv_rej_ip;
         summary.total_responses_5xx += srv_resp_5xx;
+        summary.total_tls_handshakes_pqc += srv_tls_pqc;
+        summary.total_tls_handshakes_classical += srv_tls_classical;
+        summary.total_tls_handshakes_resumed += srv_tls_resumed;
         summary.total_blocked_requests += srv_blocked_ip
             + srv_blocked_insp
             + srv_blocked_path
@@ -467,6 +479,9 @@ pub fn collect_admin_status(fallback_server: Option<&ServerConfig>) -> AdminStat
             responses_5xx: srv_resp_5xx,
             last_response_ms: srv_last_ms,
             ema_response_ms: srv_ema_ms,
+            tls_handshakes_pqc: srv_tls_pqc,
+            tls_handshakes_classical: srv_tls_classical,
+            tls_handshakes_resumed: srv_tls_resumed,
         };
 
         // Package 3: PKI / Certificate & CRL expiration monitoring
@@ -738,6 +753,33 @@ pub fn format_prometheus_metrics(status: &AdminStatusResponse) -> String {
         out.push_str(&format!(
             "praeco_server_ema_response_ms{{server=\"{}\"}} {}\n",
             srv_name, srv.traffic_and_security.ema_response_ms
+        ));
+    }
+    out.push('\n');
+
+    out.push_str("# HELP praeco_server_tls_handshakes_total Completed inbound TLS handshakes per server by key-exchange class (pqc or classical).\n");
+    out.push_str("# TYPE praeco_server_tls_handshakes_total counter\n");
+    for srv in &status.servers {
+        let srv_name = escape_prometheus_label(&srv.name);
+        let ts = &srv.traffic_and_security;
+        out.push_str(&format!(
+            "praeco_server_tls_handshakes_total{{server=\"{}\",kx_type=\"pqc\"}} {}\n",
+            srv_name, ts.tls_handshakes_pqc
+        ));
+        out.push_str(&format!(
+            "praeco_server_tls_handshakes_total{{server=\"{}\",kx_type=\"classical\"}} {}\n",
+            srv_name, ts.tls_handshakes_classical
+        ));
+    }
+    out.push('\n');
+
+    out.push_str("# HELP praeco_server_tls_handshakes_resumed_total Completed inbound TLS handshakes using session resumption per server.\n");
+    out.push_str("# TYPE praeco_server_tls_handshakes_resumed_total counter\n");
+    for srv in &status.servers {
+        let srv_name = escape_prometheus_label(&srv.name);
+        out.push_str(&format!(
+            "praeco_server_tls_handshakes_resumed_total{{server=\"{}\"}} {}\n",
+            srv_name, srv.traffic_and_security.tls_handshakes_resumed
         ));
     }
     out.push('\n');
@@ -1718,6 +1760,50 @@ mod tests {
             r#"praeco_server_responses_total{server="test_gateway",status_class="5xx"}"#,
             r#"praeco_server_last_response_ms{server="test_gateway"}"#,
             r#"praeco_server_ema_response_ms{server="test_gateway"}"#,
+        ] {
+            assert!(text.contains(expected), "missing metric line: {expected}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_admin_reports_tls_pqc_handshake_metrics() {
+        let mut srv = build_mock_server_config();
+        let server_name = "tls_pqc_metrics_gateway";
+        srv.name = server_name.to_string();
+
+        // 2 full PQC + 1 resumed PQC = 3 PQC; 1 full classical + 1 resumed classical = 2 classical; 2 resumed total.
+        crate::configuration::ServerMetrics::record_tls_handshake(server_name, true, false);
+        crate::configuration::ServerMetrics::record_tls_handshake(server_name, true, false);
+        crate::configuration::ServerMetrics::record_tls_handshake(server_name, true, true);
+        crate::configuration::ServerMetrics::record_tls_handshake(server_name, false, false);
+        crate::configuration::ServerMetrics::record_tls_handshake(server_name, false, true);
+
+        let headers = HeaderMap::new();
+        let status_uri: Uri = "http://127.0.0.1:9090/status".parse().unwrap();
+        let status_resp = handle_admin_request(&status_uri, &Method::GET, &headers, Some(&srv));
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_bytes = status_resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
+
+        assert_eq!(json["summary"]["total_tls_handshakes_pqc"], 3);
+        assert_eq!(json["summary"]["total_tls_handshakes_classical"], 2);
+        assert_eq!(json["summary"]["total_tls_handshakes_resumed"], 2);
+
+        let ts = &json["servers"][0]["traffic_and_security"];
+        assert_eq!(ts["tls_handshakes_pqc"], 3);
+        assert_eq!(ts["tls_handshakes_classical"], 2);
+        assert_eq!(ts["tls_handshakes_resumed"], 2);
+
+        let metrics_uri: Uri = "http://127.0.0.1:9090/metrics".parse().unwrap();
+        let metrics_resp = handle_admin_request(&metrics_uri, &Method::GET, &headers, Some(&srv));
+        assert_eq!(metrics_resp.status(), StatusCode::OK);
+        let metrics_bytes = metrics_resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(metrics_bytes.to_vec()).unwrap();
+
+        for expected in [
+            r#"praeco_server_tls_handshakes_total{server="tls_pqc_metrics_gateway",kx_type="pqc"} 3"#,
+            r#"praeco_server_tls_handshakes_total{server="tls_pqc_metrics_gateway",kx_type="classical"} 2"#,
+            r#"praeco_server_tls_handshakes_resumed_total{server="tls_pqc_metrics_gateway"} 2"#,
         ] {
             assert!(text.contains(expected), "missing metric line: {expected}");
         }

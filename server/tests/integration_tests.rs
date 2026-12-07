@@ -650,6 +650,17 @@ async fn test_tls_http2_multiplexing_and_arcswap_hot_reload() {
     let health_json: serde_json::Value = serde_json::from_slice(&health_body).unwrap();
     assert_eq!(health_json["status"], "ok");
     token2.cancel();
+
+    // Both inbound TLS handshakes negotiate hybrid PQC (X25519MLKEM768) by default
+    // and must increment the lock-free ServerMetrics PQC handshake counter.
+    let tls_metrics = praeco_rs::configuration::ServerMetrics::for_server(static_name);
+    assert!(
+        tls_metrics
+            .tls_handshakes_pqc
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= 2,
+        "expected >= 2 PQC TLS handshakes recorded for {static_name}"
+    );
 }
 
 /// 5. Yamux Tunnel & PROXY Protocol v2 Integration Test (`run_tunnel_over_stream`).

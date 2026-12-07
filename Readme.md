@@ -58,9 +58,9 @@ With a local Dragonfly container (`./start_dragonfly.sh start && DURATION=3s ./b
 * **Zero-Allocation `IpFilterLayer` & RFC 3986 `PathSanitizerLayer`**: Pre-compiled IPv4/IPv6 CIDR allowlists/blocklists (`deny`-before-`allow`, `PROXY v2` aware) plus mandatory URI canonicalization and path-traversal rejection.
 * **3-State Circuit Breaker, Outlier Detection & Bounded Retry Buffering**: Lock-free `Closed` → `Open` → `HalfOpen` (single-probe) circuit breaking across both single-node and multi-node routes with passive `502`/`503`/`504` & gRPC `UNAVAILABLE` outlier detection, connect-only retry discipline for non-idempotent gRPC calls, and configurable `max_retry_buffer_bytes` (default 64 KiB).
 * **Built-in Admin & Telemetry Service (`Admin`)**: Dedicated `service = "Admin"` listener or router-mounted `backend_type = "admin"` exposing `/healthz` (`/health`), `/status`, `/upstreams`, and Prometheus `/metrics` (with strict label escaping against exposition format injection) with strict `404` routing, per-layer security block counters, circuit-breaker telemetry, clean local route reporting (`web`, `static_files`, `redirect`, `mock`), response latency EMA, and X.509 certificate / CRL expiration monitoring. Unauthenticated standalone `Admin` listeners are enforced loopback-only and read-only (`POST ?action=...` returns `403`), `backend_type = "admin"` requires authentication or explicit RBAC, and `POST` control actions enforce fail-closed `Sec-Fetch-Site` and `Origin` anti-CSRF checks plus `admin::audit` logging.
-* **Embeddable Library Crate & `cli` Feature Gate**: Decoupled listener/lifecycle orchestration (`praeco_rs::runner`) and stream-generic Tower stack assembly (`praeco_rs::stack`) from the CLI binary (`src/server.rs`). External Rust applications can depend on `praeco-rs = { version = "0.9.0-rc.1", default-features = false }` without pulling in `mimalloc`, `tracing-subscriber`, or OTLP exporters, and run full gateway pipelines over TCP, QUIC, Yamux tunnels, or in-memory `tokio::io::duplex` streams.
+* **Embeddable Library Crate & `cli` Feature Gate**: Decoupled listener/lifecycle orchestration (`praeco_rs::runner`) and stream-generic Tower stack assembly (`praeco_rs::stack`) from the CLI binary (`src/server.rs`). External Rust applications can depend on `praeco-rs = { version = "0.9.0-rc.2", default-features = false }` without pulling in `mimalloc`, `tracing-subscriber`, or OTLP exporters, and run full gateway pipelines over TCP, QUIC, Yamux tunnels, or in-memory `tokio::io::duplex` streams.
 
-> **Full Changelogs:** See [`server/CHANGELOG.md`](server/CHANGELOG.md) (`praeco-rs`), [`common/CHANGELOG.md`](common/CHANGELOG.md) (`praeco-common`), and [`relay-server/CHANGELOG.md`](relay-server/CHANGELOG.md) (`praeco-relay-server`).
+> **Full Changelogs:** See [`server/CHANGELOG.md`](server/CHANGELOG.md) (`praeco-rs`), [`common/CHANGELOG.md`](common/CHANGELOG.md) (`praeco-common`), [`relay-server/CHANGELOG.md`](relay-server/CHANGELOG.md) (`praeco-relay-server`), and [`client/CHANGELOG.md`](client/CHANGELOG.md) (`praeco-client`).
 
 ---
 
@@ -129,6 +129,12 @@ Today any valid client certificate may request any audience listed in `[Server.I
 ### 2. Configurable Stdout Logging Toggle (`log_stdout`)
 Currently, `stdout_layer` is always attached to the `tracing_subscriber::Registry` even when `log_dir` is configured (in both `praeco-rs` and `praeco-relay-server`). Planned enhancement: add an optional global `log_stdout = true` setting so file-only deployments can disable ANSI terminal formatting and stdout I/O completely when `log_dir` is set.
 
+### 3. Post-Quantum Cryptography (PQC) Roadmap
+Hybrid post-quantum key exchange (**`X25519MLKEM768`**) is already active by default across `praeco-rs`, `praeco-client`, and `praeco-relay-server` via `rustls` (`aws-lc-rs`, `prefer-post-quantum`), protecting against *Harvest Now, Decrypt Later* while remaining interoperable with modern browsers, `curl`/OpenSSL, and gRPC clients. Negotiated TLS parameters are logged under the dedicated tracing target `praeco::tls` and aggregated per server in `ServerMetrics` / Admin `/status` & `/metrics`. Remaining roadmap items:
+- **Internal Control-Plane `ML-DSA` Certificates (`praeco-rs` ↔ `praeco-relay-server`):** Because both endpoints on the internal mTLS tunnel (`relay_ca`, port `7001`) are fully controlled by `rustls` + `aws-lc-rs` (which already support PKCS#8 `ML-DSA-44`/`65`/`87` keys and `rustls-webpki` verification), this link is the planned first target for pure PQC X.509 certificates (`ML-DSA-65`/`87`), while public-facing server certificates remain classical (ECDSA/RSA) until public CA and browser support matures.
+- **QUIC / HTTP/3 (`quinn`) Handshake Observability:** Expose the negotiated `kx_group` and `cipher_suite` in QUIC/HTTP/3 `praeco::tls` logs and `ServerMetrics` once upstream `quinn` adds them to its public `HandshakeData` struct (avoiding private `__`-prefixed crate features or custom `quinn::crypto::Session` forks).
+- **Optional Declarative KX-Group Policy (`Config.toml`):** If compliance profiles (e.g. CNSA 2.0 / BSI) require enforcing additional groups (`SECP256R1MLKEM768`, `MLKEM768`, `MLKEM1024`) or strict PQC-only policies, add opt-in `tls_kx_groups` / `[Server.server_certs].kx_groups` configuration on top of `rustls`'s `CryptoProvider`.
+
 ---
 
 ## Usage / Quick Start
@@ -193,6 +199,17 @@ If you cloned the repository and want to run it directly from the source code:
 cargo run -p praeco-rs --release
 # OR using the provided start script:
 ./start_praeco.sh
+```
+
+**TLS / PQC Handshake Logging (`praeco::tls`):**
+All negotiated TLS and QUIC handshake logs (`tls_version`, `cipher_suite`, `kx_group`, `pqc`, `alpn`, `handshake`) across `praeco-rs`, `praeco-relay-server`, and `praeco-client` use the dedicated tracing target `praeco::tls` (automatically wired into `./start_praeco.sh` and `./start_relay.sh`). This lets you silence or isolate handshake logs independently via `RUST_LOG` — while lock-free Admin `/status` and Prometheus `/metrics` PQC handshake counters keep recording unconditionally:
+
+```bash
+# Silence TLS/QUIC handshake logs in high-load production while keeping normal info logs:
+RUST_LOG="info,praeco::tls=warn" praeco-rs
+
+# Show only TLS/QUIC handshake negotiation logs (e.g. to verify X25519MLKEM768 / pqc=true):
+RUST_LOG="warn,praeco::tls=info" praeco-rs
 ```
 
 By default, it will look for `Config.toml` in the current working directory. You can instantly reload configuration changes at runtime without dropping connections by sending a `SIGHUP` signal to the process (or shut down gracefully via `Ctrl-C` / `SIGTERM`). Reloads are crash-safe: unknown config keys are rejected fail-fast (`#[serde(deny_unknown_fields)]`), and the new configuration, middleware constraints, and TLS certificates are fully validated in an isolated dry-run before activating, keeping the existing configuration intact if errors are found.

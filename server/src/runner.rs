@@ -1647,11 +1647,31 @@ async fn handle_h3_connection(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let connection = connecting.await?;
     let peer_addr = connection.remote_address();
-    let negotiated_sni: Option<Arc<str>> = connection.handshake_data().and_then(|hd| {
-        hd.downcast_ref::<quinn::crypto::rustls::HandshakeData>()
-            .and_then(|d| d.server_name.as_deref())
-            .map(Arc::<str>::from)
-    });
+    let handshake_data = connection
+        .handshake_data()
+        .and_then(|hd| hd.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
+    let negotiated_sni: Option<Arc<str>> = handshake_data
+        .as_ref()
+        .and_then(|d| d.server_name.as_deref())
+        .map(Arc::<str>::from);
+    if tracing::enabled!(target: "praeco::tls", tracing::Level::INFO) {
+        let negotiated_alpn = handshake_data
+            .as_ref()
+            .and_then(|d| d.protocol.as_deref())
+            .map(common::sanitize_alpn_bytes)
+            .unwrap_or(std::borrow::Cow::Borrowed("none"));
+        info!(
+            target: "praeco::tls",
+            server = %server_name,
+            role = "server",
+            transport = "quic",
+            peer = %peer_addr,
+            sni = %negotiated_sni.as_deref().unwrap_or("-"),
+            tls_version = "TLSv1_3",
+            alpn = %negotiated_alpn,
+            "QUIC/TLS handshake negotiated"
+        );
+    }
 
     let client_meta = {
         let peer_identity = connection.peer_identity();
@@ -1972,6 +1992,25 @@ async fn run_tunnel_with_dynamic_state(
             )));
         }
     };
+    if tracing::enabled!(target: "praeco::tls", tracing::Level::INFO) {
+        let (_, session) = tls_stream.get_ref();
+        let tls = common::TlsNegotiationSummary::from_common_state(session);
+        info!(
+            target: "praeco::tls",
+            server = %server_name,
+            role = "tunnel_client",
+            transport = "tls",
+            relay = %format_args!("{relay_host}:{relay_port}"),
+            sni = %tunnel.sni_domain,
+            tls_version = %tls.protocol_version,
+            cipher_suite = %tls.cipher_suite,
+            kx_group = %tls.kx_group,
+            pqc = tls.is_pqc,
+            alpn = %tls.alpn,
+            handshake = %tls.handshake_kind,
+            "Relay control-plane mTLS handshake negotiated"
+        );
+    }
 
     crate::stack::run_tunnel_over_stream_dynamic(
         tls_stream,

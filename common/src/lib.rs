@@ -509,6 +509,168 @@ pub fn build_root_store_with_webpki(ca_path: &Option<String>) -> Result<RootCert
     }
     Ok(root_store)
 }
+
+/// Sanitizes raw ALPN protocol bytes for structured logging, returning a zero-copy
+/// borrow on printable ASCII tokens (e.g. `"h2"`, `"http/1.1"`, `"h3"`) and escaping
+/// control or non-UTF-8 bytes to prevent log injection.
+#[cfg(feature = "tls-inspect")]
+pub fn sanitize_alpn_bytes(raw: &[u8]) -> std::borrow::Cow<'_, str> {
+    if raw.is_empty() {
+        return std::borrow::Cow::Borrowed("none");
+    }
+    if let Ok(s) = std::str::from_utf8(raw)
+        && !s.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw {
+        match b {
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x20..=0x7e => out.push(b as char),
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "\\x{b:02x}");
+            }
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Zero-copy summary of cryptographic parameters negotiated during a `rustls` TLS handshake.
+#[cfg(feature = "tls-inspect")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsNegotiationSummary<'a> {
+    /// Negotiated TLS protocol version (e.g. `"TLSv1_3"` or `"TLSv1_2"`).
+    pub protocol_version: std::borrow::Cow<'static, str>,
+    /// Negotiated cipher suite (e.g. `"TLS13_AES_256_GCM_SHA384"`).
+    pub cipher_suite: std::borrow::Cow<'static, str>,
+    /// Negotiated key-exchange group (e.g. `"X25519MLKEM768"` or `"X25519"`).
+    pub kx_group: std::borrow::Cow<'static, str>,
+    /// Negotiated ALPN protocol, or `"none"` when no ALPN was negotiated.
+    pub alpn: std::borrow::Cow<'a, str>,
+    /// Handshake kind (`"Full"`, `"Resumed"`, `"FullWithHelloRetryRequest"`, or `"unknown"`).
+    pub handshake_kind: &'static str,
+    /// Whether the negotiated key-exchange group uses post-quantum / hybrid ML-KEM.
+    pub is_pqc: bool,
+}
+
+/// Returns `true` if `group` is a post-quantum or hybrid ML-KEM key-exchange group.
+#[cfg(feature = "tls-inspect")]
+pub fn is_pqc_kx_group(group: rustls::NamedGroup) -> bool {
+    matches!(
+        group,
+        rustls::NamedGroup::MLKEM512
+            | rustls::NamedGroup::MLKEM768
+            | rustls::NamedGroup::MLKEM1024
+            | rustls::NamedGroup::secp256r1MLKEM768
+            | rustls::NamedGroup::X25519MLKEM768
+    )
+}
+
+#[cfg(feature = "tls-inspect")]
+fn protocol_version_label(version: rustls::ProtocolVersion) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
+    match version {
+        rustls::ProtocolVersion::TLSv1_3 => Cow::Borrowed("TLSv1_3"),
+        rustls::ProtocolVersion::TLSv1_2 => Cow::Borrowed("TLSv1_2"),
+        other => Cow::Owned(format!("{other:?}")),
+    }
+}
+
+#[cfg(feature = "tls-inspect")]
+fn cipher_suite_label(suite: rustls::CipherSuite) -> std::borrow::Cow<'static, str> {
+    use rustls::CipherSuite as CS;
+    use std::borrow::Cow;
+    match suite {
+        CS::TLS13_AES_256_GCM_SHA384 => Cow::Borrowed("TLS13_AES_256_GCM_SHA384"),
+        CS::TLS13_AES_128_GCM_SHA256 => Cow::Borrowed("TLS13_AES_128_GCM_SHA256"),
+        CS::TLS13_CHACHA20_POLY1305_SHA256 => Cow::Borrowed("TLS13_CHACHA20_POLY1305_SHA256"),
+        CS::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 => {
+            Cow::Borrowed("TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384")
+        }
+        CS::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 => {
+            Cow::Borrowed("TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256")
+        }
+        CS::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 => {
+            Cow::Borrowed("TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256")
+        }
+        CS::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 => {
+            Cow::Borrowed("TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384")
+        }
+        CS::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 => {
+            Cow::Borrowed("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256")
+        }
+        CS::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 => {
+            Cow::Borrowed("TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256")
+        }
+        other => Cow::Owned(format!("{other:?}")),
+    }
+}
+
+#[cfg(feature = "tls-inspect")]
+fn named_group_label(group: rustls::NamedGroup) -> std::borrow::Cow<'static, str> {
+    use rustls::NamedGroup as NG;
+    use std::borrow::Cow;
+    match group {
+        NG::X25519MLKEM768 => Cow::Borrowed("X25519MLKEM768"),
+        NG::secp256r1MLKEM768 => Cow::Borrowed("secp256r1MLKEM768"),
+        NG::MLKEM512 => Cow::Borrowed("MLKEM512"),
+        NG::MLKEM768 => Cow::Borrowed("MLKEM768"),
+        NG::MLKEM1024 => Cow::Borrowed("MLKEM1024"),
+        NG::X25519 => Cow::Borrowed("X25519"),
+        NG::secp256r1 => Cow::Borrowed("secp256r1"),
+        NG::secp384r1 => Cow::Borrowed("secp384r1"),
+        NG::secp521r1 => Cow::Borrowed("secp521r1"),
+        other => Cow::Owned(format!("{other:?}")),
+    }
+}
+
+#[cfg(feature = "tls-inspect")]
+impl<'a> TlsNegotiationSummary<'a> {
+    /// Extracts the negotiated TLS parameters from a `rustls` [`CommonState`](rustls::CommonState)
+    /// without heap allocations on standard TLS 1.2 / 1.3 cipher suites, groups, and ALPNs.
+    pub fn from_common_state(state: &'a rustls::CommonState) -> Self {
+        use std::borrow::Cow;
+
+        let protocol_version = state
+            .protocol_version()
+            .map(protocol_version_label)
+            .unwrap_or(Cow::Borrowed("unknown"));
+        let cipher_suite = state
+            .negotiated_cipher_suite()
+            .map(|cs| cipher_suite_label(cs.suite()))
+            .unwrap_or(Cow::Borrowed("unknown"));
+        let (kx_group, is_pqc) = match state.negotiated_key_exchange_group() {
+            Some(kx) => {
+                let name = kx.name();
+                (named_group_label(name), is_pqc_kx_group(name))
+            }
+            None => (Cow::Borrowed("none"), false),
+        };
+        let alpn = state
+            .alpn_protocol()
+            .map(sanitize_alpn_bytes)
+            .unwrap_or(Cow::Borrowed("none"));
+        let handshake_kind = match state.handshake_kind() {
+            Some(rustls::HandshakeKind::Full) => "Full",
+            Some(rustls::HandshakeKind::FullWithHelloRetryRequest) => "FullWithHelloRetryRequest",
+            Some(rustls::HandshakeKind::Resumed) => "Resumed",
+            None => "unknown",
+        };
+
+        Self {
+            protocol_version,
+            cipher_suite,
+            kx_group,
+            alpn,
+            handshake_kind,
+            is_pqc,
+        }
+    }
+}
 /// Canonicalizes a client IP address for rate-limiting and connection-tracking:
 /// - IPv4 addresses remain unchanged.
 /// - IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are unwrapped to their IPv4 address.
@@ -905,5 +1067,84 @@ mod tests {
         // Unspecified or invalid entries are rejected
         assert_eq!(client_ip_from_xff("1.2.3.4, 0.0.0.0", 1), None);
         assert_eq!(client_ip_from_xff("1.2.3.4, garbage", 1), None);
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn test_tls_negotiation_summary_reports_pqc_kx_group() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use rustls::pki_types::ServerName;
+        use std::sync::Arc;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let pki = crate::test_pki::TestPki::new();
+
+        let srv_certs = load_certs(
+            &pki.praeco_public_pem.to_string_lossy(),
+            "tls_summary_test",
+        )?;
+        let srv_key = load_single_key(
+            &pki.praeco_public_key.to_string_lossy(),
+            "tls_summary_test",
+        )?;
+        let mut srv_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(srv_certs, srv_key)?;
+        srv_cfg.alpn_protocols = vec![b"h2".to_vec()];
+
+        let root_store =
+            build_root_store(&Some(pki.public_ca_pem.to_string_lossy().to_string()))?;
+        let mut cli_cfg = build_tls_client_config(root_store, None, None)?;
+        cli_cfg.alpn_protocols = vec![b"h2".to_vec()];
+
+        let mut server = rustls::ServerConnection::new(Arc::new(srv_cfg))?;
+        let mut client = rustls::ClientConnection::new(
+            Arc::new(cli_cfg),
+            ServerName::try_from("localhost".to_string())?,
+        )?;
+
+        let mut buf = Vec::new();
+        while client.is_handshaking() || server.is_handshaking() {
+            buf.clear();
+            let _ = client.write_tls(&mut buf)?;
+            if !buf.is_empty() {
+                let mut cursor = std::io::Cursor::new(&buf);
+                server.read_tls(&mut cursor)?;
+                server.process_new_packets()?;
+            }
+            buf.clear();
+            let _ = server.write_tls(&mut buf)?;
+            if !buf.is_empty() {
+                let mut cursor = std::io::Cursor::new(&buf);
+                client.read_tls(&mut cursor)?;
+                client.process_new_packets()?;
+            }
+        }
+
+        let srv_summary = TlsNegotiationSummary::from_common_state(&server);
+        let cli_summary = TlsNegotiationSummary::from_common_state(&client);
+
+        assert_eq!(srv_summary.protocol_version, "TLSv1_3");
+        assert_eq!(srv_summary.kx_group, "X25519MLKEM768");
+        assert!(srv_summary.is_pqc);
+        assert_eq!(srv_summary.alpn, "h2");
+        assert_eq!(srv_summary.handshake_kind, "Full");
+        assert_eq!(srv_summary, cli_summary);
+        assert!(matches!(
+            srv_summary.protocol_version,
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            srv_summary.cipher_suite,
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            srv_summary.kx_group,
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(srv_summary.alpn, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(sanitize_alpn_bytes(b"h2"), "h2");
+        assert_eq!(sanitize_alpn_bytes(b"h2\r\ninject"), "h2\\r\\ninject");
+        Ok(())
     }
 }

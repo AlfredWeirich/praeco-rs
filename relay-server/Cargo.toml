@@ -1,6 +1,6 @@
 [package]
 name = "praeco-relay-server"
-version = "0.4.0"
+version = "0.5.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Zero-Trust Layer-4 SNI Relay and Reverse Tunnel Server featuring mTLS SAN authentication, Yamux stream multiplexing, live CRL & certificate expiry enforcement, connection/rate limits, E2EE TLS passthrough, and PROXY Protocol v2"
@@ -17,7 +17,7 @@ workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-common = { workspace = true, default-features = false, features = ["crl"] }
+common = { workspace = true, default-features = false, features = ["crl", "tls-inspect"] }
 dashmap = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-otlp = { workspace = true }

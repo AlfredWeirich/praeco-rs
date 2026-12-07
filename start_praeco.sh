@@ -101,7 +101,7 @@ if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
 fi
 
 LOG_LEVEL_UPPER=$(echo "$LOG_LEVEL" | tr '[:lower:]' '[:upper:]')
-export RUST_LOG="warn,praeco_rs=${LOG_LEVEL},praeco_rs::middleware::logger=${LOG_LEVEL_UPPER}"
+export RUST_LOG="warn,praeco_rs=${LOG_LEVEL},praeco_rs::middleware::logger=${LOG_LEVEL_UPPER},praeco::tls=${LOG_LEVEL}"
 export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native}"
 
 echo "🚀 Starte Praeco Gateway (Modus: ${BUILD_MODE}, Log-Level: ${LOG_LEVEL})..."

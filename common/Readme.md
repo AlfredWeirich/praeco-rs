@@ -22,20 +22,21 @@ This crate is primarily intended to be consumed by other `praeco-*` crates (like
 - **`proxy_protocol`, `canonical_client_ip` & `client_ip_from_xff`** are always available (even with `default-features = false`).
 - **`crl`**: `crl::{CrlValidationError, check_crl_not_expired, extract_revoked_serials_from_crls}`.
 - **`tls`**: `load_certs`, `load_single_key`, `build_root_store`, `build_tls_client_config`.
+- **`tls-inspect`**: Zero-copy `TlsNegotiationSummary`, `is_pqc_kx_group`, and `sanitize_alpn_bytes` for inspecting negotiated `rustls` TLS/PQC parameters without pulling in client or `webpki-roots` dependencies.
 - **`jwt`**: `Claims`, `JwtVerifyOptions`, `MAX_JWT_TOKEN_LEN`, `DEFAULT_MAX_JWT_LIFETIME_SECS`, `load_decoding_keys`, `load_encoding_key`, `verify_jwt`, `verify_jwt_with_options`, `sign_jwt`, `sign_jwt_with_kid`.
 - **`client`** *(implies `tls`)*: `client::{ClientPoolConfig, HttpsConnector, build_hyper_client}`.
 - **`test-pki`**: Ephemeral runtime `TestPki` via `rcgen` for self-contained tests.
 
 ```toml
 [dependencies]
-praeco-common = "0.6.0"
+praeco-common = "0.7.0"
 
 # Minimal usage (e.g., Layer-4 relay needing only `proxy_protocol` + `canonical_client_ip`):
-# praeco-common = { version = "0.6.0", default-features = false }
+# praeco-common = { version = "0.7.0", default-features = false }
 
 # For self-contained integration tests using ephemeral `TestPki`:
 # [dev-dependencies]
-# praeco-common = { version = "0.6.0", features = ["test-pki"] }
+# praeco-common = { version = "0.7.0", features = ["test-pki"] }
 ```
 
 ## Example (Rust)
