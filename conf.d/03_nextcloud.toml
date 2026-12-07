@@ -32,14 +32,18 @@
     [Server.Layers.ConcurrencyLimit]
     max_concurrent_requests = 1024
 
+    [Server.Layers.SecurityHeaders]
+    # Nextclouds eigene Nonce-CSP & X-Frame-Options: SAMEORIGIN erhalten,
+    # fehlende Security-Header (und Praeco-Fehlerseiten) trotzdem absichern:
+    preserve_upstream = true
+
     [Server.ReverseRoutes."/"]
-    # Intern per HTTPS an Nextcloud (192.168.178.14), dessen bestehendes Zertifikat
-    # aktuell auf www.aweirich.eu läuft -> dazu auf 192.168.178.10 in /etc/hosts:
-    # 192.168.178.14 www.aweirich.eu
     upstreams = ["https://www.aweirich.eu:443"]
     backend_type = "rest"
-    strip_cookies = false          # PFLICHT für Browser-Login
-    forward_authorization = true   # PFLICHT für WebDAV / CalDAV / CardDAV / Sync-Apps
+    strip_cookies = false
+    # filtert das Wurzelwerk-Admin-JWT vor Nextcloud heraus
+    strip_cookie_names = ["admin-jwt"]   
+    forward_authorization = true
     retry_put_delete = false
     max_retries = 0
 
@@ -47,5 +51,5 @@
     protocol = "https"
     authentication = "None"
     connect_timeout_seconds = 10
-    request_timeout_seconds = 300
+    request_timeout_seconds = 300  # 5 Min für große Uploads/Downloads
     idle_timeout_seconds = 90

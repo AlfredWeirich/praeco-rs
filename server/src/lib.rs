@@ -872,6 +872,8 @@ impl ConnectionHandler {
         self,
         mut req: Request<SrvBody>,
     ) -> Result<Response<ServiceRespBody>, SrvError> {
+        let is_head_request = req.method() == hyper::Method::HEAD;
+
         // 0. RFC 9113 §8.3.1 / §9.1.2 & RFC 9114 §4.3.1: enforce SNI-to-authority binding
         // before entering the middleware pipeline so coalesced connections open a dedicated
         // TLS connection with the matching SNI instead of hitting another server's 403 rules.
@@ -889,7 +891,12 @@ impl ConnectionHandler {
                         host_header = ?req.headers().get(hyper::header::HOST),
                         "421 Misdirected Request: request target host does not match negotiated TLS SNI"
                     );
-                    return Ok(build_misdirected_request_response());
+                    let resp = build_misdirected_request_response();
+                    return Ok(if is_head_request {
+                        strip_body_for_head(resp)
+                    } else {
+                        resp
+                    });
                 }
             }
         }
@@ -978,8 +985,34 @@ impl ConnectionHandler {
                 .or_insert(CACHE_CTL_VALUE);
         }
 
+        if is_head_request {
+            resp = strip_body_for_head(resp);
+        }
+
         Ok(resp)
     }
+}
+
+/// Replaces the response body with an [`Empty`](http_body_util::Empty) stream for `HEAD`
+/// requests (RFC 9110 §9.3.2 / RFC 9113 §8.1), preserving an explicit or exact-hinted
+/// `Content-Length` header while ensuring no HTTP/2 or HTTP/3 `DATA` frames are emitted.
+fn strip_body_for_head(resp: Response<ServiceRespBody>) -> Response<ServiceRespBody> {
+    use http_body::Body as _;
+    let exact_len = resp.body().size_hint().exact();
+    let (mut parts, _body) = resp.into_parts();
+    if let Some(len) = exact_len
+        && len > 0
+        && !parts.headers.contains_key(hyper::header::CONTENT_LENGTH)
+    {
+        parts.headers.insert(
+            hyper::header::CONTENT_LENGTH,
+            hyper::header::HeaderValue::from(len),
+        );
+    }
+    let empty_body: ServiceRespBody = http_body_util::Empty::<Bytes>::new()
+        .map_err(SrvError::from)
+        .boxed();
+    Response::from_parts(parts, empty_body)
 }
 
 /// Normalizes a hostname or SNI value by trimming surrounding ASCII whitespace
@@ -1653,5 +1686,48 @@ mod tests {
             .unwrap();
         let plain_resp = plain_handler.handle(plain_req).await.unwrap();
         assert_eq!(plain_resp.status(), hyper::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_head_request_strips_body_while_preserving_content_length() {
+        let error_svc = tower::service_fn(|_req: Request<SrvBody>| async move {
+            let body: ServiceRespBody = Full::new(Bytes::from_static(b"Bad Gateway"))
+                .map_err(SrvError::from)
+                .boxed();
+            let mut resp = Response::new(body);
+            *resp.status_mut() = hyper::StatusCode::BAD_GATEWAY;
+            Ok::<_, SrvError>(resp)
+        })
+        .boxed_clone_sync();
+
+        let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let handler = ConnectionHandler::new(
+            error_svc,
+            peer,
+            vec![],
+            None,
+            None,
+            Arc::new(HashMap::new()),
+        );
+
+        let head_req = Request::builder()
+            .method(hyper::Method::HEAD)
+            .uri("/")
+            .body(Full::new(Bytes::new()).map_err(SrvError::from).boxed())
+            .unwrap();
+        let resp = handler.handle(head_req).await.unwrap();
+        assert_eq!(resp.status(), hyper::StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            resp.headers()
+                .get(hyper::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("11")
+        );
+        assert!(
+            http_body::Body::is_end_stream(resp.body()),
+            "HEAD response body must signal end-of-stream immediately without DATA frames"
+        );
+        let collected = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(collected.is_empty());
     }
 }

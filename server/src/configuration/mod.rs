@@ -1726,12 +1726,22 @@ pub struct CorsConfig {
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct SecurityHeadersConfig {
+    #[serde(default = "default_content_security_policy")]
     pub content_security_policy: String,
+    #[serde(default = "default_strict_transport_security")]
     pub strict_transport_security: String,
+    #[serde(default = "default_x_content_type_options")]
     pub x_content_type_options: String,
+    #[serde(default = "default_x_frame_options")]
     pub x_frame_options: String,
     #[serde(default = "default_referrer_policy")]
     pub referrer_policy: String,
+    /// When `true`, security headers already supplied by the upstream response (such as dynamic
+    /// per-request nonce `Content-Security-Policy` or `X-Frame-Options: SAMEORIGIN` from full web
+    /// applications) are preserved, while any missing headers — and all gateway-generated error
+    /// responses — still receive Praeco's configured defaults. Defaults to `false`.
+    #[serde(default)]
+    pub preserve_upstream: bool,
 }
 
 /// Configuration for the IP allowlist / blocklist (`IpFilter`) middleware layer.
@@ -2702,6 +2712,22 @@ impl CompiledCacheConfig {
     }
 }
 
+fn default_content_security_policy() -> String {
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:".to_string()
+}
+
+fn default_strict_transport_security() -> String {
+    "max-age=63072000; includeSubDomains; preload".to_string()
+}
+
+fn default_x_content_type_options() -> String {
+    "nosniff".to_string()
+}
+
+fn default_x_frame_options() -> String {
+    "DENY".to_string()
+}
+
 fn default_referrer_policy() -> String {
     "strict-origin-when-cross-origin".to_string()
 }
@@ -2709,11 +2735,12 @@ fn default_referrer_policy() -> String {
 impl Default for SecurityHeadersConfig {
     fn default() -> Self {
         Self {
-            content_security_policy: "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:".to_string(),
-            strict_transport_security: "max-age=63072000; includeSubDomains; preload".to_string(),
-            x_content_type_options: "nosniff".to_string(),
-            x_frame_options: "DENY".to_string(),
+            content_security_policy: default_content_security_policy(),
+            strict_transport_security: default_strict_transport_security(),
+            x_content_type_options: default_x_content_type_options(),
+            x_frame_options: default_x_frame_options(),
             referrer_policy: default_referrer_policy(),
+            preserve_upstream: false,
         }
     }
 }

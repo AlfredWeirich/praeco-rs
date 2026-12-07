@@ -27,7 +27,9 @@ enum RetryReason {
 /// Protocol-specific behavior differences between HTTP/REST proxying and raw HTTP/2 gRPC passthrough.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum ProxyMode {
-    /// Standard HTTP/REST reverse proxying preserving the negotiated HTTP version.
+    /// Standard HTTP/REST reverse proxying (normalizes the hop-by-hop upstream request version to
+    /// `HTTP/1.1` per RFC 9110 §2.5 so `hyper-util` negotiates HTTP/2 via ALPN when supported,
+    /// preserves HTTP/1.1 connection pooling, and falls back cleanly to HTTP/1.1 otherwise).
     Http(Version),
     /// Binary HTTP/2 gRPC passthrough enforcing `HTTP/2`, `TE: trailers`, and gRPC Trailers-Only error frames.
     GrpcPassthrough,
@@ -72,8 +74,17 @@ impl ProxyMode {
 
     fn apply_protocol_headers(self, req: &mut Request<ServiceRespBody>) {
         match self {
-            Self::Http(version) => {
-                *req.version_mut() = version;
+            Self::Http(_inbound_version) => {
+                // HTTP protocol version is strictly hop-by-hop (RFC 9110 §2.5):
+                // - Never force `HTTP/2` or `HTTP/3`, because `hyper_util::client::legacy::Client`
+                //   treats `Version::HTTP_2` as a hard requirement and fails with
+                //   `UserUnsupportedVersion` against HTTP/1.1 backends (plaintext `http://` or
+                //   HTTPS negotiating `http/1.1` via ALPN).
+                // - Never downgrade the upstream hop to `HTTP/0.9` or `HTTP/1.0`, which disables
+                //   upstream keep-alive pooling and chunked transfer encoding.
+                // Setting `Version::HTTP_11` still lets `hyper-util` use HTTP/2 automatically over
+                // ALPN when the upstream advertises `h2`.
+                *req.version_mut() = Version::HTTP_11;
             }
             Self::GrpcPassthrough => {
                 *req.version_mut() = Version::HTTP_2;
@@ -1291,6 +1302,18 @@ mod tests {
         assert_eq!(http_req.version(), Version::HTTP_11);
         assert!(http_req.headers().contains_key(header::CONNECTION));
 
+        let mut h10_to_http_req = make_req();
+        ProxyMode::Http(Version::HTTP_10).apply_protocol_headers(&mut h10_to_http_req);
+        assert_eq!(h10_to_http_req.version(), Version::HTTP_11);
+
+        let mut h2_to_http_req = make_req();
+        ProxyMode::Http(Version::HTTP_2).apply_protocol_headers(&mut h2_to_http_req);
+        assert_eq!(h2_to_http_req.version(), Version::HTTP_11);
+
+        let mut h3_to_http_req = make_req();
+        ProxyMode::Http(Version::HTTP_3).apply_protocol_headers(&mut h3_to_http_req);
+        assert_eq!(h3_to_http_req.version(), Version::HTTP_11);
+
         let mut grpc_req = make_req();
         ProxyMode::GrpcPassthrough.apply_protocol_headers(&mut grpc_req);
         assert_eq!(grpc_req.version(), Version::HTTP_2);
@@ -1369,6 +1392,82 @@ mod tests {
         assert_eq!(single_node.circuit_state(), CircuitState::Closed);
         assert!(single_node.is_alive.load(Ordering::Acquire));
         Ok(())
+    }
+
+    /// Regression test: an inbound HTTP/2 or HTTP/3 client request must not fail with
+    /// `UserUnsupportedVersion` (502) when proxied to an HTTP/1.1-only upstream (such as
+    /// Apache2 with `mpm_prefork` or plaintext HTTP backends).
+    #[tokio::test]
+    async fn test_http2_client_request_succeeds_against_http11_upstream() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut buf = [0u8; 1024];
+                        let _ = socket.read(&mut buf).await;
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                            .await;
+                    });
+                }
+            }
+        });
+
+        let upstream_uri: Uri = format!("http://127.0.0.1:{port}").parse().unwrap();
+        let target = Arc::new(RouteTarget {
+            upstreams: vec![UpstreamNode::new(upstream_uri)],
+            strategy: LbStrategy::RoundRobin,
+            rr_counter: AtomicUsize::new(0),
+            cooldown_seconds: 10,
+            max_retries: 0,
+            failure_threshold: 3,
+            max_retry_buffer_bytes: 65536,
+            active_health_check_interval: 0,
+            grpc_pool: tokio::sync::RwLock::new(None),
+            grpc_reflection_lock: tokio::sync::Mutex::new(()),
+        });
+
+        let tls_config = rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let client = common::client::build_hyper_client(
+            tls_config,
+            common::client::ClientPoolConfig::default(),
+        );
+        let matched_params = matchit::Params::new();
+        let req_uri: Uri = "https://nextcloud.aweirich.eu/".parse().unwrap();
+
+        for inbound_version in [Version::HTTP_2, Version::HTTP_3] {
+            let response = handle_http_proxy(
+                &target,
+                RequestBody::Buffered(bytes::Bytes::new()),
+                Method::GET,
+                inbound_version,
+                hyper::HeaderMap::new(),
+                &req_uri,
+                &matched_params,
+                None,
+                "nextcloud",
+                &client,
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "Expected 200 OK for inbound {inbound_version:?} against HTTP/1.1 upstream"
+            );
+            let body_bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&body_bytes[..], b"OK");
+        }
     }
 }
 

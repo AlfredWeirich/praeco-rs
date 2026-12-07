@@ -24,9 +24,13 @@ struct PrecomputedSecurityHeaders {
     x_content_type_options: Option<HeaderValue>,
     x_frame_options: Option<HeaderValue>,
     referrer_policy: Option<HeaderValue>,
+    preserve_upstream: bool,
 }
 
 fn parse_header_value(name: &'static str, raw: &str) -> Option<HeaderValue> {
+    if raw.trim().is_empty() {
+        return None;
+    }
     match HeaderValue::from_str(raw) {
         Ok(val) => Some(val),
         Err(e) => {
@@ -54,6 +58,7 @@ impl PrecomputedSecurityHeaders {
             ),
             x_frame_options: parse_header_value("x-frame-options", &config.x_frame_options),
             referrer_policy: parse_header_value("referrer-policy", &config.referrer_policy),
+            preserve_upstream: config.preserve_upstream,
         }
     }
 
@@ -67,7 +72,11 @@ impl PrecomputedSecurityHeaders {
         ];
         for (name, val) in pairs {
             if let Some(hv) = val {
-                headers.insert(name, hv.clone());
+                if self.preserve_upstream {
+                    headers.entry(name).or_insert_with(|| hv.clone());
+                } else {
+                    headers.insert(name, hv.clone());
+                }
             }
         }
     }
@@ -192,6 +201,56 @@ mod tests {
         assert!(
             headers.get(X_FRAME_OPTIONS).is_none(),
             "invalid X-Frame-Options must not be inserted"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_security_headers_preserve_upstream_keeps_existing_and_fills_missing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = SecurityHeadersConfig {
+            preserve_upstream: true,
+            ..Default::default()
+        };
+
+        let layer = SecurityHeadersLayer::new(cfg);
+        let svc = layer.layer(service_fn(|_req: Request<Full<Bytes>>| async {
+            let mut resp = Response::new(Full::new(Bytes::from_static(b"ok")));
+            resp.headers_mut().insert(
+                CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("default-src 'self'; script-src 'self' 'nonce-abc123'"),
+            );
+            resp.headers_mut()
+                .insert(X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+            Ok::<_, std::convert::Infallible>(resp)
+        }));
+
+        let resp = svc.oneshot(Request::new(Full::new(Bytes::new()))).await?;
+        let headers = resp.headers();
+
+        // Upstream-supplied CSP and X-Frame-Options must remain untouched
+        assert_eq!(
+            headers
+                .get(CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("default-src 'self'; script-src 'self' 'nonce-abc123'")
+        );
+        assert_eq!(
+            headers.get(X_FRAME_OPTIONS).and_then(|v| v.to_str().ok()),
+            Some("SAMEORIGIN")
+        );
+
+        // Missing headers (HSTS, X-Content-Type-Options, Referrer-Policy) must still be filled
+        assert!(headers.get(STRICT_TRANSPORT_SECURITY).is_some());
+        assert_eq!(
+            headers
+                .get(X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            headers.get(REFERRER_POLICY).and_then(|v| v.to_str().ok()),
+            Some("strict-origin-when-cross-origin")
         );
         Ok(())
     }

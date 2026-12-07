@@ -1266,7 +1266,7 @@ Partitions by HTTP method: `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`.
 2. **`Inspection` After `Decompression`:** If both are enabled, `"Inspection"` must appear after `"Decompression"`. Otherwise, the WAF inspects compressed bytes.
 3. **`Rbac` After `JwtAuth`:** If both `"Rbac"` and `"JwtAuth"` (or `"JWT"`) are enabled, `"Rbac"` must appear after `"JwtAuth"` so JWT claims and mapped `UserRole`s are populated before role enforcement.
 4. **`Cache` After Security, Auth, RBAC, CORS & Compression (Recommended Before `ConcurrencyLimit`):** If `"Cache"` is enabled, it must appear **after** `"IpFilter"`, `"PathSanitizer"`, `"Decompression"`, `"MaxPayload"`, `"Inspection"`, `"Cors"`, `"JwtAuth"`, `"Rbac"`, `"RateLimiter:*"`, and `"Compression"`. This guarantees cache hits never bypass security/RBAC checks, prevents origin-specific CORS headers from leaking across cached entries, and stores responses uncompressed so `br`/`gzip`/plain clients share the same entry. Placing `"Cache"` **before** `"ConcurrencyLimit"` is recommended so L1 cache HITs do not consume backend concurrency permits while slow clients drain response bodies. `"Cache"` cannot be enabled on `service = "Idp"` or `service = "Admin"`.
-5. **Automatic `SecurityHeaders` Injection:** If omitted from `enabled`, Praeco automatically injects `SecurityHeaders` near the top of the stack so that all early rejection responses (401, 403, 429, 503) carry security headers.
+5. **Automatic `SecurityHeaders` Injection:** If omitted from `enabled`, Praeco automatically injects `SecurityHeaders` near the top of the stack (honoring an optional `[Server.Layers.SecurityHeaders]` table if present, or safe defaults otherwise) so that all early rejection responses (`401`, `403`, `429`, `502`, `503`) carry security headers.
 
 ---
 
@@ -1332,15 +1332,16 @@ All 20 middleware layer entries recognized in `[Server.Layers].enabled` (first e
 | `allow_credentials` | Boolean | Optional | `false` | Whether credentials (cookies, auth headers) are exposed to cross-origin callers. |
 
 #### `[Server.Layers.SecurityHeaders]`
-> When `"SecurityHeaders"` is **omitted** from `enabled` (and no `[Server.Layers.SecurityHeaders]` table is defined), Praeco auto-injects the layer with the defaults listed below. When `"SecurityHeaders"` is **explicitly listed** in `enabled`, `[Server.Layers.SecurityHeaders]` must be provided and the first four fields are **mandatory** (`referrer_policy` remains optional).
+> When `"SecurityHeaders"` is **omitted** from `enabled`, Praeco auto-injects the layer using `[Server.Layers.SecurityHeaders]` if defined, or the defaults below otherwise. When `"SecurityHeaders"` is **explicitly listed** in `enabled`, the `[Server.Layers.SecurityHeaders]` table must be present. All fields inside the table are optional and fall back to the defaults below; setting any header string to `""` omits that individual header.
 
 | Parameter | Data Type | Requirement | Default Value *(Auto-Inject)* | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `content_security_policy` | String | **Mandatory** *(when table set)* | `"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:"` | CSP header. For APIs, use `"default-src 'none'"`. |
-| `strict_transport_security` | String | **Mandatory** *(when table set)* | `"max-age=63072000; includeSubDomains; preload"` | HSTS header enforcing HTTPS for 2 years. |
-| `x_content_type_options` | String | **Mandatory** *(when table set)* | `"nosniff"` | Disables MIME sniffing. |
-| `x_frame_options` | String | **Mandatory** *(when table set)* | `"DENY"` | Clickjacking protection: `"DENY"` or `"SAMEORIGIN"`. |
-| `referrer_policy` | String | Optional | `"strict-origin-when-cross-origin"` | Referrer policy header. |
+| `content_security_policy` | String | Optional | `"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:"` | CSP header (`""` disables injection). For pure APIs, `"default-src 'none'"` is recommended. |
+| `strict_transport_security` | String | Optional | `"max-age=63072000; includeSubDomains; preload"` | HSTS header enforcing HTTPS for 2 years (`""` disables injection). |
+| `x_content_type_options` | String | Optional | `"nosniff"` | Disables MIME sniffing (`""` disables injection). |
+| `x_frame_options` | String | Optional | `"DENY"` | Clickjacking protection: `"DENY"` or `"SAMEORIGIN"` (`""` disables injection). |
+| `referrer_policy` | String | Optional | `"strict-origin-when-cross-origin"` | Referrer policy header (`""` disables injection). |
+| `preserve_upstream` | Boolean | Optional | `false` | When `true`, security headers already supplied by the upstream response (e.g. dynamic per-request nonce CSP or `X-Frame-Options: SAMEORIGIN` from full web applications like Nextcloud) are preserved instead of overwritten, while missing headers and gateway-generated error responses still receive the configured defaults. |
 
 #### `[Server.Layers.JWT]`
 | Parameter | Data Type | Requirement | Default Value | Description |

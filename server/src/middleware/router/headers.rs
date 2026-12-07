@@ -85,15 +85,18 @@ fn is_essential_wire_header(name: &header::HeaderName) -> bool {
     )
 }
 
-/// Filters named cookies out of all `Cookie` headers without disturbing remaining application cookies.
+/// Filters named cookies out of `Cookie` headers and coalesces multiple HTTP/2 or HTTP/3
+/// `cookie` header fields into a single `"; "`-delimited `Cookie` header per RFC 9113 §8.2.3
+/// and RFC 6265 §5.4 (preventing HTTP/1.1 backends like Apache/PHP from comma-joining them).
 fn filter_cookie_header(headers: &mut hyper::HeaderMap, strip_cookie_names: &HashSet<String>) {
-    if strip_cookie_names.is_empty() || !headers.contains_key(header::COOKIE) {
+    let cookie_entry_count = headers.get_all(header::COOKIE).iter().count();
+    if cookie_entry_count == 0 || (cookie_entry_count == 1 && strip_cookie_names.is_empty()) {
         return;
     }
 
     let (changed, rebuilt) = {
         let mut kept_parts: SmallVec<[&str; 8]> = SmallVec::new();
-        let mut changed = false;
+        let mut changed = cookie_entry_count > 1;
 
         for val in headers.get_all(header::COOKIE) {
             let Ok(raw) = val.to_str() else {
@@ -260,7 +263,7 @@ pub fn prepare_proxy_headers(
         original_headers.remove(h);
     }
 
-    if !policy.strip_cookie_names.is_empty() {
+    if allow_client_cookie {
         filter_cookie_header(original_headers, &policy.strip_cookie_names);
     }
 
@@ -968,5 +971,69 @@ mod tests {
             Some("LINE1%0ALINE2")
         );
         Ok(())
+    }
+
+    /// Regression test (RFC 9113 §8.2.3): HTTP/2 & HTTP/3 browsers split cookies across
+    /// multiple `cookie` header fields. Even when `strip_cookie_names` is empty or matches
+    /// nothing, `prepare_proxy_headers` must coalesce them with `"; "` into a single `Cookie`
+    /// header so HTTP/1.1 backends (e.g. Apache2/PHP Nextcloud) do not comma-fold and corrupt
+    /// session and `__Host-nc_sameSiteCookiestrict` CSRF cookies.
+    #[test]
+    fn test_http2_multiple_cookie_headers_coalesced_per_rfc9113() {
+        let config = make_test_config(None);
+        let extensions = hyper::http::Extensions::new();
+
+        for strip_names in [
+            HashSet::new(),
+            HashSet::from(["admin-jwt".to_string()]),
+        ] {
+            let mut headers = hyper::HeaderMap::new();
+            headers.append(
+                header::COOKIE,
+                header::HeaderValue::from_static("ock6r50filn4=sess123"),
+            );
+            headers.append(
+                header::COOKIE,
+                header::HeaderValue::from_static("oc_sessionPassphrase=pass456"),
+            );
+            headers.append(
+                header::COOKIE,
+                header::HeaderValue::from_static("__Host-nc_sameSiteCookielax=true"),
+            );
+            headers.append(
+                header::COOKIE,
+                header::HeaderValue::from_static("__Host-nc_sameSiteCookiestrict=true"),
+            );
+
+            let policy = RouteHeaderPolicy {
+                strip_authorization: false,
+                strip_cookies: false,
+                strip_cookie_names: strip_names,
+                forward_headers: None,
+                preserve_authorization_for_subtargets: false,
+                preserve_cookies_for_subtargets: false,
+            };
+
+            prepare_proxy_headers(
+                &mut headers,
+                "nextcloud",
+                None,
+                &extensions,
+                &config,
+                &policy,
+            )
+            .unwrap();
+
+            let all_cookies: Vec<_> = headers.get_all(header::COOKIE).iter().collect();
+            assert_eq!(
+                all_cookies.len(),
+                1,
+                "Multiple HTTP/2 cookie headers must be coalesced into exactly one Cookie header"
+            );
+            assert_eq!(
+                all_cookies[0].to_str().unwrap(),
+                "ock6r50filn4=sess123; oc_sessionPassphrase=pass456; __Host-nc_sameSiteCookielax=true; __Host-nc_sameSiteCookiestrict=true"
+            );
+        }
     }
 }

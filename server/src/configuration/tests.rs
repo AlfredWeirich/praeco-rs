@@ -477,6 +477,29 @@
     }
 
     #[test]
+    fn test_security_headers_toml_partial_config_with_preserve_upstream() {
+        let toml_str = r#"
+            enabled = ["Logger", "ConcurrencyLimit"]
+
+            [ConcurrencyLimit]
+            max_concurrent_requests = 1024
+
+            [SecurityHeaders]
+            preserve_upstream = true
+        "#;
+        let layers_cfg: Layers = toml::from_str(toml_str).unwrap();
+        let layers = layers_cfg.build_middleware_layers("nextcloud").unwrap();
+        match &layers[1] {
+            MiddlewareLayer::SecurityHeaders(cfg) => {
+                assert!(cfg.preserve_upstream);
+                assert_eq!(cfg.x_content_type_options, "nosniff");
+                assert_eq!(cfg.x_frame_options, "DENY");
+            }
+            other => panic!("Expected SecurityHeaders at index 1, got {:?}", other),
+        }
+    }
+
+    #[test]
     fn test_compiled_allowed_pathes_longest_prefix_and_methods() {
         let mut post_rules = HashMap::new();
         // Exact rule
