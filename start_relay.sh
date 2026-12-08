@@ -103,6 +103,19 @@ fi
 export RUST_LOG="warn,praeco_relay_server=${LOG_LEVEL},relay::data_plane=${LOG_LEVEL},relay::control_plane=${LOG_LEVEL},praeco::tls=${LOG_LEVEL}"
 export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native}"
 
+# Unter Linux (z.B. Ubuntu) erfordern Ports < 1024 (wie 443) Privilegien.
+# Auf macOS ist das nicht nötig, daher nur unter Linux und nur wenn noch > 443.
+if [[ "$(uname -s)" == "Linux" && "${EUID:-$(id -u)}" -ne 0 ]]; then
+    UNPRIV_PORT_FILE="/proc/sys/net/ipv4/ip_unprivileged_port_start"
+    if [[ -r "$UNPRIV_PORT_FILE" ]]; then
+        CURRENT_UNPRIV_PORT="$(cat "$UNPRIV_PORT_FILE")"
+        if (( CURRENT_UNPRIV_PORT > 443 )); then
+            echo "🔓 Linux erkannt: Gebe Port 443 für unprivilegierte Benutzer frei (sudo erforderlich)..."
+            sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443 >/dev/null
+        fi
+    fi
+fi
+
 echo "🚀 Starte Praeco Relay Server (Modus: ${BUILD_MODE}, Log-Level: ${LOG_LEVEL})..."
 if [[ -n "$CONFIG_FILE" ]]; then
     echo "📄 Konfiguration: ${CONFIG_FILE}"
