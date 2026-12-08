@@ -36,8 +36,8 @@
     ssl_certificate_key = "{{CERT_API_PRIVKEY}}"
 
     [[Server.client_certs]]
-    ssl_client_ca = "{{CHATAPP_CERTS_DIR}}/ca.pem"
-    ssl_client_crl = "{{CHATAPP_CERTS_DIR}}/ca.crl.pem"
+    ssl_client_ca = "{{CERTS_DIR}}/mtls/ca.pem"
+    ssl_client_crl = "{{CERTS_DIR}}/mtls/ca.crl.pem"
 
     [Server.client_cert_forwarding]
     header_cert = "x-client-cert"
@@ -121,9 +121,9 @@
     [Server.RouterParams]
     protocol = "https"
     authentication = "ClientCert"
-    ssl_client_certificate = "{{CHATAPP_CERTS_DIR}}/proxy-client.pem"
-    ssl_client_key = "{{CHATAPP_CERTS_DIR}}/proxy-client.key"
-    ssl_root_certificate = "{{CHATAPP_CERTS_DIR}}/ca.pem"
+    ssl_client_certificate = "{{CERTS_DIR}}/mtls/proxy-client.pem"
+    ssl_client_key = "{{CERTS_DIR}}/mtls/proxy-client.key"
+    ssl_root_certificate = "{{CERTS_DIR}}/mtls/ca.pem"
 
     [Server.Layers.RateLimiter]
     requests_per_second = 500000
@@ -241,7 +241,7 @@
     [Server.RouterParams]
     protocol = "https"
     authentication = "None"
-    ssl_root_certificate = "{{CHATAPP_CERTS_DIR}}/ca.pem"
+    ssl_root_certificate = "{{CERTS_DIR}}/mtls/ca.pem"
 
     [Server.client_cert_forwarding]
     header_cert = "x-client-cert"
@@ -276,7 +276,7 @@
         trust_forwarded_headers = false
 
     [Server.Layers.JWT]
-        jwt_public_keys = ["{{CHATAPP_CERTS_DIR}}/idp_public.pem"]
+        jwt_public_keys = ["{{CERTS_DIR}}/idp/idp_public.pem"]
         cookie_fallback = "admin-jwt"
         redirect_on_failure = "{{IDP_REDIRECT_ON_FAILURE}}"
         expected_issuer = "praeco-idp"
@@ -465,9 +465,9 @@
     [Server.RouterParams]
         protocol = "https"
         authentication = "ClientCert"
-        ssl_client_certificate = "{{CHATAPP_CERTS_DIR}}/proxy-client.pem"
-        ssl_client_key = "{{CHATAPP_CERTS_DIR}}/proxy-client.key"
-        ssl_root_certificate = "{{CHATAPP_CERTS_DIR}}/ca.pem"
+        ssl_client_certificate = "{{CERTS_DIR}}/mtls/proxy-client.pem"
+        ssl_client_key = "{{CERTS_DIR}}/mtls/proxy-client.key"
+        ssl_root_certificate = "{{CERTS_DIR}}/mtls/ca.pem"
 
 [[Server]]
 # =============================================================================
@@ -491,12 +491,12 @@
         ssl_certificate_key = "{{CERT_IDP_PRIVKEY}}"
         
     [[Server.client_certs]]
-        ssl_client_ca = "{{CHATAPP_CERTS_DIR}}/ca.pem"
-        ssl_client_crl = "{{CHATAPP_CERTS_DIR}}/ca.crl.pem"
+        ssl_client_ca = "{{CERTS_DIR}}/mtls/ca.pem"
+        ssl_client_crl = "{{CERTS_DIR}}/mtls/ca.crl.pem"
     
     [Server.IdpParams]
-        jwt_private_key = "{{CHATAPP_CERTS_DIR}}/idp_private.pem"
-        jwt_public_key = "{{CHATAPP_CERTS_DIR}}/idp_public.pem"
+        jwt_private_key = "{{CERTS_DIR}}/idp/idp_private.pem"
+        jwt_public_key = "{{CERTS_DIR}}/idp/idp_public.pem"
         token_expiry_seconds = 3600 # 1 hour (shortened from 8 hours for security)
         session_ttl_seconds = 120
         cookie_name = "admin-jwt"
@@ -514,9 +514,9 @@
         
         # We reuse the existing proxy-client certs to authenticate the webhook request
         # against the internal gRPC/API server on port 50053, which requires mTLS.
-        claims_webhook_client_cert = "{{CHATAPP_CERTS_DIR}}/proxy-client.pem"
-        claims_webhook_client_key = "{{CHATAPP_CERTS_DIR}}/proxy-client.key"
-        claims_webhook_ca_cert = "{{CHATAPP_CERTS_DIR}}/ca.pem"
+        claims_webhook_client_cert = "{{CERTS_DIR}}/mtls/proxy-client.pem"
+        claims_webhook_client_key = "{{CERTS_DIR}}/mtls/proxy-client.key"
+        claims_webhook_ca_cert = "{{CERTS_DIR}}/mtls/ca.pem"
 
 
     [Server.Layers]

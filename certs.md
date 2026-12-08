@@ -41,11 +41,14 @@ Sichert den Tunnel zwischen dem lokalen Praeco-Netzwerk und dem Cloud-Relay.
 Die Erstellung unterscheidet sich je nach Zertifikatstyp:
 
 1. **Interne mTLS & Relay Zertifikate (`ca.pem`, `relay_ca.pem`):**
-   Diese werden einmalig lokal vom Administrator generiert (z. B. via `./client_certs/generate_mtls_oid_certs.sh -s <ServerName> -o <OID-Suffixe> -d client_certs/<ServerName>`, gehärtet mit `umask 077`, `chmod 600` und Mehrdeutigkeitsprüfung bei unterschiedlichen `pki_base_oid`s; automatisierte Rust-Tests erzeugen ihre eigenen PKIs zur Laufzeit über `common::test_pki::TestPki` / `rcgen`). Da produktive Root-CAs das absolute Fundament der Zero-Trust Architektur bilden, sollten sie langläufig (z. B. 10 Jahre) und extrem sicher aufbewahrt werden.
+   Alle produktiven und lokalen PKI-Dateien liegen zentral (Nextcloud-synchronisiert) außerhalb der Git-Repositories unter `../certs/` (`mtls/`, `idp/`, `relay/`, `letsencrypt/`, `upstreams/`, `local/`), sodass Rechnerwechsel ohne Kopieraufwand funktionieren.
+   - **ChatApp mTLS / IdP / Local:** `./generate_certs.sh` im ChatApp-Repository erzeugt bei Bedarf `mtls/`, `idp/` und `local/` (gehärtet mit `umask 077`, `chmod 600`).
+   - **Relay Tunnel & Self-Signed PKI:** `./create_self_signed.sh` im Praeco-Repository erzeugt `relay/`.
+   - **Client-OID-Zertifikate & Tests:** `./client_certs/generate_mtls_oid_certs.sh -s <ServerName> -o <OID-Suffixe> -d client_certs/<ServerName>`, gehärtet mit `umask 077`, `chmod 600` und Mehrdeutigkeitsprüfung bei unterschiedlichen `pki_base_oid`s; automatisierte Rust-Tests erzeugen ihre eigenen PKIs zur Laufzeit über `common::test_pki::TestPki` / `rcgen`. Da produktive Root-CAs das absolute Fundament der Zero-Trust Architektur bilden, sollten sie langläufig (z. B. 10 Jahre) und extrem sicher aufbewahrt werden.
 2. **iOS Client-Zertifikate:**
    Diese werden **automatisch und dynamisch (on-the-fly)** vom ChatApp-Backend generiert. Die iOS-App erzeugt lokal einen privaten Schlüssel, schickt einen CSR (Certificate Signing Request) an die ChatApp, und diese signiert den CSR mit der `ca.key`.
 3. **Öffentliche TLS Zertifikate (Data Plane):**
-   Bisher als Self-Signed (`public_ca.pem`) erzeugt. Für die Zukunft werden diese vollautomatisch via **Let's Encrypt (ACME)** generiert.
+   Für die Produktion werden diese via **Let's Encrypt (ACME)** über `./renew_certs.sh` im Praeco-Repository erneuert und direkt unter `../certs/letsencrypt/{fullchain,privkey}.pem` abgelegt.
 
 ---
 
@@ -64,8 +67,8 @@ Wenn die Domäne `*.aweirich.eu` mit offiziellen Let's Encrypt Zertifikaten betr
 
 4. **Wo werden die Zertifikate eingetragen? (Automatisierte Generierung)**
    Im ChatApp-Stack wird die Datei `conf.d/01_chatapp.toml` automatisiert aus Templates (`01_chatapp.toml.template` für Remote bzw. `01_chatapp.toml.local.template` für Lokal) durch das Skript `./switch_env.sh` im ChatApp-Verzeichnis erzeugt.
-   - **Interne Zertifikate (`ca.pem`, `proxy-client.pem`, `idp_*.pem`):** Werden im Template über den Platzhalter `{{CHATAPP_CERTS_DIR}}` referenziert und beim Umschalten automatisch auf das Zertifikatsverzeichnis des aktuellen Rechners aufgelöst.
-   - **Öffentliche Server-Zertifikate (Data Plane):** Werden über `{{CERT_*}}` substituiert (im Remote-Modus relativ unter `server_certs/api/fullchain.pem` etc., im Local-Modus auf die neu generierten IP-Zertifikate).
+   - **Interne Zertifikate (`mtls/`, `idp/`, `relay/`):** Werden im Template über den Platzhalter `{{CERTS_DIR}}` referenziert und beim Umschalten automatisch auf das zentrale Zertifikatsverzeichnis (Standard: `../certs`) aufgelöst.
+   - **Öffentliche Server-Zertifikate (Data Plane):** Werden über `{{CERT_*}}` substituiert (im Remote-Modus zentral unter `../certs/letsencrypt/{fullchain,privkey}.pem`, im Local-Modus unter `../certs/local/{fullchain12,privkey12}.pem`).
    - **Tunnel-Modus vs. Lokal:** Im Remote-Modus (`01_chatapp.toml.template`) ist pro Server ein `[Server.tunnel]` konfiguriert; Praeco benötigt hier keine lokalen `ip`- und `port`-Angaben. Im lokalen Modus (`01_chatapp.toml.local.template`) lauscht Praeco direkt auf den lokalen Ports (1336–1339).
    
    **Wichtig:** Weder der Relay-Server (`RelayConfig.toml`) noch das ChatApp Backend (`Config.toml`) bekommen diese Let's Encrypt Zertifikate! Sie werden **ausschließlich** im Praeco Gateway für den Kontakt nach außen (die "Data Plane") konfiguriert.

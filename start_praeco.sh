@@ -5,6 +5,7 @@
 set -eo pipefail
 
 SCRIPT_NAME="$(basename "$0")"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOG_LEVEL="info"
 BUILD_MODE="release"
 CONFIG_FILE=""
@@ -98,6 +99,20 @@ if [[ -n "$CONFIG_FILE" ]]; then
 fi
 if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
     RUN_ARGS+=("${EXTRA_ARGS[@]}")
+fi
+
+if [[ -f "$ROOT_DIR/.env" ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    source "$ROOT_DIR/.env"
+    set +a
+fi
+
+DEFAULT_CERTS_DIR="$(cd "$ROOT_DIR/../certs" 2>/dev/null && pwd || echo "$ROOT_DIR/../certs")"
+CERTS_DIR="${CERTS_DIR:-$DEFAULT_CERTS_DIR}"
+export CERTS_DIR
+if [[ -d "$CERTS_DIR" ]]; then
+    find "$CERTS_DIR" -type f \( -name "*.key" -o -name "*_private.pem" -o -name "privkey*.pem" \) -exec chmod 600 {} + 2>/dev/null || true
 fi
 
 LOG_LEVEL_UPPER=$(echo "$LOG_LEVEL" | tr '[:lower:]' '[:upper:]')

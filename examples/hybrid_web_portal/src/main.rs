@@ -27,7 +27,7 @@
 //! - `http://127.0.0.1:8080` (HTTP/1.1 & h2c)
 //! - `https://127.0.0.1:8443` (Dual-Stack HTTPS: HTTP/1.1 + HTTP/2 auf TCP sowie **HTTP/3/QUIC auf UDP**, inkl. `Alt-Svc`)
 //!
-//! *(Hinweis: Der HTTPS-Listener nutzt `server_certs/self_signed/praeco_public.{pem,key}`; falls noch nicht vorhanden, einmalig `./server_certs/self_signed/create_self_signed.sh` ausführen.)*
+//! *(Hinweis: Der HTTPS-Listener nutzt `../certs/relay/praeco_public.{pem,key}`; falls noch nicht vorhanden, einmalig `./create_self_signed.sh` ausführen.)*
 //!
 //! ### 2. Im Browser testen (SPA UI)
 //! Öffne `http://127.0.0.1:8080/` oder `https://127.0.0.1:8443/` im Browser (bzw. `/orders` für
@@ -56,19 +56,19 @@
 //! curl -i http://127.0.0.1:8080/api/orders/1
 //!
 //! # 6) HTTPS (HTTP/2) & HTTP/3 (QUIC) auf Port 8443 — teilt sich den Cache-Namespace `hybrid_portal` mit Port 8080!
-//! curl -i --http2 --cacert server_certs/self_signed/public_ca.pem \
+//! curl -i --http2 --cacert ../certs/relay/public_ca.pem \
 //!   "https://127.0.0.1:8443/api/orders?tenant=acme"
 //!
 //! # HTTP/3 via eingebautem `praeco-client` (funktioniert auch unter macOS ohne Homebrew-curl):
 //! RUST_LOG=client=trace cargo run -p praeco-client --bin client -- \
 //!   -s https -v h3 \
-//!   --ca server_certs/self_signed/public_ca.pem \
+//!   --ca ../certs/relay/public_ca.pem \
 //!   -u 127.0.0.1:8443 \
 //!   -p "/api/orders?tenant=acme" \
 //!   -i 1
 //!
 //! # Alternativ HTTP/3 via Homebrew-curl (`brew install curl`):
-//! /opt/homebrew/opt/curl/bin/curl -i --http3-only --cacert server_certs/self_signed/public_ca.pem \
+//! /opt/homebrew/opt/curl/bin/curl -i --http3-only --cacert ../certs/relay/public_ca.pem \
 //!   "https://127.0.0.1:8443/api/orders?tenant=acme"
 //!
 //! # 7) Neue Bestellung anlegen (POST invalidiert den Cache-Namespace `hybrid_portal` auf HTTP & HTTPS)

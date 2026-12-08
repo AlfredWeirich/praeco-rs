@@ -24,8 +24,8 @@ type EphemeralCertGuard = (TestPki, tempfile::TempDir);
 fn load_portal_config(
     registry: &praeco_rs::ServiceRegistry,
 ) -> anyhow::Result<(Arc<Config>, Option<EphemeralCertGuard>)> {
-    let cert_path = std::path::Path::new("../../server_certs/self_signed/praeco_public.pem");
-    let key_path = std::path::Path::new("../../server_certs/self_signed/praeco_public.key");
+    let cert_path = std::path::Path::new("../../../certs/relay/praeco_public.pem");
+    let key_path = std::path::Path::new("../../../certs/relay/praeco_public.key");
     if cert_path.is_file() && key_path.is_file() {
         let cfg = Config::load_with_registry("Config.toml", Some(registry))?;
         return Ok((cfg, None));
@@ -36,11 +36,11 @@ fn load_portal_config(
     let raw = std::fs::read_to_string("Config.toml")?;
     let patched = raw
         .replace(
-            "../../server_certs/self_signed/praeco_public.pem",
+            "../../../certs/relay/praeco_public.pem",
             TestPki::s(&pki.praeco_public_pem),
         )
         .replace(
-            "../../server_certs/self_signed/praeco_public.key",
+            "../../../certs/relay/praeco_public.key",
             TestPki::s(&pki.praeco_public_key),
         );
     let tmp_cfg = tmp.path().join("Config.toml");

@@ -12,15 +12,15 @@
     [Server.tunnel]
     target_url = "tls://localhost:7001"
     sni_domain = "nextcloud.aweirich.eu"
-    client_cert_path = "server_certs/self_signed/praeco_client.pem"
-    client_key_path = "server_certs/self_signed/praeco_client.key"
-    ca_cert_path = "server_certs/self_signed/relay_ca.pem"
+    client_cert_path = "../certs/relay/praeco_client.pem"
+    client_key_path = "../certs/relay/praeco_client.key"
+    ca_cert_path = "../certs/relay/relay_ca.pem"
     max_yamux_streams = 4096
     proxy_protocol = true
 
     [Server.server_certs]
-    ssl_certificate = "server_certs/fullchain.pem"
-    ssl_certificate_key = "server_certs/privkey.pem"
+    ssl_certificate = "../certs/letsencrypt/fullchain.pem"
+    ssl_certificate_key = "../certs/letsencrypt/privkey.pem"
 
     [Server.Layers]
     enabled = ["TraceId", "Logger", "IpFilter", "ConcurrencyLimit"]
@@ -51,7 +51,7 @@
     [Server.RouterParams]
     protocol = "https"
     authentication = "None"
-    ssl_root_certificate = "server_certs/nextcloud_internal_ca.pem"
+    ssl_root_certificate = "../certs/upstreams/nextcloud_internal_ca.pem"
     connect_timeout_seconds = 10
     request_timeout_seconds = 300  # 5 Min für große Uploads/Downloads
     idle_timeout_seconds = 90

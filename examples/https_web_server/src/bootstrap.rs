@@ -50,11 +50,11 @@ pub fn build_server_config(
 ) -> anyhow::Result<Arc<ServerConfig>> {
     let cert_path = resolve_workspace_path(
         "PRAECO_TLS_CERT",
-        "server_certs/self_signed/praeco_public.pem",
+        "../certs/relay/praeco_public.pem",
     );
     let key_path = resolve_workspace_path(
         "PRAECO_TLS_KEY",
-        "server_certs/self_signed/praeco_public.key",
+        "../certs/relay/praeco_public.key",
     );
     let client_ca_path = std::env::var("PRAECO_CLIENT_CA").ok();
     let jwt_pub_key_path = std::env::var("PRAECO_JWT_PUBLIC_KEY").ok();

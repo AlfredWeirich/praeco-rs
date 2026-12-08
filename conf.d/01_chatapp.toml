@@ -22,9 +22,9 @@
     [Server.tunnel]
     target_url = "tls://localhost:7001"
     sni_domain = "wurzelwerk.api.aweirich.eu"
-    client_cert_path = "server_certs/self_signed/praeco_client.pem"
-    client_key_path = "server_certs/self_signed/praeco_client.key"
-    ca_cert_path = "server_certs/self_signed/relay_ca.pem"
+    client_cert_path = "../certs/relay/praeco_client.pem"
+    client_key_path = "../certs/relay/praeco_client.key"
+    ca_cert_path = "../certs/relay/relay_ca.pem"
     max_yamux_streams = 4096
     proxy_protocol = true
 
@@ -40,12 +40,12 @@
     max_decompressed_bytes = 10485760  # 10 MB limit
 
     [Server.server_certs]
-    ssl_certificate = "server_certs/api/fullchain.pem"
-    ssl_certificate_key = "server_certs/api/privkey.pem"
+    ssl_certificate = "../certs/letsencrypt/fullchain.pem"
+    ssl_certificate_key = "../certs/letsencrypt/privkey.pem"
 
     [[Server.client_certs]]
-    ssl_client_ca = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/ca.pem"
-    ssl_client_crl = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/ca.crl.pem"
+    ssl_client_ca = "../certs/mtls/ca.pem"
+    ssl_client_crl = "../certs/mtls/ca.crl.pem"
 
     [Server.client_cert_forwarding]
     header_cert = "x-client-cert"
@@ -129,9 +129,9 @@
     [Server.RouterParams]
     protocol = "https"
     authentication = "ClientCert"
-    ssl_client_certificate = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/proxy-client.pem"
-    ssl_client_key = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/proxy-client.key"
-    ssl_root_certificate = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/ca.pem"
+    ssl_client_certificate = "../certs/mtls/proxy-client.pem"
+    ssl_client_key = "../certs/mtls/proxy-client.key"
+    ssl_root_certificate = "../certs/mtls/ca.pem"
 
     [Server.Layers.RateLimiter]
     requests_per_second = 500000
@@ -209,15 +209,15 @@
     [Server.tunnel]
     target_url = "tls://localhost:7001"
     sni_domain = "wurzelwerk.onboarding.aweirich.eu"
-    client_cert_path = "server_certs/self_signed/praeco_client.pem"
-    client_key_path = "server_certs/self_signed/praeco_client.key"
-    ca_cert_path = "server_certs/self_signed/relay_ca.pem"
+    client_cert_path = "../certs/relay/praeco_client.pem"
+    client_key_path = "../certs/relay/praeco_client.key"
+    ca_cert_path = "../certs/relay/relay_ca.pem"
     max_yamux_streams = 4096
     proxy_protocol = true
 
     [Server.server_certs]
-    ssl_certificate = "server_certs/onboarding/fullchain.pem"
-    ssl_certificate_key = "server_certs/onboarding/privkey.pem"
+    ssl_certificate = "../certs/letsencrypt/fullchain.pem"
+    ssl_certificate_key = "../certs/letsencrypt/privkey.pem"
 
     [Server.Layers]
     enabled = ["TraceId", "Logger", "IpFilter", "MaxPayload", "Inspection", "RateLimiter:TokenBucket", "ConcurrencyLimit"]
@@ -255,7 +255,7 @@
     [Server.RouterParams]
     protocol = "https"
     authentication = "None"
-    ssl_root_certificate = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/ca.pem"
+    ssl_root_certificate = "../certs/mtls/ca.pem"
 
     [Server.client_cert_forwarding]
     header_cert = "x-client-cert"
@@ -273,15 +273,15 @@
     [Server.tunnel]
     target_url = "tls://localhost:7001"
     sni_domain = "wurzelwerk.admin.aweirich.eu"
-    client_cert_path = "server_certs/self_signed/praeco_client.pem"
-    client_key_path = "server_certs/self_signed/praeco_client.key"
-    ca_cert_path = "server_certs/self_signed/relay_ca.pem"
+    client_cert_path = "../certs/relay/praeco_client.pem"
+    client_key_path = "../certs/relay/praeco_client.key"
+    ca_cert_path = "../certs/relay/relay_ca.pem"
     max_yamux_streams = 4096
     proxy_protocol = true
     
     [Server.server_certs]
-        ssl_certificate = "server_certs/admin/fullchain.pem"
-        ssl_certificate_key = "server_certs/admin/privkey.pem"
+        ssl_certificate = "../certs/letsencrypt/fullchain.pem"
+        ssl_certificate_key = "../certs/letsencrypt/privkey.pem"
 
     [Server.oid_mapping]
         "1" = "Admin"
@@ -296,7 +296,7 @@
         trust_forwarded_headers = false
 
     [Server.Layers.JWT]
-        jwt_public_keys = ["/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/idp_public.pem"]
+        jwt_public_keys = ["../certs/idp/idp_public.pem"]
         cookie_fallback = "admin-jwt"
         redirect_on_failure = "https://wurzelwerk.idp.aweirich.eu/auth/login_page?aud=admin-dashboard"
         expected_issuer = "praeco-idp"
@@ -485,9 +485,9 @@
     [Server.RouterParams]
         protocol = "https"
         authentication = "ClientCert"
-        ssl_client_certificate = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/proxy-client.pem"
-        ssl_client_key = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/proxy-client.key"
-        ssl_root_certificate = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/ca.pem"
+        ssl_client_certificate = "../certs/mtls/proxy-client.pem"
+        ssl_client_key = "../certs/mtls/proxy-client.key"
+        ssl_root_certificate = "../certs/mtls/ca.pem"
 
 [[Server]]
 # =============================================================================
@@ -507,23 +507,23 @@
     [Server.tunnel]
     target_url = "tls://localhost:7001"
     sni_domain = "wurzelwerk.idp.aweirich.eu"
-    client_cert_path = "server_certs/self_signed/praeco_client.pem"
-    client_key_path = "server_certs/self_signed/praeco_client.key"
-    ca_cert_path = "server_certs/self_signed/relay_ca.pem"
+    client_cert_path = "../certs/relay/praeco_client.pem"
+    client_key_path = "../certs/relay/praeco_client.key"
+    ca_cert_path = "../certs/relay/relay_ca.pem"
     max_yamux_streams = 4096
     proxy_protocol = true
     
     [Server.server_certs]
-        ssl_certificate = "server_certs/idp/fullchain.pem"
-        ssl_certificate_key = "server_certs/idp/privkey.pem"
+        ssl_certificate = "../certs/letsencrypt/fullchain.pem"
+        ssl_certificate_key = "../certs/letsencrypt/privkey.pem"
         
     [[Server.client_certs]]
-        ssl_client_ca = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/ca.pem"
-        ssl_client_crl = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/ca.crl.pem"
+        ssl_client_ca = "../certs/mtls/ca.pem"
+        ssl_client_crl = "../certs/mtls/ca.crl.pem"
     
     [Server.IdpParams]
-        jwt_private_key = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/idp_private.pem"
-        jwt_public_key = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/idp_public.pem"
+        jwt_private_key = "../certs/idp/idp_private.pem"
+        jwt_public_key = "../certs/idp/idp_public.pem"
         token_expiry_seconds = 3600 # 1 hour (shortened from 8 hours for security)
         session_ttl_seconds = 120
         cookie_name = "admin-jwt"
@@ -541,9 +541,9 @@
         
         # We reuse the existing proxy-client certs to authenticate the webhook request
         # against the internal gRPC/API server on port 50053, which requires mTLS.
-        claims_webhook_client_cert = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/proxy-client.pem"
-        claims_webhook_client_key = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/proxy-client.key"
-        claims_webhook_ca_cert = "/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs/ca.pem"
+        claims_webhook_client_cert = "../certs/mtls/proxy-client.pem"
+        claims_webhook_client_key = "../certs/mtls/proxy-client.key"
+        claims_webhook_ca_cert = "../certs/mtls/ca.pem"
 
 
     [Server.Layers]

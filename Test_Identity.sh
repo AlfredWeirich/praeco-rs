@@ -22,26 +22,38 @@ set -euo pipefail
 # Optionale Umgebungsvariablen:
 #   IDP="https://127.0.0.1:1339"
 #   ADMIN="https://127.0.0.1:1338"
-#   CERTS="/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs"
+#   CERTS_DIR="../certs"              # Zentrales PKI-Verzeichnis (Default: ../certs)
+#   CERTS="$CERTS_DIR/mtls"
 #   CA_CERT="$CERTS/ca.pem"
 #   CA_KEY="$CERTS/ca.key"
-#   CA_PASS="..."                     # Optional: Passphrase für ca.key (sonst interaktive Abfrage)
+#   CA_PASS="..."                     # Optional: Passphrase für ca.key (sonst CA_PASSPHRASE / Default)
 #   ADMIN_CERT="/tmp/admin-test.pem"
 #   ADMIN_KEY="/tmp/admin-test.key"
 #   ADMIN_OID="1.3.6.1.4.1.65111.1"
 #   AUDIENCE="admin-dashboard"
 # ==============================================================================
 
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "$ROOT_DIR/.env" ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    source "$ROOT_DIR/.env"
+    set +a
+fi
+
+DEFAULT_CERTS_DIR="$(cd "$ROOT_DIR/../certs" 2>/dev/null && pwd || echo "$ROOT_DIR/../certs")"
+CERTS_DIR="${CERTS_DIR:-$DEFAULT_CERTS_DIR}"
+
 IDP="${IDP:-https://127.0.0.1:1339}"
 ADMIN="${ADMIN:-https://127.0.0.1:1338}"
-CERTS="${CERTS:-/Users/fredi/Data/Projekte/Rust/ios_test/260809_ChatApp/rust_core/certs}"
+CERTS="${CERTS:-$CERTS_DIR/mtls}"
 CA_CERT="${CA_CERT:-$CERTS/ca.pem}"
 CA_KEY="${CA_KEY:-$CERTS/ca.key}"
 ADMIN_CERT="${ADMIN_CERT:-/tmp/admin-test.pem}"
 ADMIN_KEY="${ADMIN_KEY:-/tmp/admin-test.key}"
 ADMIN_OID="${ADMIN_OID:-1.3.6.1.4.1.65111.1}"
 AUDIENCE="${AUDIENCE:-admin-dashboard}"
-export CA_PASS="chatapp123"
+export CA_PASS="${CA_PASS:-${CA_PASSPHRASE:-chatapp123}}"
 
 REGEN_CERT=false
 for arg in "$@"; do
