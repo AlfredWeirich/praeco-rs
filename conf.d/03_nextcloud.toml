@@ -38,7 +38,7 @@
     preserve_upstream = true
 
     [Server.ReverseRoutes."/"]
-    upstreams = ["https://www.aweirich.eu:443"]
+    upstreams = ["https://192.168.178.14:443"]
     backend_type = "rest"
     strip_cookies = false
     # filtert das Wurzelwerk-Admin-JWT vor Nextcloud heraus
@@ -50,6 +50,7 @@
     [Server.RouterParams]
     protocol = "https"
     authentication = "None"
+    ssl_root_certificate = "server_certs/nextcloud_internal_ca.pem"
     connect_timeout_seconds = 10
     request_timeout_seconds = 300  # 5 Min für große Uploads/Downloads
     idle_timeout_seconds = 90
