@@ -22,8 +22,22 @@ use tower::{Layer, Service};
 
 // === Internal Modules ===
 use crate::ServiceRespBody;
-// Import UserRole to know what type to look for in the extensions map
-use crate::configuration::UserRole;
+// Import UserRole and LogLevel for extension inspection and optional level gating.
+use crate::configuration::{LogLevel, UserRole};
+
+#[inline]
+fn logger_allows(min_level: Option<LogLevel>, level: tracing::Level) -> bool {
+    if !min_level.is_none_or(|min| min.allows(level)) {
+        return false;
+    }
+    match level {
+        tracing::Level::ERROR => tracing::enabled!(tracing::Level::ERROR),
+        tracing::Level::WARN => tracing::enabled!(tracing::Level::WARN),
+        tracing::Level::INFO => tracing::enabled!(tracing::Level::INFO),
+        tracing::Level::DEBUG => tracing::enabled!(tracing::Level::DEBUG),
+        tracing::Level::TRACE => tracing::enabled!(tracing::Level::TRACE),
+    }
+}
 
 /// A Tower Layer that wraps a service with logging functionality.
 ///
@@ -33,16 +47,28 @@ use crate::configuration::UserRole;
 pub struct LoggerLayer {
     /// Server name label included in every log line.
     server_name: &'static str,
+    /// Optional per-server minimum log level (`None` inherits global filter).
+    min_level: Option<LogLevel>,
 }
 
 impl LoggerLayer {
-    /// Creates a new `LoggerLayer`.
+    /// Creates a new `LoggerLayer` inheriting the global log level.
     ///
     /// # Arguments
     ///
     /// * `server_name` – A `'static` label for log output.
     pub fn new(server_name: &'static str) -> Self {
-        Self { server_name }
+        Self::with_level(server_name, None)
+    }
+
+    /// Creates a new `LoggerLayer` with an explicit optional minimum [`LogLevel`].
+    ///
+    /// Passing `None` preserves the default global log-level behavior.
+    pub fn with_level(server_name: &'static str, min_level: Option<LogLevel>) -> Self {
+        Self {
+            server_name,
+            min_level,
+        }
     }
 }
 
@@ -53,6 +79,7 @@ impl<S> Layer<S> for LoggerLayer {
         LoggerService {
             inner,
             server_name: self.server_name,
+            min_level: self.min_level,
         }
     }
 }
@@ -72,6 +99,8 @@ pub struct LoggerService<S> {
     inner: S,
     /// Server name label for log output.
     server_name: &'static str,
+    /// Optional per-server minimum log level (`None` inherits global filter).
+    min_level: Option<LogLevel>,
 }
 
 /// A custom future that awaits the inner service's future and logs the response.
@@ -83,6 +112,7 @@ pub struct LoggerFuture<F> {
     #[pin]
     inner: F,
     server_name: &'static str,
+    min_level: Option<LogLevel>,
     req_method: Method,
     req_origin: Option<HeaderValue>,
 }
@@ -110,7 +140,7 @@ where
                         .get(hyper::header::ACCESS_CONTROL_ALLOW_ORIGIN)
                         .is_none();
 
-                if is_cors_preflight_failed {
+                if is_cors_preflight_failed && logger_allows(*this.min_level, tracing::Level::WARN) {
                     let origin_str = this
                         .req_origin
                         .as_ref()
@@ -124,7 +154,7 @@ where
                 }
 
                 if status.is_server_error() {
-                    if tracing::enabled!(tracing::Level::ERROR) {
+                    if logger_allows(*this.min_level, tracing::Level::ERROR) {
                         let safe_headers = sanitize_headers(res.headers());
                         tracing::error!(
                             "{}: <-- Response: Status {} | Headers: {:?}",
@@ -134,7 +164,7 @@ where
                         );
                     }
                 } else if status.is_client_error() || is_cors_preflight_failed {
-                    if tracing::enabled!(tracing::Level::WARN) {
+                    if logger_allows(*this.min_level, tracing::Level::WARN) {
                         let safe_headers = sanitize_headers(res.headers());
                         tracing::warn!(
                             "{}: <-- Response: Status {} | Headers: {:?}",
@@ -143,7 +173,7 @@ where
                             safe_headers
                         );
                     }
-                } else if tracing::enabled!(tracing::Level::INFO) {
+                } else if logger_allows(*this.min_level, tracing::Level::INFO) {
                     let safe_headers = sanitize_headers(res.headers());
                     tracing::info!(
                         "{}: <-- Response: Status {} | Headers: {:?}",
@@ -154,7 +184,9 @@ where
                 }
             }
             Err(err) => {
-                tracing::error!("{}: !! Error: {:?}", this.server_name, err);
+                if logger_allows(*this.min_level, tracing::Level::ERROR) {
+                    tracing::error!("{}: !! Error: {:?}", this.server_name, err);
+                }
             }
         }
 
@@ -282,11 +314,12 @@ where
     /// message if the inner service failed.
     fn call(&mut self, req: Request<ReqBody>) -> Self::Future {
         let server_name = self.server_name;
+        let min_level = self.min_level;
 
         let req_method = req.method().clone();
         let req_origin = req.headers().get(hyper::header::ORIGIN).cloned();
 
-        if tracing::enabled!(tracing::Level::INFO) {
+        if logger_allows(min_level, tracing::Level::INFO) {
             let ext = req.extensions();
 
             let client_ip = ext
@@ -318,6 +351,7 @@ where
         LoggerFuture {
             inner: fut,
             server_name,
+            min_level,
             req_method,
             req_origin,
         }
@@ -366,5 +400,106 @@ mod tests {
             sanitize_uri(&oauth_uri),
             "/oauth/callback?access_token=[REDACTED]&id_token=[REDACTED]&refresh_token=[REDACTED]&API_Key=[REDACTED]&apikey=[REDACTED]&key=[REDACTED]&password=[REDACTED]&passwd=[REDACTED]&sig=[REDACTED]&signature=[REDACTED]&credentials=[REDACTED]&code=[REDACTED]&state=ok"
         );
+    }
+
+    #[tokio::test]
+    async fn test_logger_layer_respects_per_server_level_and_global_fallback() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Empty};
+        use std::sync::{Arc, Mutex};
+        use tower::ServiceExt;
+
+        #[derive(Clone, Default)]
+        struct CaptureSubscriber {
+            events: Arc<Mutex<Vec<(tracing::Level, String)>>>,
+        }
+
+        struct MsgVisitor(String);
+        impl tracing::field::Visit for MsgVisitor {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+
+        impl tracing::Subscriber for CaptureSubscriber {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut visitor = MsgVisitor(String::new());
+                event.record(&mut visitor);
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((*event.metadata().level(), visitor.0));
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let make_svc = |name: &'static str, min_level: Option<LogLevel>| {
+            let inner = tower::service_fn(|req: Request<Empty<Bytes>>| async move {
+                let status = if req.uri().path() == "/not-found" {
+                    hyper::StatusCode::NOT_FOUND
+                } else {
+                    hyper::StatusCode::OK
+                };
+                let body = Empty::<Bytes>::new()
+                    .map_err(|never| match never {})
+                    .boxed();
+                let mut resp = Response::new(body);
+                *resp.status_mut() = status;
+                Ok::<_, std::convert::Infallible>(resp)
+            });
+            LoggerLayer::with_level(name, min_level).layer(inner)
+        };
+
+        let collector = CaptureSubscriber::default();
+        let events = Arc::clone(&collector.events);
+        let dispatch = tracing::Dispatch::new(collector);
+
+        let rt = tokio::runtime::Handle::current();
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+
+        // 1. Server with min_level = Some(Warn): 200 OK produces zero logs; 404 produces WARN.
+        let warn_ok_fut = make_svc("nc_warn", Some(LogLevel::Warn))
+            .oneshot(Request::get("/ok").body(Empty::<Bytes>::new()).unwrap());
+        let warn_404_fut = make_svc("nc_warn", Some(LogLevel::Warn))
+            .oneshot(Request::get("/not-found").body(Empty::<Bytes>::new()).unwrap());
+
+        // 2. Server with min_level = None: inherits global and logs INFO for 200 OK.
+        let global_ok_fut = make_svc("global_srv", None)
+            .oneshot(Request::get("/ok").body(Empty::<Bytes>::new()).unwrap());
+
+        // Run inside dispatcher scope cleanly via tracing::subscriber::with_default on sync handle?
+        // Note: `set_default` returns a `DefaultGuard` bound to the current thread, and we drive
+        // immediately on this single-threaded current_thread tokio test runtime.
+        drop(rt);
+        warn_ok_fut.await.unwrap();
+        warn_404_fut.await.unwrap();
+        global_ok_fut.await.unwrap();
+
+        let captured = events.lock().unwrap();
+        let nc_msgs: Vec<_> = captured
+            .iter()
+            .filter(|(_, m)| m.contains("nc_warn:"))
+            .collect();
+        assert_eq!(nc_msgs.len(), 1, "expected only 404 WARN for nc_warn, got {nc_msgs:?}");
+        assert_eq!(nc_msgs[0].0, tracing::Level::WARN);
+        assert!(nc_msgs[0].1.contains("404"));
+
+        let global_msgs: Vec<_> = captured
+            .iter()
+            .filter(|(_, m)| m.contains("global_srv:"))
+            .collect();
+        assert_eq!(global_msgs.len(), 2, "expected entry + response INFO for global_srv, got {global_msgs:?}");
+        assert!(global_msgs.iter().all(|(lvl, _)| *lvl == tracing::Level::INFO));
     }
 }

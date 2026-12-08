@@ -2780,3 +2780,150 @@ enabled = []
             );
         }
     }
+
+    #[test]
+    fn test_log_level_inheritance_and_logger_layer_validation() {
+        // 1. LogLevel parsing and severity ordering truth table
+        assert_eq!(LogLevel::parse("TRACE"), Some(LogLevel::Trace));
+        assert_eq!(LogLevel::parse("warning"), Some(LogLevel::Warn));
+        assert_eq!(LogLevel::parse("off"), Some(LogLevel::Off));
+        assert_eq!(LogLevel::parse("verbose"), None);
+
+        assert!(LogLevel::Trace.allows(tracing::Level::TRACE));
+        assert!(LogLevel::Warn.allows(tracing::Level::WARN));
+        assert!(LogLevel::Warn.allows(tracing::Level::ERROR));
+        assert!(!LogLevel::Warn.allows(tracing::Level::INFO));
+        assert!(!LogLevel::Off.allows(tracing::Level::ERROR));
+
+        // 2. Omitted global & server log_level stays None (inherits global filter unchanged)
+        let dir = std::env::temp_dir().join(format!("praeco_log_lvl_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_unset_path = dir.join("unset.toml");
+        std::fs::write(
+            &cfg_unset_path,
+            r#"
+            [[Server]]
+            name = "log_lvl_inherit_none"
+            enabled = true
+            protocol = "http"
+            service = "Echo"
+            ip = "127.0.0.1"
+            port = 8080
+            [Server.Layers]
+            enabled = ["Logger"]
+            "#,
+        )
+        .unwrap();
+        let cfg_unset = Config::load(cfg_unset_path.to_str().unwrap()).unwrap();
+        assert_eq!(cfg_unset.log_level, None);
+        assert_eq!(cfg_unset.servers[0].effective_log_level(), None);
+        assert_eq!(cfg_unset.servers[0].effective_logger_level(), None);
+        assert!(
+            cfg_unset.servers[0]
+                .metrics
+                .allows_server_log_level(tracing::Level::TRACE)
+        );
+
+        // 3. Global log_level inheritance + per-server override + [Server.Layers.Logger] override
+        let cfg_mixed_path = dir.join("mixed.toml");
+        std::fs::write(
+            &cfg_mixed_path,
+            r#"
+            log_level = "debug"
+
+            [[Server]]
+            name = "log_lvl_global_inherit"
+            enabled = true
+            protocol = "http"
+            service = "Echo"
+            ip = "127.0.0.1"
+            port = 8081
+            [Server.Layers]
+            enabled = ["Logger"]
+
+            [[Server]]
+            name = "log_lvl_warn_override"
+            enabled = true
+            protocol = "http"
+            service = "Echo"
+            log_level = "warn"
+            ip = "127.0.0.1"
+            port = 8082
+            [Server.Layers]
+            enabled = ["Logger"]
+
+            [[Server]]
+            name = "log_lvl_layer_override"
+            enabled = true
+            protocol = "http"
+            service = "Echo"
+            log_level = "warn"
+            ip = "127.0.0.1"
+            port = 8083
+            [Server.Layers]
+            enabled = ["Logger"]
+            [Server.Layers.Logger]
+            level = "error"
+            "#,
+        )
+        .unwrap();
+        let cfg_mixed = Config::load(cfg_mixed_path.to_str().unwrap()).unwrap();
+        assert_eq!(cfg_mixed.log_level, Some(LogLevel::Debug));
+        assert_eq!(
+            cfg_mixed.servers[0].effective_log_level(),
+            Some(LogLevel::Debug)
+        );
+        assert_eq!(
+            cfg_mixed.servers[0].effective_logger_level(),
+            Some(LogLevel::Debug)
+        );
+        assert_eq!(
+            cfg_mixed.servers[1].effective_log_level(),
+            Some(LogLevel::Warn)
+        );
+        assert_eq!(
+            cfg_mixed.servers[1].effective_logger_level(),
+            Some(LogLevel::Warn)
+        );
+        assert_eq!(
+            cfg_mixed.servers[2].effective_log_level(),
+            Some(LogLevel::Warn)
+        );
+        assert_eq!(
+            cfg_mixed.servers[2].effective_logger_level(),
+            Some(LogLevel::Error)
+        );
+
+        // 4. [Server.Layers.Logger] without "Logger" in enabled must fail closed
+        let mut bad_srv: ServerConfig = toml::from_str(
+            r#"
+            name = "log_lvl_layer_invalid"
+            enabled = true
+            protocol = "http"
+            service = "Echo"
+            ip = "127.0.0.1"
+            port = 8084
+            [Layers]
+            enabled = []
+            [Layers.Logger]
+            level = "warn"
+            "#,
+        )
+        .unwrap();
+        assert!(bad_srv.finalize().is_err());
+
+        // 5. Verify conf.d/03_nextcloud.toml parses with log_level = Warn
+        #[derive(Deserialize)]
+        struct ServerFragment {
+            #[serde(rename = "Server")]
+            servers: Vec<ServerConfig>,
+        }
+        let nextcloud_toml =
+            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../conf.d/03_nextcloud.toml"));
+        let fragment: ServerFragment = toml::from_str(nextcloud_toml).unwrap();
+        assert_eq!(fragment.servers.len(), 1);
+        assert_eq!(fragment.servers[0].name, "nextcloud");
+        assert_eq!(fragment.servers[0].log_level, Some(LogLevel::Warn));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }

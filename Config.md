@@ -19,6 +19,7 @@ Every parameter includes:
    - [Includes (`includes`)](#includes-includes)
    - [Tokio Worker Threads (`tokio_threads`)](#tokio-worker-threads-tokio_threads)
    - [Log Directory & Stdout Interaction (`log_dir`)](#log-directory--stdout-interaction-log_dir)
+   - [Global Log Level (`log_level`)](#global-log-level-log_level)
    - [PKI Base Object Identifier (`pki_base_oid`)](#pki-base-object-identifier-pki_base_oid)
    - [Process-Wide Response Cache (`[cache]`)](#process-wide-response-cache-cache)
      - [Optional Distributed L2 Cache (`[cache.l2]`)](#optional-distributed-l2-cache-cachel2)
@@ -212,6 +213,24 @@ log_dir = "/var/log/praeco"
 
 ---
 
+### Global Log Level (`log_level`)
+
+- **Data Type:** String (`"trace"`, `"debug"`, `"info"`, `"warn"`, `"error"`, `"off"` — case-insensitive; `"warning"` is accepted as an alias for `"warn"`)
+- **Requirement:** Optional
+- **Default Value:** `None` (inherits `RUST_LOG` if set, otherwise `"info"`)
+
+#### Detailed Mechanics & System Impact:
+- **Fallback Global Threshold:** Used as the default `EnvFilter` directive for both stdout and file logging when `RUST_LOG` is unset. When `RUST_LOG` is set in the environment, `RUST_LOG` continues to govern the global ceiling.
+- **Per-Server Inheritance:** Every `[[Server]]` block that omits its own `log_level` automatically inherits this root `log_level`. When both root `log_level` and `[[Server]].log_level` are omitted, the global filter (`RUST_LOG` or `"info"`) applies completely unchanged.
+- **Hot-Reload Note (`SIGHUP`):** Changes to root `log_level` only affect newly started subscribers on initial startup for global `EnvFilter`, whereas per-server `[[Server]].log_level` overrides update atomically on `SIGHUP` via lock-free `ServerMetrics` gates.
+
+```toml
+# Optional global default log level (overridden per server via [[Server]].log_level)
+log_level = "info"
+```
+
+---
+
 ### PKI Base Object Identifier (`pki_base_oid`)
 
 - **Data Type:** String (Dotted decimal ASN.1 OID notation, e.g. `"1.3.6.1.4.1.65111"`)
@@ -391,6 +410,7 @@ Multiple `[[Server]]` blocks can be declared to run distinct listeners (or tunne
 | :--- | :--- | :--- | :--- | :--- |
 | `name` | String | **Mandatory** | *None* | Unique name identifier. Leaked into `'static str` during initialization to allow zero-copy reference passing in middleware logs and metrics. Matches against TLS certificate resolvers. |
 | `enabled` | Boolean | Optional | `true` | When `false`, the server instance is completely ignored. No listener socket is bound, no tunnel is opened, and no memory structures are allocated. |
+| `log_level` | String | Optional | `None` *(inherits global)* | Per-server minimum log level (`"trace"`, `"debug"`, `"info"`, `"warn"`, `"error"`, `"off"`). Suppresses lower-severity access logs (`Logger`), `TraceLayer` response `INFO` logs, inbound/outbound `praeco::tls` handshake `INFO` logs, and span-scoped console/file events for this server (e.g. `log_level = "warn"` silences routine `200`/`304` and TLS handshake noise while preserving `4xx`/`5xx` warnings/errors and Prometheus/Admin metrics). When omitted, the global log level governs unchanged. Supports `SIGHUP` hot-reload. |
 | `graceful_shutdown_timeout_seconds` | Integer (`u64`) | Optional | `10` | Maximum time in seconds to drain in-flight HTTP/1.1, HTTP/2, HTTP/3 (`GOAWAY`), and Yamux tunnel connections on shutdown (`Ctrl-C`) or `SIGHUP` restart before remaining tasks are aborted. For plaintext HTTP listeners, the listening socket is released immediately so a restarted instance on the same port can bind without waiting for slow connection drains. |
 
 ---
@@ -1277,7 +1297,7 @@ All 20 middleware layer entries recognized in `[Server.Layers].enabled` (first e
 | `enabled` Name (Aliases) | Configuration Section | Purpose |
 | :--- | :--- | :--- |
 | `"TraceId"` | *None* | Extracts incoming W3C `traceparent` / `x-trace-id` or generates a new trace ID and attaches it to the tracing span (must be first if enabled). |
-| `"Logger"` | *None* | Structured request/response tracing with client IP, method, URI, status, and mapped roles. |
+| `"Logger"` | [`[Server.Layers.Logger]`](#serverlayerslogger) | Structured request/response tracing with client IP, method, URI, status, and mapped roles. |
 | `"Timing"` | *None* | Measures per-request processing duration and emits timing events via `tracing`. |
 | `"Counter"` | *None* | Atomic request counter with periodic request-count logging. |
 | `"AltSvc"` | *None* | Injects the `Alt-Svc` HTTP response header advertising HTTP/3 on the server's port. |
@@ -1300,6 +1320,13 @@ All 20 middleware layer entries recognized in `[Server.Layers].enabled` (first e
 ---
 
 ### Detailed Layer Reference
+
+#### `[Server.Layers.Logger]`
+> Optional tuning block for the `"Logger"` layer. Requires `"Logger"` to be present in `[Server.Layers].enabled` (fails closed at startup / `SIGHUP` otherwise).
+
+| Parameter | Data Type | Requirement | Default Value | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `level` *(alias `log_level`)* | String | Optional | `None` *(inherits `[[Server]].log_level` or global)* | Minimum log level for HTTP access logs emitted by `LoggerLayer` (`"trace"`, `"debug"`, `"info"`, `"warn"`, `"error"`, `"off"`). Overrides `[[Server]].log_level` only for HTTP request/response logs (`INFO` for `1xx`/`2xx`/`3xx`, `WARN` for `4xx` / blocked CORS preflights, `ERROR` for `5xx` / service errors) without altering `praeco::tls` or upstream span logging. When omitted, inherits `[[Server]].log_level` (or the global log level if that is also unset). |
 
 #### `[Server.Layers.MaxPayload]`
 | Parameter | Data Type | Requirement | Default Value | Description |

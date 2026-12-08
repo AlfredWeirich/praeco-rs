@@ -33,8 +33,9 @@ use crate::{
     BoxCloneSyncService, BoxCloneSyncServiceExt, BoxedCloneService, ConnectionHandler, SrvBody,
     SrvError,
     configuration::{
-        AuthenticationMethod, CompiledAllowedPathes, CompiledRbac, MiddlewareLayer, RateLimiter,
-        RouteBackendType, ServerConfig, ServerMetrics, ServiceType, TunnelConfig, UserRole,
+        AuthenticationMethod, CompiledAllowedPathes, CompiledRbac, LogLevel, MiddlewareLayer,
+        RateLimiter, RouteBackendType, ServerConfig, ServerMetrics, ServiceType, TunnelConfig,
+        UserRole,
     },
     connection_tracker::{AcquireError, ConnectionTracker},
     middleware::{
@@ -262,6 +263,7 @@ fn build_service_stack_internal(
         .static_name
         .ok_or_else(|| SrvError::Other(format!("{}: static_name missing", server_config.name)))?;
 
+    let logger_level = server_config.effective_logger_level();
     let has_outer_sanitizer = sanitizer_precedes_security_layers(&layers);
     let applied = apply_layers_internal(
         base_service,
@@ -273,6 +275,7 @@ fn build_service_stack_internal(
         &grpc_stream_policy,
         server_config.compiled_rbac.clone(),
         matches!(server_config.authentication, AuthenticationMethod::OptionalJwt),
+        logger_level,
         #[cfg(feature = "cache-l2-dragonfly")]
         custom_cache,
     )?;
@@ -310,6 +313,7 @@ fn build_service_stack_internal(
                     let safe_uri = crate::middleware::logger::sanitize_uri(request.uri());
                     let span = info_span!(
                         "request",
+                        server = %static_name,
                         otel.name = %format_args!("{method} {path}"),
                         http.method = %method,
                         http.uri = %safe_uri,
@@ -337,7 +341,9 @@ fn build_service_stack_internal(
                             response.status().as_u16(),
                             latency.as_millis() as u64,
                         );
-                        default_on_response.on_response(response, latency, span);
+                        if resp_metrics.allows_server_log_level(Level::INFO) {
+                            default_on_response.on_response(response, latency, span);
+                        }
                     },
                 ),
         )
@@ -594,6 +600,7 @@ pub fn apply_layers(
         &GrpcStreamPolicy::AllowAnyGrpcContentType,
         compiled_rbac,
         false,
+        None,
         #[cfg(feature = "cache-l2-dragonfly")]
         None,
     )
@@ -610,6 +617,7 @@ fn apply_layers_internal(
     grpc_stream_policy: &GrpcStreamPolicy,
     compiled_rbac: Option<Arc<CompiledRbac>>,
     optional_jwt: bool,
+    logger_level: Option<LogLevel>,
     #[cfg(feature = "cache-l2-dragonfly")] custom_cache: Option<Arc<crate::SharedResponseCache>>,
 ) -> Result<BoxedCloneService, SrvError> {
     let compression_enabled = layers
@@ -621,7 +629,9 @@ fn apply_layers_internal(
             MiddlewareLayer::TraceId => TraceIdLayer::new().layer(svc).boxed_clone_sync(),
             MiddlewareLayer::Timing => TimingLayer::new(server_name).layer(svc).boxed_clone_sync(),
             MiddlewareLayer::Counter => CountingLayer::new(server_name).layer(svc).boxed_clone_sync(),
-            MiddlewareLayer::Logger => LoggerLayer::new(server_name).layer(svc).boxed_clone_sync(),
+            MiddlewareLayer::Logger => LoggerLayer::with_level(server_name, logger_level)
+                .layer(svc)
+                .boxed_clone_sync(),
             MiddlewareLayer::PathSanitizer => PathSanitizerLayer::new(server_name)
                 .layer(svc)
                 .boxed_clone_sync(),
@@ -1064,7 +1074,9 @@ fn log_server_tls_negotiation(
     let is_resumed = matches!(session.handshake_kind(), Some(rustls::HandshakeKind::Resumed));
     crate::configuration::ServerMetrics::record_tls_handshake(server_name, is_pqc, is_resumed);
 
-    if !tracing::enabled!(target: "praeco::tls", Level::INFO) {
+    if !ServerMetrics::for_server(server_name).allows_server_log_level(Level::INFO)
+        || !tracing::enabled!(target: "praeco::tls", Level::INFO)
+    {
         return;
     }
     let tls = common::TlsNegotiationSummary::from_common_state(session);

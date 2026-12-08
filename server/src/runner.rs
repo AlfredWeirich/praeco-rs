@@ -28,7 +28,7 @@ use crate::{
     BoxedCloneService, ConnectionHandler, H3Body, SrvError,
     configuration::{
         AuthenticationMethod, CachedDescriptorPool, Config, Protocol, RoleVec, RouteBackendType,
-        ServerConfig, ServiceType, TunnelConfig, UserRole,
+        ServerConfig, ServerMetrics, ServiceType, TunnelConfig, UserRole,
     },
     connection_tracker::{AcquireError, ConnectionTracker},
     middleware::router::build_grpc_pool,
@@ -1654,7 +1654,9 @@ async fn handle_h3_connection(
         .as_ref()
         .and_then(|d| d.server_name.as_deref())
         .map(Arc::<str>::from);
-    if tracing::enabled!(target: "praeco::tls", tracing::Level::INFO) {
+    if ServerMetrics::for_server(server_name).allows_server_log_level(tracing::Level::INFO)
+        && tracing::enabled!(target: "praeco::tls", tracing::Level::INFO)
+    {
         let negotiated_alpn = handshake_data
             .as_ref()
             .and_then(|d| d.protocol.as_deref())
@@ -1992,7 +1994,9 @@ async fn run_tunnel_with_dynamic_state(
             )));
         }
     };
-    if tracing::enabled!(target: "praeco::tls", tracing::Level::INFO) {
+    if ServerMetrics::for_server(server_name).allows_server_log_level(tracing::Level::INFO)
+        && tracing::enabled!(target: "praeco::tls", tracing::Level::INFO)
+    {
         let (_, session) = tls_stream.get_ref();
         let tls = common::TlsNegotiationSummary::from_common_state(session);
         info!(
@@ -2436,6 +2440,130 @@ impl<'writer> tracing_subscriber::fmt::FormatFields<'writer> for FileFormatField
     }
 }
 
+/// Returns the default `EnvFilter` directive when `RUST_LOG` is unset.
+#[cfg(feature = "cli")]
+fn default_env_filter_directive(config: &Config) -> &'static str {
+    config
+        .log_level
+        .map_or("info", crate::configuration::LogLevel::as_str)
+}
+
+/// Span extension caching the owning server name captured from a span's `server` field.
+#[cfg(feature = "cli")]
+#[derive(Clone, Debug)]
+struct ServerSpanTag(String);
+
+/// Extracts a `server` field from span attributes or event fields (handling both `&str` and `%Display`).
+#[cfg(feature = "cli")]
+struct ServerFieldVisitor(Option<String>);
+
+#[cfg(feature = "cli")]
+impl tracing::field::Visit for ServerFieldVisitor {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "server" && !value.is_empty() {
+            self.0 = Some(value.to_string());
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "server" {
+            let formatted = format!("{value:?}");
+            let trimmed = formatted.trim_matches('"');
+            if !trimmed.is_empty() {
+                self.0 = Some(trimmed.to_string());
+            }
+        }
+    }
+}
+
+/// Per-layer `tracing` filter enforcing `[[Server]].log_level` overrides on both
+/// events carrying a `server` field (e.g. `praeco::tls`) and events inside a `server` span.
+///
+/// When no server defines a custom `log_level` override, `has_per_server_log_level_overrides()`
+/// short-circuits immediately so global filtering incurs negligible overhead.
+#[cfg(feature = "cli")]
+#[derive(Clone, Copy, Default)]
+struct PerServerLogFilter;
+
+#[cfg(feature = "cli")]
+impl<S> tracing_subscriber::layer::Filter<S> for PerServerLogFilter
+where
+    S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
+{
+    fn enabled(
+        &self,
+        meta: &tracing::Metadata<'_>,
+        cx: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        if !meta.is_event() || !ServerMetrics::has_per_server_log_level_overrides() {
+            return true;
+        }
+        if let Some(span_ref) = cx.lookup_current() {
+            for scope_span in span_ref.scope() {
+                if let Some(tag) = scope_span.extensions().get::<ServerSpanTag>() {
+                    return ServerMetrics::for_server(&tag.0)
+                        .allows_server_log_level(*meta.level());
+                }
+            }
+        }
+        true
+    }
+
+    fn event_enabled(
+        &self,
+        event: &tracing::Event<'_>,
+        cx: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        if !ServerMetrics::has_per_server_log_level_overrides() {
+            return true;
+        }
+        let level = *event.metadata().level();
+        let mut visitor = ServerFieldVisitor(None);
+        event.record(&mut visitor);
+        if let Some(server_name) = visitor.0 {
+            return ServerMetrics::for_server(&server_name).allows_server_log_level(level);
+        }
+        if let Some(scope) = cx.event_scope(event) {
+            for span in scope {
+                if let Some(tag) = span.extensions().get::<ServerSpanTag>() {
+                    return ServerMetrics::for_server(&tag.0).allows_server_log_level(level);
+                }
+            }
+        }
+        true
+    }
+
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut visitor = ServerFieldVisitor(None);
+        attrs.record(&mut visitor);
+        if let Some(server_name) = visitor.0
+            && let Some(span) = ctx.span(id)
+        {
+            span.extensions_mut().replace(ServerSpanTag(server_name));
+        }
+    }
+
+    fn on_record(
+        &self,
+        id: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut visitor = ServerFieldVisitor(None);
+        values.record(&mut visitor);
+        if let Some(server_name) = visitor.0
+            && let Some(span) = ctx.span(id)
+        {
+            span.extensions_mut().replace(ServerSpanTag(server_name));
+        }
+    }
+}
+
 /// Configures the global tracing subscriber for stdout, optional rolling file logging, and
 /// optional OpenTelemetry (`OTLP`) export.
 ///
@@ -2457,7 +2585,9 @@ pub fn setup_tracing(
     use opentelemetry_sdk::Resource;
     use opentelemetry_sdk::trace::SdkTracerProvider;
     use tracing_appender::rolling::RollingFileAppender;
-    use tracing_subscriber::{EnvFilter, Layer as _, Registry, fmt, layer::SubscriberExt as _};
+    use tracing_subscriber::{
+        EnvFilter, Layer as _, Registry, filter::FilterExt as _, fmt, layer::SubscriberExt as _,
+    };
 
     let log_dir = config.log_dir.as_deref();
     let enable_otlp = config.enable_opentelemetry.unwrap_or(false);
@@ -2468,8 +2598,10 @@ pub fn setup_tracing(
     let otel_log_level = config.otel_log_level.as_deref().unwrap_or("info");
     let otel_sample_ratio = config.otel_sample_ratio.unwrap_or(1.0);
 
-    let console_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let default_directive = default_env_filter_directive(config);
+    let console_filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(default_directive))
+        .and(PerServerLogFilter);
     let telemetry_filter = EnvFilter::new(otel_log_level);
 
     let stdout_layer = fmt::layer().with_ansi(true).with_filter(console_filter);
@@ -2520,13 +2652,14 @@ pub fn setup_tracing(
 
         let (non_blocking_appender, guard) = tracing_appender::non_blocking(file_appender);
 
+        let file_filter = EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| EnvFilter::new(default_directive))
+            .and(PerServerLogFilter);
         let file_layer = fmt::layer()
             .fmt_fields(FileFormatFields::default())
             .with_ansi(false)
             .with_writer(non_blocking_appender)
-            .with_filter(
-                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-            );
+            .with_filter(file_filter);
 
         let subscriber = Registry::default()
             .with(telemetry_layer)
@@ -3447,5 +3580,102 @@ mod tests {
             !file_out.contains('\x1b'),
             "file log must not contain ANSI escapes: {file_out}"
         );
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn test_per_server_log_filter_suppresses_info_when_warn_and_inherits_global() {
+        use std::io;
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::{
+            EnvFilter, Layer as _, Registry, filter::FilterExt as _, fmt,
+            layer::SubscriberExt as _,
+        };
+
+        #[derive(Clone, Default)]
+        struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+        impl SharedWriter {
+            fn into_string(self) -> String {
+                String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+            }
+        }
+        impl io::Write for SharedWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> fmt::MakeWriter<'a> for SharedWriter {
+            type Writer = SharedWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        // Configure unique test servers directly via Config::finalize + ServerMetrics.
+        let mut warn_srv = ServerConfig {
+            name: "nc_span_warn_filter_test".to_string(),
+            enabled: true,
+            protocol: Protocol::Http,
+            service: ServiceType::Echo,
+            log_level: Some(crate::configuration::LogLevel::Warn),
+            ip: Some("127.0.0.1".to_string()),
+            port: Some(8080),
+            ..ServerConfig::default()
+        };
+        warn_srv.finalize().unwrap();
+        // Ensure override is active even if another global config existed in this test binary.
+        warn_srv
+            .metrics
+            .set_server_log_level(Some(crate::configuration::LogLevel::Warn));
+
+        let mut inherit_srv = ServerConfig {
+            name: "other_inherit_filter_test".to_string(),
+            enabled: true,
+            protocol: Protocol::Http,
+            service: ServiceType::Echo,
+            log_level: None,
+            ip: Some("127.0.0.1".to_string()),
+            port: Some(8081),
+            ..ServerConfig::default()
+        };
+        inherit_srv.finalize().unwrap();
+        inherit_srv.metrics.set_server_log_level(None);
+
+        let buf = SharedWriter::default();
+        let filter = EnvFilter::new("info").and(super::PerServerLogFilter);
+        let layer = fmt::layer()
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .with_filter(filter);
+        let subscriber = Registry::default().with(layer);
+
+        tracing::subscriber::with_default(subscriber, || {
+            let warn_span = tracing::info_span!("request", server = %"nc_span_warn_filter_test");
+            {
+                let _enter = warn_span.enter();
+                tracing::info!(target: "praeco::tls", role = "client", "outbound tls info should be suppressed");
+                tracing::warn!(target: "praeco::tls", role = "client", "outbound tls warn should appear");
+            }
+            // Event carrying `server` field directly outside any span.
+            tracing::info!(target: "praeco::tls", server = %"nc_span_warn_filter_test", "top-level tls info suppressed");
+            tracing::warn!(target: "praeco::tls", server = %"nc_span_warn_filter_test", "top-level tls warn allowed");
+
+            let inherit_span = tracing::info_span!("request", server = %"other_inherit_filter_test");
+            {
+                let _enter = inherit_span.enter();
+                tracing::info!(target: "praeco::tls", role = "client", "inherited info should appear");
+            }
+        });
+
+        let out = buf.into_string();
+        assert!(!out.contains("outbound tls info should be suppressed"), "out: {out}");
+        assert!(out.contains("outbound tls warn should appear"), "out: {out}");
+        assert!(!out.contains("top-level tls info suppressed"), "out: {out}");
+        assert!(out.contains("top-level tls warn allowed"), "out: {out}");
+        assert!(out.contains("inherited info should appear"), "out: {out}");
     }
 }

@@ -76,6 +76,120 @@ pub enum Protocol {
     Https,
 }
 
+/// Configurable log threshold for global, per-server, or per-logger-layer filtering.
+///
+/// When omitted (`None`), Praeco inherits the active global log filter (`RUST_LOG`
+/// or the default `"info"` directive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LogLevel {
+    /// Emit `TRACE`, `DEBUG`, `INFO`, `WARN`, and `ERROR` events.
+    Trace,
+    /// Emit `DEBUG`, `INFO`, `WARN`, and `ERROR` events.
+    Debug,
+    /// Emit `INFO`, `WARN`, and `ERROR` events.
+    Info,
+    /// Emit `WARN` and `ERROR` events.
+    Warn,
+    /// Emit only `ERROR` events.
+    Error,
+    /// Suppress all log events for this scope.
+    Off,
+}
+
+impl LogLevel {
+    /// Parses a case-insensitive log level string (`trace`, `debug`, `info`, `warn`, `warning`, `error`, `off`).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "trace" => Some(Self::Trace),
+            "debug" => Some(Self::Debug),
+            "info" => Some(Self::Info),
+            "warn" | "warning" => Some(Self::Warn),
+            "error" => Some(Self::Error),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical lowercase directive string for this level.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Trace => "trace",
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+            Self::Off => "off",
+        }
+    }
+
+    /// Returns `true` if an event at `level` should be emitted under `self`.
+    ///
+    /// Uses an explicit severity match because `tracing::Level::Ord` orders by verbosity
+    /// (`ERROR < WARN < INFO < DEBUG < TRACE`).
+    pub const fn allows(self, level: tracing::Level) -> bool {
+        match self {
+            Self::Trace => true,
+            Self::Debug => matches!(
+                level,
+                tracing::Level::DEBUG
+                    | tracing::Level::INFO
+                    | tracing::Level::WARN
+                    | tracing::Level::ERROR
+            ),
+            Self::Info => matches!(
+                level,
+                tracing::Level::INFO | tracing::Level::WARN | tracing::Level::ERROR
+            ),
+            Self::Warn => matches!(level, tracing::Level::WARN | tracing::Level::ERROR),
+            Self::Error => matches!(level, tracing::Level::ERROR),
+            Self::Off => false,
+        }
+    }
+
+    const fn to_atomic_code(self) -> u8 {
+        match self {
+            Self::Trace => 1,
+            Self::Debug => 2,
+            Self::Info => 3,
+            Self::Warn => 4,
+            Self::Error => 5,
+            Self::Off => 6,
+        }
+    }
+
+    const fn from_atomic_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Trace),
+            2 => Some(Self::Debug),
+            3 => Some(Self::Info),
+            4 => Some(Self::Warn),
+            5 => Some(Self::Error),
+            6 => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for LogLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for LogLevel {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "invalid log_level '{raw}'; expected one of: trace, debug, info, warn, error, off"
+            ))
+        })
+    }
+}
+
 /// The base service type that sits at the bottom of the middleware stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[non_exhaustive]
@@ -141,6 +255,10 @@ pub struct Config {
     pub tokio_threads: Option<usize>,
     /// Directory where log files will be stored (if file logging is enabled).
     pub log_dir: Option<String>,
+    /// Optional global log level fallback used when `RUST_LOG` is unset and inherited
+    /// by servers that do not specify their own `log_level`.
+    #[serde(default)]
+    pub log_level: Option<LogLevel>,
     /// The base OID prefix for custom PKI extensions
     /// (e.g. `"2.25"` for UUID-based OIDs).
     pub pki_base_oid: Option<String>,
@@ -225,6 +343,10 @@ pub struct ServerConfig {
     /// Transport protocol (HTTP or HTTPS).
     #[serde(default)]
     pub protocol: Protocol,
+    /// Optional per-server minimum log level (`trace`, `debug`, `info`, `warn`, `error`, `off`).
+    /// When omitted (`None`), inherits the global `log_level` (or `RUST_LOG` / `"info"`).
+    #[serde(default)]
+    pub log_level: Option<LogLevel>,
     /// Authentication method (None, JWT, or ClientCert/mTLS).
     #[serde(default)]
     pub authentication: AuthenticationMethod,
@@ -335,6 +457,7 @@ impl Default for ServerConfig {
             service: ServiceType::default(),
             web_handler: None,
             protocol: Protocol::default(),
+            log_level: None,
             authentication: AuthenticationMethod::default(),
             oid_mapping: HashMap::new(),
             server_certs: None,
@@ -363,6 +486,8 @@ impl Default for ServerConfig {
 
 static SERVER_METRICS_REGISTRY: OnceLock<dashmap::DashMap<String, Arc<ServerMetrics>>> =
     OnceLock::new();
+static HAS_PER_SERVER_LOG_LEVEL_OVERRIDES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn metrics_registry() -> &'static dashmap::DashMap<String, Arc<ServerMetrics>> {
     SERVER_METRICS_REGISTRY.get_or_init(dashmap::DashMap::new)
@@ -443,6 +568,8 @@ pub struct ServerMetrics {
     pub tls_handshakes_resumed: std::sync::atomic::AtomicU64,
     /// Packed microsecond EMA state distinguishing uninitialized from 0 ms (`Q2-08`).
     ema_state: EmaState,
+    /// Effective per-server minimum log level encoded as an atomic code (`0` = inherit global).
+    effective_log_level_code: std::sync::atomic::AtomicU8,
 }
 
 impl ServerMetrics {
@@ -456,6 +583,40 @@ impl ServerMetrics {
             .or_insert_with(|| Arc::new(Self::default()))
             .value()
             .clone()
+    }
+
+    /// Updates the atomic per-server log-level override for fast runtime checks.
+    pub fn set_server_log_level(&self, level: Option<LogLevel>) {
+        let code = level.map_or(0, LogLevel::to_atomic_code);
+        self.effective_log_level_code
+            .store(code, std::sync::atomic::Ordering::Release);
+        if level.is_some() {
+            HAS_PER_SERVER_LOG_LEVEL_OVERRIDES.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Returns the active per-server minimum log level, or `None` when inheriting global.
+    #[inline]
+    pub fn server_log_level(&self) -> Option<LogLevel> {
+        LogLevel::from_atomic_code(
+            self.effective_log_level_code
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Returns `true` if `level` should be emitted for this server (`None` inherits global).
+    #[inline]
+    pub fn allows_server_log_level(&self, level: tracing::Level) -> bool {
+        match self.server_log_level() {
+            Some(min_level) => min_level.allows(level),
+            None => true,
+        }
+    }
+
+    /// Returns `true` if at least one active server has an explicit `log_level` override.
+    #[inline]
+    pub fn has_per_server_log_level_overrides() -> bool {
+        HAS_PER_SERVER_LOG_LEVEL_OVERRIDES.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[inline]
@@ -1121,6 +1282,16 @@ pub enum RateLimiter {
 
 /// Container for the ordered list of enabled layers and their per-layer
 /// configuration sections.
+/// Optional configuration for the [`Logger`](MiddlewareLayer::Logger) middleware layer.
+#[derive(Debug, Deserialize, Clone, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LoggerConfig {
+    /// Optional minimum log level for HTTP access logs emitted by `LoggerLayer`.
+    /// When omitted (`None`), falls back to the server's `log_level` or the global log level.
+    #[serde(default, alias = "log_level")]
+    pub level: Option<LogLevel>,
+}
+
 #[derive(Debug, Deserialize, Clone, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Layers {
@@ -1160,6 +1331,9 @@ pub struct Layers {
     /// Configuration for the [`Cache`](MiddlewareLayer::Cache) layer.
     #[serde(default, rename = "Cache", alias = "cache")]
     pub cache_config: Option<CacheLayerConfig>,
+    /// Configuration for the [`Logger`](MiddlewareLayer::Logger) layer.
+    #[serde(default, rename = "Logger", alias = "logger")]
+    pub logger_config: Option<LoggerConfig>,
 }
 
 // --- Helper Structures for Configuration ---
@@ -2951,6 +3125,9 @@ impl Config {
 
         // 4. Finalize individual server settings (e.g. compile regexes, load certs, validate layers)
         for server in config.servers.iter_mut() {
+            if server.log_level.is_none() {
+                server.log_level = config.log_level;
+            }
             server.finalize_with_registry(registry)?;
             if server.parsed_pki_base_oid.is_none() {
                 server.parsed_pki_base_oid = config.parsed_pki_base_oid.clone();
@@ -2964,6 +3141,18 @@ impl Config {
     pub fn update_global(arc_config: Arc<Config>) {
         crate::middleware::cache::configure_global_response_cache(arc_config.cache.as_ref());
         crate::tls_conf::update_certified_key_index(&arc_config.servers);
+        let mut has_per_server_overrides = false;
+        for server in &arc_config.servers {
+            let effective = server.effective_log_level();
+            server.metrics.set_server_log_level(effective);
+            if server.enabled && effective.is_some() {
+                has_per_server_overrides = true;
+            }
+        }
+        HAS_PER_SERVER_LOG_LEVEL_OVERRIDES.store(
+            has_per_server_overrides,
+            std::sync::atomic::Ordering::Release,
+        );
         if let Some(existing) = CONFIG.get() {
             existing.store(arc_config);
         } else if CONFIG.set(ArcSwap::new(arc_config)).is_err() {
@@ -3367,7 +3556,7 @@ impl ServerConfig {
             )));
         }
 
-        // 4.6 Validate Cache Layer Consistency & Service Restrictions
+        // 4.6 Validate Cache & Logger Layer Consistency & Service Restrictions
         let has_cache_layer = self
             .layers
             .enabled
@@ -3376,6 +3565,17 @@ impl ServerConfig {
         if !has_cache_layer && self.layers.cache_config.is_some() {
             return Err(Error::msg(format!(
                 "Configuration error in Server '{}': [Server.Layers.Cache] is configured, but 'Cache' is NOT in [Server.Layers.enabled]. Enable the 'Cache' layer to activate caching.",
+                self.name
+            )));
+        }
+        let has_logger_layer = self
+            .layers
+            .enabled
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case("Logger"));
+        if !has_logger_layer && self.layers.logger_config.is_some() {
+            return Err(Error::msg(format!(
+                "Configuration error in Server '{}': [Server.Layers.Logger] is configured, but 'Logger' is NOT in [Server.Layers.enabled]. Enable the 'Logger' layer or remove [Server.Layers.Logger].",
                 self.name
             )));
         }
@@ -3484,7 +3684,33 @@ impl ServerConfig {
             }
         }
 
+        // Apply atomic log-level gate immediately for standalone callers/tests without
+        // clobbering the active global config during a SIGHUP dry-run validation.
+        if Config::try_global().is_none() {
+            let effective = self.effective_log_level();
+            self.metrics.set_server_log_level(effective);
+            if effective.is_some() {
+                HAS_PER_SERVER_LOG_LEVEL_OVERRIDES
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+
         Ok(())
+    }
+
+    /// Returns the effective per-server minimum log level (`None` means inherit global).
+    pub fn effective_log_level(&self) -> Option<LogLevel> {
+        self.log_level
+    }
+
+    /// Returns the effective minimum log level for `LoggerLayer` (`[Server.Layers.Logger].level`
+    /// overrides `[[Server]].log_level`, which inherits global `None` when omitted).
+    pub fn effective_logger_level(&self) -> Option<LogLevel> {
+        self.layers
+            .logger_config
+            .as_ref()
+            .and_then(|cfg| cfg.level)
+            .or_else(|| self.effective_log_level())
     }
 
     /// Returns the socket address computed from the IP and port configuration.

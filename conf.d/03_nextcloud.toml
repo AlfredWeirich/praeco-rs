@@ -7,6 +7,7 @@
     protocol = "https"
     service = "Router"
     authentication = "None"
+    log_level = "warn"
 
     [Server.tunnel]
     target_url = "tls://localhost:7001"
