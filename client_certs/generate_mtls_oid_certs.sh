@@ -25,7 +25,7 @@ OUT_DIR="$SCRIPT_DIR"
 
 usage() {
     echo "Usage: $0 [-c <CommonName>] [-e <Email>] [-o <OID-Suffixes (comma-separated|none)>] [-s <ServerName>] [-b <BaseOID>] [-d <OutDir>]"
-    echo "Example: $0 -s wurzelwerk -c john.doe -e john@example.test -o 1,3 -d client_certs/wurzelwerk"
+    echo "Example: $0 -s example_gateway -c john.doe -e john@example.test -o 1,3 -d client_certs/example_gateway"
 }
 
 while getopts "c:e:o:b:s:d:h" flag; do

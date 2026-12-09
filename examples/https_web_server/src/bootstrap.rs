@@ -128,7 +128,7 @@ pub fn build_server_config_with_options(
         port: Some(port),
         protocol: Protocol::Https,
         authentication,
-        pki_base_oid: Some("1.3.6.1.4.1.65111".into()),
+        pki_base_oid: Some("1.3.6.1.4.1.32473".into()),
         oid_mapping: HashMap::from([
             ("1".into(), UserRole("Admin".into())),
             ("2".into(), UserRole("Viewer".into())),

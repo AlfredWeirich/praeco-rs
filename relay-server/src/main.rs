@@ -174,17 +174,31 @@ fn setup_tracing(
     }
 }
 
+/// Resolves the Relay Server configuration file path from process CLI arguments,
+/// `RELAY_CONFIG`/`CONFIG_DIR` environment variables, working directory, or
+/// `/etc/praeco/RelayConfig.toml` via [`common::config_path::resolve_config_path`].
+fn resolve_relay_config_path() -> Result<String> {
+    common::config_path::resolve_config_path(&common::config_path::ConfigPathSpec {
+        specific_env_var: "RELAY_CONFIG",
+        config_dir_subdir: "relay",
+        default_filename: "RelayConfig.toml",
+        local_candidates: &["RelayConfig.toml", "relay-server/RelayConfig.toml"],
+        system_fallback: std::path::Path::new("/etc/praeco/RelayConfig.toml"),
+    })
+    .map_err(anyhow::Error::from)
+}
+
 /// Entry point for the Relay Server.
 ///
 /// Loads the configuration, sets up observability, initializes the mTLS acceptor,
 /// and spawns the Data Plane (HTTPS traffic) and Control Plane (internal mTLS registration).
 #[tokio::main]
 async fn main() -> Result<()> {
-    let config_path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "RelayConfig.toml".to_string());
+    let config_path = resolve_relay_config_path()?;
     let config = RelayConfig::load(&config_path)?;
     let (_tracing_guard, tracer_provider) = setup_tracing(&config)?;
+
+    info!("Configuration loaded from: {}", config_path);
 
     // Install default crypto provider for rustls
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();

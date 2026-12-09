@@ -26,7 +26,7 @@
 //! This avoids buffering the entire body in memory.
 
 // Example curl commands for testing:
-// echo '{"status": "updated", "id": 123}' | gzip | curl -v --http2 -X PUT --cert client_certs/client.cert.pem --key client_certs/client.key.pem --cacert server_certs/self_signed/myca.pem -H "Authorization: Bearer $(cat ./jwt/token1.jwt)" -H "Content-Type: application/json" -H "Content-Encoding: gzip" --data-binary @- https://192.168.178.175:1337/ -H "Accept-Encoding: gzip" --output ./out.gz
+// echo '{"status": "updated", "id": 123}' | gzip | curl -v --http2 -X PUT --cert client_certs/client.cert.pem --key client_certs/client.key.pem --cacert server_certs/self_signed/myca.pem -H "Authorization: Bearer $(cat ./jwt/token1.jwt)" -H "Content-Type: application/json" -H "Content-Encoding: gzip" --data-binary @- https://127.0.0.1:1337/ -H "Accept-Encoding: gzip" --output ./out.gz
 // cat out.gz | gunzip
 // oder
 // echo '{"status": "updated", "id": 123}' | gzip | curl -v --http2 -X PUT \
@@ -39,7 +39,7 @@
 //   --data-binary @- \
 //   --compressed \
 //   --output ./out.json \
-//   https://192.168.178.175:1337/
+//   https://127.0.0.1:1337/
 
 // === Standard Library ===
 use std::{
@@ -308,7 +308,7 @@ where
 //  DECOMPRESSION LAYER (Incoming Requests)
 // ============================================================================
 
-// echo '{"status": "updated", "id": 123}' | gzip | curl -v --http2 -X PUT --cert client_certs/client.cert.pem --key client_certs/client.key.pem --cacert server_certs/self_signed/myca.pem -H "Authorization: Bearer $(cat ./jwt/token1.jwt)" -H "Content-Type: application/json" -H "Content-Encoding: gzip" --data-binary @- https://192.168.178.175:1337/
+// echo '{"status": "updated", "id": 123}' | gzip | curl -v --http2 -X PUT --cert client_certs/client.cert.pem --key client_certs/client.key.pem --cacert server_certs/self_signed/myca.pem -H "Authorization: Bearer $(cat ./jwt/token1.jwt)" -H "Content-Type: application/json" -H "Content-Encoding: gzip" --data-binary @- https://127.0.0.1:1337/
 
 /// A Tower [`Layer`] for **request** decompression.
 ///

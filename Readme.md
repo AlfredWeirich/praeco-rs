@@ -146,7 +146,7 @@ Here is a **minimal example** of a `Config.toml` that sets up a simple reverse p
 ```toml
 # Config.toml
 enable_opentelemetry = false
-pki_base_oid = "1.3.6.1.4.1.65111"
+pki_base_oid = "1.3.6.1.4.1.32473"
 
 [[Server]]
 name = "api_gateway"
@@ -417,7 +417,7 @@ otel_log_level = "info"
 # can also be overridden per [[Server]] block).
 # This acts as the root for interpreting client certificate extensions and JWT claims.
 # Private Enterprise Number (PEN)
-pki_base_oid = "1.3.6.1.4.1.65111"
+pki_base_oid = "1.3.6.1.4.1.32473"
 
 # Automatically include all server configurations from the conf.d directory
 includes = ["conf.d/*.toml"]

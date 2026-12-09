@@ -1553,8 +1553,8 @@ mod tests {
         let req_h2_login = Request::builder()
             .method(Method::POST)
             .version(hyper::Version::HTTP_2)
-            .uri("https://192.168.178.45:1339/auth/login?aud=praeco-admin")
-            .header(hyper::header::ORIGIN, "https://192.168.178.45:1339")
+            .uri("https://192.0.2.45:1339/auth/login?aud=praeco-admin")
+            .header(hyper::header::ORIGIN, "https://192.0.2.45:1339")
             .header("sec-fetch-site", "same-origin")
             .body(Full::new(Bytes::new()).map_err(SrvError::from).boxed())?;
         let resp_h2_login = idp.ready().await?.call(req_h2_login).await?;
@@ -1569,8 +1569,8 @@ mod tests {
         let req_h2_revoke = Request::builder()
             .method(Method::POST)
             .version(hyper::Version::HTTP_2)
-            .uri("https://192.168.178.45:1339/auth/revoke")
-            .header(hyper::header::ORIGIN, "https://192.168.178.45:1339")
+            .uri("https://192.0.2.45:1339/auth/revoke")
+            .header(hyper::header::ORIGIN, "https://192.0.2.45:1339")
             .header("sec-fetch-site", "same-origin")
             .body(Full::new(Bytes::new()).map_err(SrvError::from).boxed())?;
         let resp_h2_revoke = idp.ready().await?.call(req_h2_revoke).await?;
@@ -1580,7 +1580,7 @@ mod tests {
         let req_h2_cross = Request::builder()
             .method(Method::POST)
             .version(hyper::Version::HTTP_2)
-            .uri("https://192.168.178.45:1339/auth/login")
+            .uri("https://192.0.2.45:1339/auth/login")
             .header(hyper::header::ORIGIN, "https://evil.example.net")
             .body(Full::new(Bytes::new()).map_err(SrvError::from).boxed())?;
         let resp_h2_cross = idp.ready().await?.call(req_h2_cross).await?;
@@ -1588,22 +1588,22 @@ mod tests {
 
         // 4. Direct unit checks for scheme mismatch, Host/:authority conflict, duplicate/empty Host, malformed Origin
         let mut h = hyper::HeaderMap::new();
-        h.insert(hyper::header::ORIGIN, hyper::header::HeaderValue::from_static("http://192.168.178.45:1339"));
-        let https_uri: hyper::Uri = "https://192.168.178.45:1339/auth/login".parse()?;
+        h.insert(hyper::header::ORIGIN, hyper::header::HeaderValue::from_static("http://192.0.2.45:1339"));
+        let https_uri: hyper::Uri = "https://192.0.2.45:1339/auth/login".parse()?;
         assert!(verify_same_origin(&https_uri, &h).is_err(), "scheme downgrade must be blocked");
 
-        h.insert(hyper::header::ORIGIN, hyper::header::HeaderValue::from_static("https://192.168.178.45:1339"));
+        h.insert(hyper::header::ORIGIN, hyper::header::HeaderValue::from_static("https://192.0.2.45:1339"));
         h.insert(hyper::header::HOST, hyper::header::HeaderValue::from_static("other.example:1339"));
         assert!(verify_same_origin(&https_uri, &h).is_err(), "conflicting Host and :authority must be blocked");
 
         let mut h_dup = hyper::HeaderMap::new();
-        h_dup.insert(hyper::header::ORIGIN, hyper::header::HeaderValue::from_static("https://192.168.178.45:1339"));
-        h_dup.append(hyper::header::HOST, hyper::header::HeaderValue::from_static("192.168.178.45:1339"));
-        h_dup.append(hyper::header::HOST, hyper::header::HeaderValue::from_static("192.168.178.45:1339"));
+        h_dup.insert(hyper::header::ORIGIN, hyper::header::HeaderValue::from_static("https://192.0.2.45:1339"));
+        h_dup.append(hyper::header::HOST, hyper::header::HeaderValue::from_static("192.0.2.45:1339"));
+        h_dup.append(hyper::header::HOST, hyper::header::HeaderValue::from_static("192.0.2.45:1339"));
         assert!(verify_same_origin(&"/auth/login".parse()?, &h_dup).is_err(), "duplicate Host headers must be rejected");
 
         let mut h_bad_origin = hyper::HeaderMap::new();
-        h_bad_origin.insert(hyper::header::ORIGIN, hyper::header::HeaderValue::from_static("https://evil@192.168.178.45:1339"));
+        h_bad_origin.insert(hyper::header::ORIGIN, hyper::header::HeaderValue::from_static("https://evil@192.0.2.45:1339"));
         assert!(verify_same_origin(&https_uri, &h_bad_origin).is_err(), "Origin with userinfo must be rejected");
 
         Ok(())

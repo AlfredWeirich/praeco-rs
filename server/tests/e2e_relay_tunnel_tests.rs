@@ -79,13 +79,13 @@ fn build_external_client_tls_connector(
 ///
 /// Verifies:
 /// 1. Mutual TLS Control Plane authentication and SAN verification between Praeco and Relay.
-/// 2. `REGISTER wurzelwerk.api.aweirich.eu PROXY_V2` negotiation and `SessionMap` registration.
+/// 2. `REGISTER api.example.test PROXY_V2` negotiation and `SessionMap` registration.
 /// 3. External client connecting from allowed IP `198.51.100.42:54321` negotiates end-to-end
 ///    TLS 1.3 + HTTP/2 (`h2`) with Praeco through the zero-knowledge Relay Server.
 /// 4. Praeco's `IpFilter` receives the real external client IP (`198.51.100.42`) via `PROXY v2`
 ///    and permits the request, while blocking a second external client from denied IP
 ///    `198.51.100.99:54321` with `403 Forbidden`.
-/// 5. Unregistered SNI (`wurzelwerk.admin.aweirich.eu`) is rejected at the Relay Data Plane.
+/// 5. Unregistered SNI (`admin.example.test`) is rejected at the Relay Data Plane.
 #[tokio::test]
 async fn test_e2e_praeco_gateway_and_relay_server_full_tunnel_pipeline() {
     ensure_crypto_provider();
@@ -102,7 +102,7 @@ async fn test_e2e_praeco_gateway_and_relay_server_full_tunnel_pipeline() {
 
         [Server.tunnel]
         target_url = "tls://localhost:7001"
-        sni_domain = "wurzelwerk.api.aweirich.eu"
+        sni_domain = "api.example.test"
         ca_cert_path = "{relay_ca}"
         client_cert_path = "{client_cert}"
         client_key_path = "{client_key}"
@@ -211,17 +211,17 @@ async fn test_e2e_praeco_gateway_and_relay_server_full_tunnel_pipeline() {
         .expect("run_tunnel_over_stream");
     });
 
-    // Wait until Relay Server has registered `wurzelwerk.api.aweirich.eu` in `session_map`
+    // Wait until Relay Server has registered `api.example.test` in `session_map`
     tokio::time::timeout(Duration::from_secs(2), async {
-        while !session_map.contains_key("wurzelwerk.api.aweirich.eu") {
+        while !session_map.contains_key("api.example.test") {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("Relay Server must register wurzelwerk.api.aweirich.eu");
+    .expect("Relay Server must register api.example.test");
 
     let route_entry = session_map
-        .get("wurzelwerk.api.aweirich.eu")
+        .get("api.example.test")
         .expect("tunnel route entry");
     assert!(
         route_entry.supports_proxy_v2,
@@ -250,7 +250,7 @@ async fn test_e2e_praeco_gateway_and_relay_server_full_tunnel_pipeline() {
 
         // External client performs end-to-end TLS 1.3 handshake with ALPN `h2`
         let ext_connector = build_external_client_tls_connector(&pki, vec![b"h2".to_vec()]);
-        let target_sni = ServerName::try_from("wurzelwerk.api.aweirich.eu".to_string()).unwrap();
+        let target_sni = ServerName::try_from("api.example.test".to_string()).unwrap();
         let ext_tls = ext_connector
             .connect(target_sni, ext_client_io)
             .await
@@ -267,7 +267,7 @@ async fn test_e2e_praeco_gateway_and_relay_server_full_tunnel_pipeline() {
 
         let req = Request::builder()
             .method(Method::GET)
-            .uri("https://wurzelwerk.api.aweirich.eu/name?client=external")
+            .uri("https://api.example.test/name?client=external")
             .header("accept-encoding", "gzip")
             .body(Empty::<Bytes>::new())
             .unwrap();
@@ -296,11 +296,11 @@ async fn test_e2e_praeco_gateway_and_relay_server_full_tunnel_pipeline() {
         );
         let _ = resp.into_body().collect().await.unwrap();
 
-        // Coalesced HTTP/2 request for another domain over the `wurzelwerk.api.aweirich.eu` tunnel
+        // Coalesced HTTP/2 request for another domain over the `api.example.test` tunnel
         // must be rejected with `421 Misdirected Request` before Inspection/Rbac layers.
         let misdirected_req = Request::builder()
             .method(Method::GET)
-            .uri("https://wurzelwerk.admin.aweirich.eu/admin")
+            .uri("https://admin.example.test/admin")
             .body(Empty::<Bytes>::new())
             .unwrap();
         let misdirected_resp = h2_sender
@@ -312,7 +312,7 @@ async fn test_e2e_praeco_gateway_and_relay_server_full_tunnel_pipeline() {
         // Connection remains usable for requests matching the tunnel's registered `sni_domain`.
         let followup_req = Request::builder()
             .method(Method::GET)
-            .uri("https://wurzelwerk.api.aweirich.eu/health")
+            .uri("https://api.example.test/health")
             .body(Empty::<Bytes>::new())
             .unwrap();
         let followup_resp = h2_sender
@@ -343,7 +343,7 @@ async fn test_e2e_praeco_gateway_and_relay_server_full_tunnel_pipeline() {
         });
 
         let ext_connector = build_external_client_tls_connector(&pki, vec![b"http/1.1".to_vec()]);
-        let target_sni = ServerName::try_from("wurzelwerk.api.aweirich.eu".to_string()).unwrap();
+        let target_sni = ServerName::try_from("api.example.test".to_string()).unwrap();
         let ext_tls = ext_connector
             .connect(target_sni, ext_client_io)
             .await
@@ -359,7 +359,7 @@ async fn test_e2e_praeco_gateway_and_relay_server_full_tunnel_pipeline() {
         let req = Request::builder()
             .method(Method::GET)
             .uri("/name")
-            .header("host", "wurzelwerk.api.aweirich.eu")
+            .header("host", "api.example.test")
             .body(Empty::<Bytes>::new())
             .unwrap();
         let resp = h1_sender
@@ -394,7 +394,7 @@ async fn test_e2e_praeco_gateway_and_relay_server_full_tunnel_pipeline() {
 
         let ext_connector = build_external_client_tls_connector(&pki, vec![b"http/1.1".to_vec()]);
         let unregistered_sni =
-            ServerName::try_from("wurzelwerk.admin.aweirich.eu".to_string()).unwrap();
+            ServerName::try_from("admin.example.test".to_string()).unwrap();
         let res = ext_connector.connect(unregistered_sni, ext_client_io).await;
         assert!(
             res.is_err(),
@@ -418,7 +418,7 @@ async fn test_e2e_praeco_gateway_and_relay_server_full_tunnel_pipeline() {
 ///    connection from `198.51.100.77` is rejected before TLS handshake, whereas a connection
 ///    from a different external IP (`198.51.100.88`) succeeds concurrently over the same
 ///    Yamux session.
-/// 3. When Praeco establishes a new Control Plane session for the same SNI (`wurzelwerk.api.aweirich.eu`),
+/// 3. When Praeco establishes a new Control Plane session for the same SNI (`api.example.test`),
 ///    Relay atomically replaces the route with an incremented generation and routes new traffic
 ///    to the new Praeco tunnel instance.
 #[tokio::test]
@@ -436,7 +436,7 @@ async fn test_e2e_per_ip_connection_limit_via_proxy_v2_and_session_failover() {
 
         [Server.tunnel]
         target_url = "tls://localhost:7001"
-        sni_domain = "wurzelwerk.api.aweirich.eu"
+        sni_domain = "api.example.test"
         ca_cert_path = "{relay_ca}"
         client_cert_path = "{client_cert}"
         client_key_path = "{client_key}"
@@ -529,15 +529,15 @@ async fn test_e2e_per_ip_connection_limit_via_proxy_v2_and_session_failover() {
     });
 
     tokio::time::timeout(Duration::from_secs(2), async {
-        while !session_map.contains_key("wurzelwerk.api.aweirich.eu") {
+        while !session_map.contains_key("api.example.test") {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("wurzelwerk.api.aweirich.eu registered");
+    .expect("api.example.test registered");
 
     let gen_1 = session_map
-        .get("wurzelwerk.api.aweirich.eu")
+        .get("api.example.test")
         .unwrap()
         .generation;
 
@@ -559,7 +559,7 @@ async fn test_e2e_per_ip_connection_limit_via_proxy_v2_and_session_failover() {
     let ext_connector = build_external_client_tls_connector(&pki, vec![b"h2".to_vec()]);
     let c1_tls = ext_connector
         .connect(
-            ServerName::try_from("wurzelwerk.api.aweirich.eu".to_string()).unwrap(),
+            ServerName::try_from("api.example.test".to_string()).unwrap(),
             c1_io,
         )
         .await
@@ -576,7 +576,7 @@ async fn test_e2e_per_ip_connection_limit_via_proxy_v2_and_session_failover() {
         .send_request(
             Request::builder()
                 .method(Method::GET)
-                .uri("https://wurzelwerk.api.aweirich.eu/health")
+                .uri("https://api.example.test/health")
                 .body(Empty::<Bytes>::new())
                 .unwrap(),
         )
@@ -602,7 +602,7 @@ async fn test_e2e_per_ip_connection_limit_via_proxy_v2_and_session_failover() {
 
         let c2_res = ext_connector
             .connect(
-                ServerName::try_from("wurzelwerk.api.aweirich.eu".to_string()).unwrap(),
+                ServerName::try_from("api.example.test".to_string()).unwrap(),
                 c2_io,
             )
             .await;
@@ -630,7 +630,7 @@ async fn test_e2e_per_ip_connection_limit_via_proxy_v2_and_session_failover() {
 
         let c3_tls = ext_connector
             .connect(
-                ServerName::try_from("wurzelwerk.api.aweirich.eu".to_string()).unwrap(),
+                ServerName::try_from("api.example.test".to_string()).unwrap(),
                 c3_io,
             )
             .await
@@ -647,7 +647,7 @@ async fn test_e2e_per_ip_connection_limit_via_proxy_v2_and_session_failover() {
             .send_request(
                 Request::builder()
                     .method(Method::GET)
-                    .uri("https://wurzelwerk.api.aweirich.eu/health")
+                    .uri("https://api.example.test/health")
                     .body(Empty::<Bytes>::new())
                     .unwrap(),
             )
@@ -668,7 +668,7 @@ async fn test_e2e_per_ip_connection_limit_via_proxy_v2_and_session_failover() {
 
     // Wait for Relay Control Plane to detect EOF on Session #1 and remove the old route
     tokio::time::timeout(Duration::from_secs(2), async {
-        while session_map.contains_key("wurzelwerk.api.aweirich.eu") {
+        while session_map.contains_key("api.example.test") {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -716,7 +716,7 @@ async fn test_e2e_per_ip_connection_limit_via_proxy_v2_and_session_failover() {
 
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if let Some(entry) = session_map.get("wurzelwerk.api.aweirich.eu")
+            if let Some(entry) = session_map.get("api.example.test")
                 && entry.generation > gen_1
             {
                 break;

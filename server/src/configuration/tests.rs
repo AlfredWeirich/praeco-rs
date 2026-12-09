@@ -488,7 +488,7 @@
             preserve_upstream = true
         "#;
         let layers_cfg: Layers = toml::from_str(toml_str).unwrap();
-        let layers = layers_cfg.build_middleware_layers("nextcloud").unwrap();
+        let layers = layers_cfg.build_middleware_layers("files_proxy").unwrap();
         match &layers[1] {
             MiddlewareLayer::SecurityHeaders(cfg) => {
                 assert!(cfg.preserve_upstream);
@@ -572,162 +572,150 @@
     }
 
     #[test]
-    fn test_chatapp_admin_rbac_and_idp_allowed_pathes() {
-        for config_path in [
-            "../conf.d/01_chatapp.toml.template",
-            "../conf.d/01_chatapp.toml.local.template",
-            "../conf.d/01_chatapp.toml",
-        ] {
-            let toml_str = std::fs::read_to_string(config_path)
-                .unwrap_or_else(|e| panic!("Failed to read {}: {}", config_path, e));
-            let value: toml::Value = toml::from_str(&toml_str).unwrap();
-            let servers_arr = value
-                .get("Server")
-                .and_then(|v| v.as_array())
-                .expect("Expected [[Server]] array in config");
+    fn test_example_gateway_rbac_cache_order_and_idp_allowed_pathes() {
+        let config_path = "../conf.d/01_example_gateway.toml";
+        let toml_str = std::fs::read_to_string(config_path)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {}", config_path, e));
+        let value: toml::Value = toml::from_str(&toml_str).unwrap();
+        let servers_arr = value
+            .get("Server")
+            .and_then(|v| v.as_array())
+            .expect("Expected [[Server]] array in config");
 
-            let servers: Vec<ServerConfig> = servers_arr
-                .iter()
-                .map(|v| v.clone().try_into().expect("Failed to deserialize ServerConfig"))
-                .collect();
+        let servers: Vec<ServerConfig> = servers_arr
+            .iter()
+            .map(|v| v.clone().try_into().expect("Failed to deserialize ServerConfig"))
+            .collect();
 
-            // 1. Verify wurzelwerk_admin RBAC rules
-            let admin_srv = servers
-                .iter()
-                .find(|s| s.name == "wurzelwerk_admin")
-                .expect("wurzelwerk_admin missing");
-            let rbac = CompiledRbac::from_raw(admin_srv.rbac.as_ref().unwrap()).unwrap();
+        // 1. Verify example_admin RBAC rules
+        let admin_srv = servers
+            .iter()
+            .find(|s| s.name == "example_admin")
+            .expect("example_admin missing");
+        let rbac = CompiledRbac::from_raw(admin_srv.rbac.as_ref().unwrap()).unwrap();
 
-            let seller_allowed = [
-                "/api/Logout",
-                "/api/WhoAmI",
-                "/api/GetAdminConversations",
-                "/api/AdminGetMembers",
-                "/api/GetAdminOrders",
-                "/api/AdminUpdateOrderStatus",
-                "/api/AdminGetProducts",
-                "/api/AdminAddProduct",
-                "/api/AdminDeleteProduct",
-                "/api/AdminGetRides",
-                "/api/AdminGetRideRequests",
-                "/api/AdminGetRideBookings",
-                "/api/AdminDeleteRide",
-                "/api/AdminDeleteRideReq",
-            ];
-            for path in &seller_allowed {
-                let roles = rbac.match_path(path).expect(path);
-                assert!(
-                    roles.contains(&UserRole("Seller".to_string())),
-                    "Expected Seller to be allowed on {} in {}",
+        let operator_allowed = [
+            "/api/Logout",
+            "/api/whoami",
+            "/api/orders",
+            "/api/orders/update",
+        ];
+        for path in &operator_allowed {
+            let roles = rbac.match_path(path).expect(path);
+            assert!(
+                roles.contains(&UserRole("Operator".to_string())),
+                "Expected Operator to be allowed on {} in {}",
+                path,
+                config_path
+            );
+        }
+
+        // Every other POST path in AllowedPathes must strictly require Admin only
+        let admin_post_paths = admin_srv
+            .allowed_pathes
+            .as_ref()
+            .unwrap()
+            .post
+            .as_ref()
+            .unwrap();
+        for path in admin_post_paths.keys() {
+            if !operator_allowed.contains(&path.as_str()) {
+                let roles = rbac
+                    .match_path(path)
+                    .unwrap_or_else(|| panic!("Missing RBAC rule for {} in {}", path, config_path));
+                assert_eq!(
+                    roles,
+                    &[UserRole("Admin".to_string())],
+                    "Endpoint {} must be restricted to Admin only in {}",
                     path,
                     config_path
                 );
             }
+        }
 
-            // Every other POST path in AllowedPathes must strictly require Admin only
-            let admin_post_paths = admin_srv
-                .allowed_pathes
-                .as_ref()
-                .unwrap()
-                .post
-                .as_ref()
-                .unwrap();
-            for path in admin_post_paths.keys() {
-                if !seller_allowed.contains(&path.as_str()) {
-                    let roles = rbac
-                        .match_path(path)
-                        .unwrap_or_else(|| panic!("Missing RBAC rule for {} in {}", path, config_path));
-                    assert_eq!(
-                        roles,
-                        &[UserRole("Admin".to_string())],
-                        "Endpoint {} must be restricted to Admin only in {}",
-                        path,
-                        config_path
-                    );
-                }
-            }
+        // 1.5 Verify example_gateway & example_admin Cache layer configuration & ordering
+        let gw_srv = servers
+            .iter()
+            .find(|s| s.name == "example_gateway")
+            .expect("example_gateway missing");
+        let gw_cache_idx = gw_srv
+            .layers
+            .enabled
+            .iter()
+            .position(|l| l == "Cache")
+            .expect("Cache layer missing in example_gateway");
+        let gw_conc_idx = gw_srv
+            .layers
+            .enabled
+            .iter()
+            .position(|l| l == "ConcurrencyLimit")
+            .expect("ConcurrencyLimit layer missing in example_gateway");
+        assert!(
+            gw_cache_idx < gw_conc_idx,
+            "Cache must appear before ConcurrencyLimit in example_gateway ({})",
+            config_path
+        );
 
-            // 1.5 Verify wurzelwerk & wurzelwerk_admin Cache layer configuration & ordering
-            let gw_srv = servers
-                .iter()
-                .find(|s| s.name == "wurzelwerk")
-                .expect("wurzelwerk missing");
-            let gw_cache_idx = gw_srv
-                .layers
-                .enabled
-                .iter()
-                .position(|l| l == "Cache")
-                .expect("Cache layer missing in wurzelwerk");
-            let gw_conc_idx = gw_srv
-                .layers
-                .enabled
-                .iter()
-                .position(|l| l == "ConcurrencyLimit")
-                .expect("ConcurrencyLimit layer missing in wurzelwerk");
-            assert!(
-                gw_cache_idx < gw_conc_idx,
-                "Cache must appear before ConcurrencyLimit in wurzelwerk ({})",
-                config_path
-            );
-
-            let cache_idx = admin_srv
-                .layers
-                .enabled
-                .iter()
-                .position(|l| l == "Cache")
-                .expect("Cache layer missing in wurzelwerk_admin");
-            let rbac_idx = admin_srv
-                .layers
-                .enabled
-                .iter()
-                .position(|l| l == "Rbac")
-                .expect("Rbac layer missing in wurzelwerk_admin");
-            let conc_idx = admin_srv
-                .layers
-                .enabled
-                .iter()
-                .position(|l| l == "ConcurrencyLimit")
-                .expect("ConcurrencyLimit layer missing in wurzelwerk_admin");
-            assert!(
-                cache_idx > rbac_idx && cache_idx < conc_idx,
-                "Cache must appear after Rbac and before ConcurrencyLimit in {}",
-                config_path
-            );
+        let cache_idx = admin_srv
+            .layers
+            .enabled
+            .iter()
+            .position(|l| l == "Cache")
+            .expect("Cache layer missing in example_admin");
+        let rbac_idx = admin_srv
+            .layers
+            .enabled
+            .iter()
+            .position(|l| l == "Rbac")
+            .expect("Rbac layer missing in example_admin");
+        let conc_idx = admin_srv
+            .layers
+            .enabled
+            .iter()
+            .position(|l| l == "ConcurrencyLimit")
+            .expect("ConcurrencyLimit layer missing in example_admin");
+        assert!(
+            cache_idx > rbac_idx && cache_idx < conc_idx,
+            "Cache must appear after Rbac and before ConcurrencyLimit in {}",
+            config_path
+        );
+        admin_srv
+            .layers
+            .validate_middleware_order()
+            .unwrap_or_else(|e| panic!("Invalid middleware order in {}: {}", config_path, e));
+        let cache_cfg = CompiledCacheConfig::from_raw(
             admin_srv
                 .layers
-                .validate_middleware_order()
-                .unwrap_or_else(|e| panic!("Invalid middleware order in {}: {}", config_path, e));
-            let cache_cfg = CompiledCacheConfig::from_raw(
-                admin_srv
-                    .layers
-                    .cache_config
-                    .as_ref()
-                    .expect("Cache config missing in wurzelwerk_admin"),
-                &admin_srv.name,
-            )
-            .unwrap();
-            let admin_rule = cache_cfg
-                .match_request("GET", "/admin/index.html")
-                .expect("Cache rule for /admin/index.html missing");
-            assert_eq!(admin_rule.respect_cache_control, Some(false));
-            assert!(cache_cfg.match_request("GET", "/favicon.ico").is_some());
-            assert!(cache_cfg.match_request("GET", "/apple-touch-icon.png").is_some());
-            assert!(cache_cfg.match_request("GET", "/api/GetPraecoStatus").is_none());
+                .cache_config
+                .as_ref()
+                .expect("Cache config missing in example_admin"),
+            &admin_srv.name,
+        )
+        .unwrap();
+        let admin_rule = cache_cfg
+            .match_request("GET", "/admin/index.html")
+            .expect("Cache rule for /admin/index.html missing");
+        assert_eq!(admin_rule.respect_cache_control, Some(false));
+        assert!(cache_cfg.match_request("GET", "/favicon.ico").is_some());
+        assert!(cache_cfg.match_request("GET", "/apple-touch-icon.png").is_some());
+        assert!(cache_cfg.match_request("GET", "/api/status").is_none());
 
-            // 2. Verify wurzelwerk_idp AllowedPathes & Layers
-            let idp_srv = servers
-                .iter()
-                .find(|s| s.name == "wurzelwerk_idp")
-                .expect("wurzelwerk_idp missing");
-            let idp_paths = CompiledAllowedPathes::from_raw(idp_srv.allowed_pathes.as_ref().unwrap()).unwrap();
-            assert!(idp_paths.is_allowed("GET", "/.well-known/jwks.json", ""));
-            assert!(idp_paths.is_allowed("GET", "/auth/login_page", "aud=admin-dashboard"));
-            assert!(idp_paths.is_allowed("GET", "/auth/status", "session=abc_123&poll_secret=xyz-456"));
-            assert!(idp_paths.is_allowed("POST", "/auth/login", "aud=admin-dashboard"));
-            assert!(idp_paths.is_allowed("POST", "/auth/confirm", "session=abc_123&code=234-567"));
-            assert!(idp_paths.is_allowed("POST", "/auth/revoke", ""));
-            assert!(!idp_paths.is_allowed("GET", "/admin", ""));
-        }
+        // 2. Verify example_idp AllowedPathes & Layers
+        let idp_srv = servers
+            .iter()
+            .find(|s| s.name == "example_idp")
+            .expect("example_idp missing");
+        let idp_paths = CompiledAllowedPathes::from_raw(idp_srv.allowed_pathes.as_ref().unwrap()).unwrap();
+        assert!(idp_paths.is_allowed("GET", "/.well-known/jwks.json", ""));
+        assert!(idp_paths.is_allowed("GET", "/auth/login_page", "aud=admin-dashboard"));
+        assert!(idp_paths.is_allowed("GET", "/auth/status", "session=abc_123&poll_secret=xyz-456"));
+        assert!(idp_paths.is_allowed("POST", "/auth/login", "aud=admin-dashboard"));
+        assert!(idp_paths.is_allowed("POST", "/auth/confirm", "session=abc_123&code=234-567"));
+        assert!(idp_paths.is_allowed("POST", "/auth/revoke", ""));
+        assert!(!idp_paths.is_allowed("GET", "/admin", ""));
+
+        // 3. Verify repo-root Config.toml + conf.d/*.toml loads cleanly fail-closed
+        Config::load("../Config.toml").expect("Root Config.toml + conf.d/*.toml must load cleanly");
     }
 
     #[test]
@@ -956,7 +944,7 @@
         std::fs::write(
             &cfg_path,
             r#"
-pki_base_oid = "1.3.6.1.4.1.65111"
+pki_base_oid = "1.3.6.1.4.1.32473"
 
 [[Server]]
 name = "uses_global_fallback"
@@ -980,11 +968,11 @@ enabled = []
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             loaded.parsed_pki_base_oid.as_deref(),
-            Some(&[1, 3, 6, 1, 4, 1, 65111][..])
+            Some(&[1, 3, 6, 1, 4, 1, 32473][..])
         );
         assert_eq!(
             loaded.servers[0].parsed_pki_base_oid.as_deref(),
-            Some(&[1, 3, 6, 1, 4, 1, 65111][..])
+            Some(&[1, 3, 6, 1, 4, 1, 32473][..])
         );
         assert_eq!(
             loaded.servers[1].parsed_pki_base_oid.as_deref(),
@@ -1510,7 +1498,7 @@ enabled = []
         assert!(validate_idp_cookie_and_redirect(&base_params("__Host-jwt", None, "/"), "idp").is_ok());
         assert!(
             validate_idp_cookie_and_redirect(
-                &base_params("admin-jwt", Some("192.168.178.45"), "https://192.168.178.45:1338/admin"),
+                &base_params("admin-jwt", Some("192.0.2.45"), "https://192.0.2.45:1338/admin"),
                 "idp"
             )
             .is_ok()
@@ -2912,18 +2900,81 @@ enabled = []
         .unwrap();
         assert!(bad_srv.finalize().is_err());
 
-        // 5. Verify conf.d/03_nextcloud.toml parses with log_level = Warn
+        // 5. Verify conf.d/01_example_gateway.toml parses with example_reverse_proxy having log_level = Warn
         #[derive(Deserialize)]
         struct ServerFragment {
             #[serde(rename = "Server")]
             servers: Vec<ServerConfig>,
         }
-        let nextcloud_toml =
-            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../conf.d/03_nextcloud.toml"));
-        let fragment: ServerFragment = toml::from_str(nextcloud_toml).unwrap();
-        assert_eq!(fragment.servers.len(), 1);
-        assert_eq!(fragment.servers[0].name, "nextcloud");
-        assert_eq!(fragment.servers[0].log_level, Some(LogLevel::Warn));
+        let example_toml = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../conf.d/01_example_gateway.toml"
+        ));
+        let fragment: ServerFragment = toml::from_str(example_toml).unwrap();
+        let reverse_proxy = fragment
+            .servers
+            .iter()
+            .find(|s| s.name == "example_reverse_proxy")
+            .expect("example_reverse_proxy missing in 01_example_gateway.toml");
+        assert_eq!(reverse_proxy.log_level, Some(LogLevel::Warn));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_config_reference_toml_parses_and_finalizes_all_service_types() {
+        let mut reg = crate::ServiceRegistry::new();
+        reg.register_service("ref_embedded_handler", dummy_registered_service())
+            .expect("register ref_embedded_handler");
+        reg.register_service("ref_web_app", dummy_registered_service())
+            .expect("register ref_web_app");
+
+        let ref_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../Config.reference.toml");
+        let cfg = Config::load_with_registry(ref_path, Some(&reg))
+            .expect("Config.reference.toml must load and finalize cleanly");
+
+        assert_eq!(cfg.tokio_threads, Some(8));
+        assert_eq!(cfg.pki_base_oid.as_deref(), Some("1.3.6.1.4.1.32473"));
+        assert!(cfg.parsed_pki_base_oid.is_some());
+        let cache = cfg.cache.as_ref().expect("global [cache] must be present");
+        let l2 = cache.l2.as_ref().expect("global [cache.l2] must be present");
+        assert!(!l2.enabled);
+
+        assert_eq!(cfg.servers.len(), 6);
+        let service_types: Vec<&ServiceType> = cfg.servers.iter().map(|s| &s.service).collect();
+        assert!(service_types.contains(&&ServiceType::Router));
+        assert!(service_types.contains(&&ServiceType::Web));
+        assert!(service_types.contains(&&ServiceType::Idp));
+        assert!(service_types.contains(&&ServiceType::StaticFiles));
+        assert!(service_types.contains(&&ServiceType::Admin));
+        assert!(service_types.contains(&&ServiceType::Echo));
+        assert!(cfg.servers.iter().all(|s| !s.enabled));
+
+        let router_srv = cfg
+            .servers
+            .iter()
+            .find(|s| s.name == "ref_router_gateway")
+            .expect("ref_router_gateway missing");
+        let backend_types: Vec<&RouteBackendType> = router_srv
+            .parsed_routes
+            .iter()
+            .map(|r| &r.backend_type)
+            .collect();
+        for expected in [
+            RouteBackendType::GrpcPassthrough,
+            RouteBackendType::GrpcTranscoding,
+            RouteBackendType::Rest,
+            RouteBackendType::Aggregate,
+            RouteBackendType::Web,
+            RouteBackendType::StaticFiles,
+            RouteBackendType::Redirect,
+            RouteBackendType::Mock,
+            RouteBackendType::Admin,
+        ] {
+            assert!(
+                backend_types.contains(&&expected),
+                "Missing RouteBackendType::{:?} in Config.reference.toml",
+                expected
+            );
+        }
     }

@@ -1565,7 +1565,7 @@ mod tests {
     #[tokio::test]
     async fn test_admin_json_status_reports_circuit_breaker_states() {
         let srv = build_mock_server_config();
-        let uri: Uri = "https://wurzelwerk.admin.aweirich.eu/api/GetPraecoStatus"
+        let uri: Uri = "https://admin.example.test/api/GetPraecoStatus"
             .parse()
             .unwrap();
         let headers = HeaderMap::new();

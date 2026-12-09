@@ -19,22 +19,41 @@ USAGE:
     ./${SCRIPT_NAME} [OPTIONS] [CONFIG_FILE] [-- EXTRA_CARGO_ARGS...]
 
 OPTIONS:
+    -c, --config <FILE>        Path to configuration file
     -l, --log-level <LEVEL>    Set log level (error, warn, info, debug, trace) [default: info]
     -r, --release              Run in optimized release mode [default]
     -d, --debug                Run in unoptimized debug mode (faster compilation)
     -h, --help                 Print this help message and exit
 
 ARGUMENTS:
-    [CONFIG_FILE]              Optional path to configuration file (default: RelayConfig.toml)
+    [CONFIG_FILE]              Optional path to configuration file
+                               Cascade: CLI -> RELAY_CONFIG -> CONFIG_DIR/relay/RelayConfig.toml
+                                        -> ../config/relay/RelayConfig.toml
+                                        -> ./relay-server/RelayConfig.toml
+                                        -> ./RelayConfig.toml -> /etc/praeco/RelayConfig.toml
+
+ENVIRONMENT VARIABLES:
+    RELAY_CONFIG               Explicit path to RelayConfig.toml
+    CONFIG_DIR                 Central config directory containing relay/RelayConfig.toml
+    CERTS_DIR                  Central certificates directory (default: ../certs or /etc/praeco/certs)
 
 EXAMPLES:
     ./${SCRIPT_NAME}
     ./${SCRIPT_NAME} -l trace
-    ./${SCRIPT_NAME} -l trace ./relay-server/RelayConfig.toml
+    ./${SCRIPT_NAME} -c ./relay-server/RelayConfig.toml -l trace
     ./${SCRIPT_NAME} --debug -l debug
     ./${SCRIPT_NAME} --help
 
 EOF
+}
+
+canonicalize_file_if_present() {
+    local target="$1"
+    if [[ -n "$target" && "$target" != /* && -f "$target" ]]; then
+        printf '%s/%s' "$(cd "$(dirname "$target")" && pwd)" "$(basename "$target")"
+    else
+        printf '%s' "$target"
+    fi
 }
 
 # Parse command-line arguments
@@ -44,8 +63,25 @@ while [[ $# -gt 0 ]]; do
             show_help
             exit 0
             ;;
+        -c|--config)
+            if [[ -n "${2:-}" && "$2" != -* ]]; then
+                CONFIG_FILE="$2"
+                shift 2
+            else
+                echo "❌ Fehler: Option $1 erfordert einen Dateipfad." >&2
+                exit 1
+            fi
+            ;;
+        --config=*)
+            CONFIG_FILE="${1#*=}"
+            if [[ -z "$CONFIG_FILE" ]]; then
+                echo "❌ Fehler: Option --config= erfordert einen Dateipfad." >&2
+                exit 1
+            fi
+            shift
+            ;;
         -l|--log-level)
-            if [[ -n "$2" && "$2" != -* ]]; then
+            if [[ -n "${2:-}" && "$2" != -* ]]; then
                 LOG_LEVEL="$2"
                 shift 2
             else
@@ -88,18 +124,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-CARGO_FLAGS=()
-if [[ "$BUILD_MODE" == "release" ]]; then
-    CARGO_FLAGS+=("--release")
-fi
-
-RUN_ARGS=()
-if [[ -n "$CONFIG_FILE" ]]; then
-    RUN_ARGS+=("$CONFIG_FILE")
-fi
-if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
-    RUN_ARGS+=("${EXTRA_ARGS[@]}")
-fi
+CONFIG_FILE="$(canonicalize_file_if_present "$CONFIG_FILE")"
 
 if [[ -f "$ROOT_DIR/.env" ]]; then
     set -a
@@ -108,11 +133,46 @@ if [[ -f "$ROOT_DIR/.env" ]]; then
     set +a
 fi
 
-DEFAULT_CERTS_DIR="$(cd "$ROOT_DIR/../certs" 2>/dev/null && pwd || echo "$ROOT_DIR/../certs")"
-CERTS_DIR="${CERTS_DIR:-$DEFAULT_CERTS_DIR}"
+if [[ -z "${CERTS_DIR:-}" ]]; then
+    if [[ -d "$ROOT_DIR/../certs" ]]; then
+        CERTS_DIR="$(cd "$ROOT_DIR/../certs" && pwd)"
+    elif [[ -d "/etc/praeco/certs" ]]; then
+        CERTS_DIR="/etc/praeco/certs"
+    else
+        CERTS_DIR="$ROOT_DIR/../certs"
+    fi
+fi
 export CERTS_DIR
 if [[ -d "$CERTS_DIR" ]]; then
     find "$CERTS_DIR" -type f \( -name "*.key" -o -name "*_private.pem" -o -name "privkey*.pem" \) -exec chmod 600 {} + 2>/dev/null || true
+fi
+
+if [[ -z "$CONFIG_FILE" ]]; then
+    if [[ -n "${RELAY_CONFIG:-}" ]]; then
+        CONFIG_FILE="$(canonicalize_file_if_present "$RELAY_CONFIG")"
+    elif [[ -n "${CONFIG_DIR:-}" ]]; then
+        CONFIG_FILE="${CONFIG_DIR%/}/relay/RelayConfig.toml"
+    elif [[ -f "$ROOT_DIR/../config/relay/RelayConfig.toml" ]]; then
+        CONFIG_FILE="$(cd "$ROOT_DIR/../config/relay" && pwd)/RelayConfig.toml"
+    elif [[ -f "$ROOT_DIR/relay-server/RelayConfig.toml" ]]; then
+        CONFIG_FILE="./relay-server/RelayConfig.toml"
+    elif [[ -f "$ROOT_DIR/RelayConfig.toml" ]]; then
+        CONFIG_FILE="RelayConfig.toml"
+    elif [[ -f "/etc/praeco/RelayConfig.toml" ]]; then
+        CONFIG_FILE="/etc/praeco/RelayConfig.toml"
+    else
+        CONFIG_FILE="./relay-server/RelayConfig.toml"
+    fi
+fi
+
+CARGO_FLAGS=()
+if [[ "$BUILD_MODE" == "release" ]]; then
+    CARGO_FLAGS+=("--release")
+fi
+
+RUN_ARGS=("$CONFIG_FILE")
+if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
+    RUN_ARGS+=("${EXTRA_ARGS[@]}")
 fi
 
 export RUST_LOG="warn,praeco_relay_server=${LOG_LEVEL},relay::data_plane=${LOG_LEVEL},relay::control_plane=${LOG_LEVEL},praeco::tls=${LOG_LEVEL}"
@@ -131,9 +191,9 @@ if [[ "$(uname -s)" == "Linux" && "${EUID:-$(id -u)}" -ne 0 ]]; then
     fi
 fi
 
+cd "$ROOT_DIR"
+
 echo "🚀 Starte Praeco Relay Server (Modus: ${BUILD_MODE}, Log-Level: ${LOG_LEVEL})..."
-if [[ -n "$CONFIG_FILE" ]]; then
-    echo "📄 Konfiguration: ${CONFIG_FILE}"
-fi
+echo "📄 Konfiguration: ${CONFIG_FILE}"
 
 exec cargo run -p praeco-relay-server "${CARGO_FLAGS[@]}" -- "${RUN_ARGS[@]}"

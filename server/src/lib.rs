@@ -1590,15 +1590,15 @@ mod tests {
 
     #[test]
     fn test_parse_authority_host_and_normalize_sni_host() {
-        assert_eq!(normalize_sni_host(" wurzelwerk.idp.aweirich.eu. "), "wurzelwerk.idp.aweirich.eu");
-        assert_eq!(parse_authority_host("wurzelwerk.idp.aweirich.eu"), Some("wurzelwerk.idp.aweirich.eu"));
-        assert_eq!(parse_authority_host("WURZELWERK.IDP.AWEIRICH.EU.:443"), Some("WURZELWERK.IDP.AWEIRICH.EU"));
+        assert_eq!(normalize_sni_host(" idp.example.test. "), "idp.example.test");
+        assert_eq!(parse_authority_host("idp.example.test"), Some("idp.example.test"));
+        assert_eq!(parse_authority_host("IDP.EXAMPLE.TEST.:443"), Some("IDP.EXAMPLE.TEST"));
         assert_eq!(parse_authority_host("[::1]:8443"), Some("[::1]"));
         assert_eq!(parse_authority_host("[::1]"), Some("[::1]"));
         assert_eq!(parse_authority_host(""), None);
         assert_eq!(parse_authority_host("."), None);
-        assert_eq!(parse_authority_host("user@wurzelwerk.idp.aweirich.eu"), None);
-        assert_eq!(parse_authority_host("wurzelwerk.idp.aweirich.eu:notaport"), None);
+        assert_eq!(parse_authority_host("user@idp.example.test"), None);
+        assert_eq!(parse_authority_host("idp.example.test:notaport"), None);
         assert_eq!(parse_authority_host("127.0.0.1:80:90"), None);
     }
 
@@ -1619,11 +1619,11 @@ mod tests {
             None,
             Arc::new(HashMap::new()),
         )
-        .with_expected_sni(Some(Arc::from("wurzelwerk.idp.aweirich.eu")));
+        .with_expected_sni(Some(Arc::from("idp.example.test")));
 
         // 1. Matching :authority (with uppercase, port, trailing dot) succeeds
         let ok_req = Request::builder()
-            .uri("https://WURZELWERK.IDP.AWEIRICH.EU.:443/auth/login_page")
+            .uri("https://IDP.EXAMPLE.TEST.:443/auth/login_page")
             .body(Full::new(Bytes::new()).map_err(SrvError::from).boxed())
             .unwrap();
         let ok_resp = sni_handler.clone().handle(ok_req).await.unwrap();
@@ -1631,7 +1631,7 @@ mod tests {
 
         // 2. Mismatched coalesced :authority returns 421 Misdirected Request with no-store
         let mismatch_req = Request::builder()
-            .uri("https://wurzelwerk.admin.aweirich.eu/admin")
+            .uri("https://admin.example.test/admin")
             .body(Full::new(Bytes::new()).map_err(SrvError::from).boxed())
             .unwrap();
         let mismatch_resp = sni_handler.clone().handle(mismatch_req).await.unwrap();
@@ -1646,8 +1646,8 @@ mod tests {
 
         // 3. Conflicting :authority and Host header -> 421 Misdirected Request
         let conflict_req = Request::builder()
-            .uri("https://wurzelwerk.idp.aweirich.eu/auth/login_page")
-            .header(hyper::header::HOST, "wurzelwerk.admin.aweirich.eu")
+            .uri("https://idp.example.test/auth/login_page")
+            .header(hyper::header::HOST, "admin.example.test")
             .body(Full::new(Bytes::new()).map_err(SrvError::from).boxed())
             .unwrap();
         let conflict_resp = sni_handler.clone().handle(conflict_req).await.unwrap();
@@ -1656,8 +1656,8 @@ mod tests {
         // 4. Duplicate Host header -> 421 Misdirected Request
         let dup_host_req = Request::builder()
             .uri("/auth/login_page")
-            .header(hyper::header::HOST, "wurzelwerk.idp.aweirich.eu")
-            .header(hyper::header::HOST, "wurzelwerk.admin.aweirich.eu")
+            .header(hyper::header::HOST, "idp.example.test")
+            .header(hyper::header::HOST, "admin.example.test")
             .body(Full::new(Bytes::new()).map_err(SrvError::from).boxed())
             .unwrap();
         let dup_host_resp = sni_handler.clone().handle(dup_host_req).await.unwrap();

@@ -1,7 +1,7 @@
 ###############################################################################
 # GLOBAL SYSTEM SETTINGS
 ###############################################################################
-pki_base_oid = "1.3.6.1.4.1.65111"
+pki_base_oid = "1.3.6.1.4.1.32473"
 enable_opentelemetry = true
 jaeger_endpoint = "http://localhost:4317"
 otel_log_level = "info"
@@ -19,7 +19,7 @@ service = "Router"
 ###### TUNNEL MODE######
 [Server.tunnel]
 target_url = "tls://localhost:7001"
-sni_domain = "api.aweirich.eu"
+sni_domain = "api.example.test"
 max_yamux_streams = 4096
 proxy_protocol = true
 

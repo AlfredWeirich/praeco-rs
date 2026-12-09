@@ -1441,7 +1441,7 @@ mod tests {
             common::client::ClientPoolConfig::default(),
         );
         let matched_params = matchit::Params::new();
-        let req_uri: Uri = "https://nextcloud.aweirich.eu/".parse().unwrap();
+        let req_uri: Uri = "https://files.example.test/".parse().unwrap();
 
         for inbound_version in [Version::HTTP_2, Version::HTTP_3] {
             let response = handle_http_proxy(
@@ -1453,7 +1453,7 @@ mod tests {
                 &req_uri,
                 &matched_params,
                 None,
-                "nextcloud",
+                "files_proxy",
                 &client,
                 Some(Duration::from_secs(5)),
             )

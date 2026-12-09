@@ -16,6 +16,7 @@
 //! | [`Claims`] | The JWT payload structure (subject, expiration, OIDs). |
 //! | [`build_tls_client_config`] | Build a Rustls `ClientConfig` (with optional mTLS). |
 //! | [`build_root_store`] | Build a `RootCertStore` from system + custom CAs. |
+//! | [`config_path`] | Shared configuration file lookup cascade for Praeco binaries. |
 
 // === External Crates ===
 #[cfg(any(feature = "tls", feature = "jwt"))]
@@ -34,6 +35,7 @@ use serde::{Deserialize, Serialize};
 
 // Note: tracing 'info' was unused, so it was removed.
 
+pub mod config_path;
 #[cfg(feature = "crl")]
 pub mod crl;
 #[cfg(any(test, feature = "test-pki"))]

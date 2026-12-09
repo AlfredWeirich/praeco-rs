@@ -233,7 +233,7 @@ log_level = "info"
 
 ### PKI Base Object Identifier (`pki_base_oid`)
 
-- **Data Type:** String (Dotted decimal ASN.1 OID notation, e.g. `"1.3.6.1.4.1.65111"`)
+- **Data Type:** String (Dotted decimal ASN.1 OID notation, e.g. `"1.3.6.1.4.1.32473"`)
 - **Requirement:** Optional (Mandatory if certificate OID role mapping or JWT OID claims are used)
 - **Default Value:** `None`
 
@@ -241,12 +241,12 @@ log_level = "info"
 - **Under the Hood:** During `Config::load` and `ServerConfig::finalize`, Praeco parses each numeric component into an optimized vector of 64-bit integers (`Vec<u64>`). If the string contains non-numeric segments or invalid characters, startup fails immediately.
 - **Global Fallback & Per-Server Override:** `pki_base_oid` can be configured globally in `Config.toml` as a default fallback and optionally overridden per `[[Server]]` block (useful when different servers use different client CAs / PKIs).
 - **OID Extraction from Certificates:** When an incoming client certificate is verified during an mTLS handshake, Praeco's ASN.1 parser (`extract_oids_from_cert_with_base`) scans all X.509 extensions against the listener's effective `pki_base_oid`.
-- **Prefix Matching:** An extension is recognized as an authorization OID only if its integer sequence starts with `pki_base_oid`. The final component is extracted as the role suffix (e.g. OID `1.3.6.1.4.1.65111.1` yields suffix `"1"`).
+- **Prefix Matching:** An extension is recognized as an authorization OID only if its integer sequence starts with `pki_base_oid`. The final component is extracted as the role suffix (e.g. OID `1.3.6.1.4.1.32473.1` yields suffix `"1"`).
 - **What happens if omitted?** If `pki_base_oid` is omitted from both the `[[Server]]` block and `Config.toml`, Praeco cannot extract role suffixes from client certificates. Any client authenticating via mTLS will receive the fallback role **`Guest`**, regardless of what extensions are in the certificate.
 
 ```toml
-# Private Enterprise Number (PEN) assigned by IANA: 65111
-pki_base_oid = "1.3.6.1.4.1.65111"
+# Documentation Private Enterprise Number (PEN, RFC 5612): 32473
+pki_base_oid = "1.3.6.1.4.1.32473"
 ```
 
 ---
@@ -1533,7 +1533,7 @@ The Praeco Relay Server operates as a standalone public TCP/SNI edge router.
 
 ```toml
 tokio_threads = 16
-pki_base_oid = "1.3.6.1.4.1.65111"
+pki_base_oid = "1.3.6.1.4.1.32473"
 log_dir = "/var/log/praeco" # Logs to stdout AND /var/log/praeco/praeco.YYYY-MM-DD.log
 
 [[Server]]
@@ -1655,11 +1655,11 @@ duration_micros = 10000
 key_by = "identity"
 
 [Server.AllowedPathes.POST]
-"/chat.ChatService/*" = ["^/chat\\.ChatService/[a-zA-Z0-9]+$"]
+"/order.OrderService/*" = ["^/order\\.OrderService/[a-zA-Z0-9]+$"]
 
 [Server.rbac]
-"/chat.ChatService/Admin*" = ["Admin"]
-"/chat.ChatService/UpdateRoomProduct" = ["Admin", "Seller"]
+"/order.OrderService/Admin*" = ["Admin"]
+"/order.OrderService/UpdateOrder" = ["Admin", "Seller"]
 
 [Server.ReverseRoutes."/"]
 upstreams = ["https://127.0.0.1:50051"]
@@ -1687,7 +1687,7 @@ Requires building `praeco-rs` with `--features cache-l2-dragonfly`. Shows both c
 # 1. Process-wide cache settings (root of Config.toml, shared across servers)
 # ---------------------------------------------------------------------------
 enable_opentelemetry = false
-pki_base_oid = "1.3.6.1.4.1.65111"
+pki_base_oid = "1.3.6.1.4.1.32473"
 
 [cache]
 enabled = true

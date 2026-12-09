@@ -6,7 +6,7 @@ set -euo pipefail
 # ==============================================================================
 #
 # WICHTIGER HINWEIS:
-#   Für Tests OHNE laufenden Claims-Webhook muss in `conf.d/01_chatapp.toml`
+#   Für Tests OHNE laufenden Claims-Webhook muss in `conf.d/01_example_gateway.toml`
 #   unter `[Server.IdpParams]` zwingend Folgendes konfiguriert sein:
 #
 #       on_webhook_failure = "fallback_to_cert"
@@ -29,7 +29,7 @@ set -euo pipefail
 #   CA_PASS="..."                     # Optional: Passphrase für ca.key (sonst CA_PASSPHRASE / Default)
 #   ADMIN_CERT="/tmp/admin-test.pem"
 #   ADMIN_KEY="/tmp/admin-test.key"
-#   ADMIN_OID="1.3.6.1.4.1.65111.1"
+#   ADMIN_OID="1.3.6.1.4.1.32473.1"
 #   AUDIENCE="admin-dashboard"
 # ==============================================================================
 
@@ -51,9 +51,9 @@ CA_CERT="${CA_CERT:-$CERTS/ca.pem}"
 CA_KEY="${CA_KEY:-$CERTS/ca.key}"
 ADMIN_CERT="${ADMIN_CERT:-/tmp/admin-test.pem}"
 ADMIN_KEY="${ADMIN_KEY:-/tmp/admin-test.key}"
-ADMIN_OID="${ADMIN_OID:-1.3.6.1.4.1.65111.1}"
+ADMIN_OID="${ADMIN_OID:-1.3.6.1.4.1.32473.1}"
 AUDIENCE="${AUDIENCE:-admin-dashboard}"
-export CA_PASS="${CA_PASS:-${CA_PASSPHRASE:-chatapp123}}"
+export CA_PASS="${CA_PASS:-${CA_PASSPHRASE:-changeit}}"
 
 REGEN_CERT=false
 for arg in "$@"; do
@@ -148,7 +148,7 @@ do_curl() {
 cat <<'EOF'
 ================================================================================
 HINWEIS (Tests ohne laufenden Claims-Webhook):
-  In `conf.d/01_chatapp.toml` unter `[Server.IdpParams]` muss
+  In `conf.d/01_example_gateway.toml` unter `[Server.IdpParams]` muss
       on_webhook_failure = "fallback_to_cert"
   gesetzt sein (oder `claims_webhook_url` auskommentiert sein).
 ================================================================================
@@ -351,7 +351,7 @@ fi
 do_curl "$IDP/auth/status?session=$SID" -H "X-Poll-Secret: $POLL_SECRET" --cacert "$CA_CERT"
 assert_status "$HTTP_STATUS" "404" "3.9 Replay-Schutz: zweiter Poll auf verbrauchte Session -> 404"
 
-# --- Testcase 4: Zugriff auf geschützten Service (wurzelwerk_admin) -----------
+# --- Testcase 4: Zugriff auf geschützten Service (example_admin) --------------
 
 section "4. Geschützter Service-Zugriff ($ADMIN/api/GetPraecoStatus)"
 
@@ -373,7 +373,7 @@ do_curl -X POST "$IDP/auth/revoke" \
     --cacert "$CA_CERT"
 assert_status "$HTTP_STATUS" "200" "5.1 POST /auth/revoke mit Bearer-Token"
 
-# 5.2 Widerrufenes Token wird auf wurzelwerk_admin sofort abgelehnt
+# 5.2 Widerrufenes Token wird auf example_admin sofort abgelehnt
 do_curl "$ADMIN/api/GetPraecoStatus" \
     -H "Authorization: Bearer $TOKEN" \
     --cacert "$CA_CERT"

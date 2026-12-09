@@ -223,8 +223,8 @@ struct Cli {
     )]
     method: String,
 
-    /// Server address in `host:port` format (e.g. `192.168.178.31:1337`).
-    #[clap(short = 'u', long, default_value = "192.168.178.31:1337")]
+    /// Server address in `host:port` format (e.g. `127.0.0.1:1337`).
+    #[clap(short = 'u', long, default_value = "127.0.0.1:1337")]
     uri: String,
 
     /// Request path appended to the URI (e.g. `/`, `/api/health`).
@@ -370,9 +370,9 @@ fn read_jwt(cli: &Cli) -> Result<Option<String>, Error> {
 ///
 /// # Example
 ///
-/// With `-s mtls -u 192.168.178.31:1337 -p /api/health`:
+/// With `-s mtls -u 127.0.0.1:1337 -p /api/health`:
 ///
-/// → `https://192.168.178.31:1337/api/health`
+/// → `https://127.0.0.1:1337/api/health`
 fn build_uri(cli: &Cli) -> Result<Uri, Error> {
     let scheme = match cli.security {
         Protocol::Https | Protocol::Mtls | Protocol::Jwt => "https",

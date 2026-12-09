@@ -13,10 +13,10 @@ use std::net::IpAddr;
             .unwrap();
         let cert_der = certs.first().unwrap();
         let allowed_snis = extract_allowed_snis(cert_der);
-        assert!(allowed_snis.contains(&"wurzelwerk.api.aweirich.eu".to_string()));
-        assert!(allowed_snis.contains(&"wurzelwerk.onboarding.aweirich.eu".to_string()));
-        assert!(allowed_snis.contains(&"wurzelwerk.admin.aweirich.eu".to_string()));
-        assert!(allowed_snis.contains(&"wurzelwerk.idp.aweirich.eu".to_string()));
+        assert!(allowed_snis.contains(&"api.example.test".to_string()));
+        assert!(allowed_snis.contains(&"onboarding.example.test".to_string()));
+        assert!(allowed_snis.contains(&"admin.example.test".to_string()));
+        assert!(allowed_snis.contains(&"idp.example.test".to_string()));
     }
 
     #[tokio::test]
@@ -82,7 +82,7 @@ use std::net::IpAddr;
         let domain = rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();
         let mut tls_stream = connector.connect(domain, client_io).await.unwrap();
 
-        let reg_cmd = "REGISTER wurzelwerk.onboarding.aweirich.eu\n";
+        let reg_cmd = "REGISTER onboarding.example.test\n";
         tls_stream.write_all(reg_cmd.as_bytes()).await.unwrap();
         tls_stream.flush().await.unwrap();
 
@@ -736,7 +736,7 @@ use std::net::IpAddr;
 
         // Register SNI allowed by praeco_client_pem
         tls_client
-            .write_all(b"REGISTER wurzelwerk.api.aweirich.eu PROXY_V2\n")
+            .write_all(b"REGISTER api.example.test PROXY_V2\n")
             .await
             .unwrap();
         tls_client.flush().await.unwrap();
@@ -749,13 +749,13 @@ use std::net::IpAddr;
 
         // Wait until the tunnel is registered in SessionMap
         for _ in 0..50 {
-            if tunnels.contains_key("wurzelwerk.api.aweirich.eu") {
+            if tunnels.contains_key("api.example.test") {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(
-            tunnels.contains_key("wurzelwerk.api.aweirich.eu"),
+            tunnels.contains_key("api.example.test"),
             "Tunnel must be registered before CRL update"
         );
 
@@ -778,7 +778,7 @@ use std::net::IpAddr;
             .expect("active tunnel must close promptly upon CRL revocation")
             .unwrap();
         assert!(
-            !tunnels.contains_key("wurzelwerk.api.aweirich.eu"),
+            !tunnels.contains_key("api.example.test"),
             "Revoked tunnel must be removed from SessionMap"
         );
     }

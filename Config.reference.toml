@@ -1,0 +1,546 @@
+###############################################################################
+# PRAECO API GATEWAY — COMPLETE REFERENCE CONFIGURATION
+###############################################################################
+# Exhaustive, strictly schema-validated reference showing EVERY global option,
+# every `ServiceType`, every `RouteBackendType`, every middleware layer, and
+# every TLS/mTLS/tunnel parameter accepted by `praeco-rs` (`deny_unknown_fields`).
+#
+# All `[[Server]]` blocks below use `enabled = false` and neutral RFC-5612 /
+# RFC-5737 dummy values (`1.3.6.1.4.1.32473`, `*.example.test`, `198.51.100.*`)
+# so automated schema tests can load and finalize this file standalone without
+# requiring external certificates on disk.
+###############################################################################
+
+# =============================================================================
+# GLOBAL SYSTEM SETTINGS (`Config`)
+# =============================================================================
+
+# Number of Tokio worker threads (>= 1). If omitted, defaults to logical CPUs.
+tokio_threads = 8
+
+# Directory for asynchronous daily-rolling log files (`praeco.YYYY-MM-DD.log`).
+# Omit to log strictly to stdout.
+log_dir = "logs"
+
+# Global minimum log level fallback ("trace" | "debug" | "info" | "warn" | "error" | "off").
+# Individual [[Server]] or [Server.Layers.Logger] blocks may override this.
+log_level = "info"
+
+# Documentation Private Enterprise Number (PEN, RFC 5612): 32473
+# Base OID prefix for custom PKI RBAC extensions (e.g. "<pki_base_oid>.1").
+pki_base_oid = "1.3.6.1.4.1.32473"
+
+# OpenTelemetry OTLP (Jaeger) background trace export settings
+enable_opentelemetry = false
+jaeger_endpoint = "http://127.0.0.1:4317"
+otel_log_level = "info"
+otel_sample_ratio = 0.25
+
+# Glob patterns for fragment files exporting additional `[[Server]]` blocks.
+# Set to `conf.d/*.toml` in active deployments, e.g.:
+# includes = ["conf.d/*.toml"]
+includes = []
+
+# Process-wide W-TinyLFU HTTP response cache (`[cache]`)
+[cache]
+enabled = true
+max_bytes = 268435456            # 256 MiB total cache budget across all servers
+default_ttl_seconds = 60         # Default TTL when a rule omits `ttl_seconds`
+max_entry_bytes = 1048576        # 1 MiB max cacheable response body (<= max_bytes)
+max_request_body_bytes = 65536   # 64 KiB max POST body hashed for RPC cache keys
+respect_cache_control = true     # Honor RFC 9111 Cache-Control / Pragma directives
+expose_cache_header = false      # Emit `x-praeco-cache` & `age` diagnostic headers
+
+# Optional distributed Dragonfly / Redis L2 cache tier (`[cache.l2]`)
+# Requires building `praeco-rs` with `--features cache-l2-dragonfly` when `enabled = true`.
+[cache.l2]
+enabled = false
+# Never embed inline passwords in `url` (always rejected, even when `enabled = false`).
+url = "rediss://cache.internal.example.test:6379"
+password_env = "PRAECO_L2_PASSWORD"
+# Mutually exclusive alternative to `password_env`:
+# password_file = "/run/secrets/dragonfly_password"
+tls_ca_file = "../certs/upstreams/dragonfly_ca.pem"
+tls_cert_file = "../certs/upstreams/dragonfly_client.pem"
+tls_key_file = "../certs/upstreams/dragonfly_client.key"
+key_prefix = "praeco"
+read_timeout_ms = 10
+write_timeout_ms = 50
+connect_timeout_ms = 500
+l1_max_ttl_seconds = 15
+write_queue_capacity = 256
+max_write_queue_bytes = 33554432 # 32 MiB
+write_batch_size = 32
+write_batch_max_bytes = 524288   # 512 KiB
+write_flush_ms = 3
+compress_min_bytes = 1024
+cb_failure_threshold = 5
+cb_open_seconds = 10
+
+
+# =============================================================================
+# 1. `service = "Router"` — Reverse Proxy, Tunnel, mTLS OID RBAC & All Backends
+# =============================================================================
+[[Server]]
+name = "ref_router_gateway"
+enabled = false
+service = "Router"
+protocol = "https"
+authentication = "ClientCert"
+log_level = "info"
+pki_base_oid = "1.3.6.1.4.1.32473"
+graceful_shutdown_timeout_seconds = 15
+
+# Direct bind fields (`ip` / `port`) are optional when `[Server.tunnel]` is set;
+# omit or comment them out when exclusively serving via an outbound relay tunnel.
+# ip = "0.0.0.0"
+# port = 8443
+
+[Server.tunnel]
+target_url = "tls://relay.example.test:7001"
+sni_domain = "api.example.test"
+client_cert_path = "../certs/relay/praeco_client.pem"
+client_key_path = "../certs/relay/praeco_client.key"
+ca_cert_path = "../certs/relay/relay_ca.pem"
+max_yamux_streams = 4096
+proxy_protocol = true
+
+[Server.connection_limits]
+max_connections = 10000
+max_connections_per_ip = 100
+
+[Server.server_certs]
+ssl_certificate = "../certs/letsencrypt/fullchain.pem"
+ssl_certificate_key = "../certs/letsencrypt/privkey.pem"
+# Note: CRL-protected mTLS requires `session_cache_size = 0` and `session_tickets = false`.
+session_cache_size = 0
+session_tickets = false
+
+[[Server.client_certs]]
+ssl_client_ca = "../certs/mtls/ca.pem"
+ssl_client_crl = "../certs/mtls/ca.crl.pem"
+strict_crl = true
+
+[Server.client_cert_forwarding]
+header_cert = "x-client-cert"
+header_san = "x-client-san"
+header_roles = "x-user-roles"
+header_client_ip = "x-forwarded-for"
+
+[Server.oid_mapping]
+"1" = "Admin"
+"2" = "Operator"
+"3" = "Member"
+
+[Server.RouterParams]
+protocol = "https"
+authentication = "ClientCert"
+ssl_root_certificate = "../certs/mtls/ca.pem"
+jwt = "optional-static-upstream-bearer-token"
+ssl_client_certificate = "../certs/mtls/proxy-client.pem"
+ssl_client_key = "../certs/mtls/proxy-client.key"
+connect_timeout_seconds = 5
+request_timeout_seconds = 30
+idle_timeout_seconds = 90
+grpc_reflection_timeout_seconds = 10
+grpc_reflection_ttl_seconds = 600
+
+# --- ReverseRoutes covering all 9 `RouteBackendType` variants ----------------
+
+[Server.ReverseRoutes."/grpc"]
+backend_type = "grpc_passthrough"
+upstreams = ["https://10.0.0.10:50051", "https://10.0.0.11:50051"]
+strategy = "LeastConnections"
+cooldown_seconds = 10
+max_retries = 2
+failure_threshold = 3
+max_retry_buffer_bytes = 65536
+active_health_check_interval = 30
+
+[Server.ReverseRoutes."/transcode"]
+backend_type = "grpc_transcoding"
+upstreams = ["https://10.0.0.10:50051"]
+strategy = "HighestScore"
+max_request_bytes = 4194304
+max_response_bytes = 4194304
+
+[Server.ReverseRoutes."/rest"]
+backend_type = "rest"
+upstreams = ["https://10.0.0.20:8443"]
+strategy = "RoundRobin"
+retry_put_delete = true
+strip_authorization = false
+forward_authorization = true
+strip_cookies = false
+strip_cookie_names = ["tracking_id"]
+forward_headers = ["content-type", "accept", "x-request-id", "authorization"]
+
+[Server.ReverseRoutes."/dashboard-summary"]
+backend_type = "aggregate"
+payload_mode = "keyed"
+expose_upstream_errors = false
+deadline_ms = 1500
+max_request_bytes = 1048576
+max_response_bytes = 2097152
+
+[[Server.ReverseRoutes."/dashboard-summary".targets]]
+key = "profile"
+backend_type = "rest"
+upstreams = ["https://10.0.0.20:8443"]
+path = "/v1/profile"
+method = "GET"
+required = true
+forward_query = ["locale"]
+forward_headers = ["authorization"]
+timeout_ms = 800
+strategy = "Random"
+cooldown_seconds = 10
+max_retries = 1
+failure_threshold = 3
+max_retry_buffer_bytes = 32768
+active_health_check_interval = 0
+
+[[Server.ReverseRoutes."/dashboard-summary".targets]]
+key = "orders"
+backend_type = "grpc_transcoding"
+upstreams = ["https://10.0.0.10:50051"]
+path = "/api.v1.OrderService/ListOrders"
+method = "POST"
+required = false
+
+[Server.ReverseRoutes."/app"]
+backend_type = "web"
+handler = "ref_embedded_handler"
+strip_prefix = true
+
+[Server.ReverseRoutes."/assets"]
+backend_type = "static_files"
+root_dir = "./server/www"
+spa_fallback = true
+index_file = "index.html"
+strip_prefix = true
+
+[Server.ReverseRoutes."/legacy"]
+backend_type = "redirect"
+redirect_target = "https://api.example.test/v2"
+redirect_status = 308
+preserve_path = true
+
+[Server.ReverseRoutes."/mock-health"]
+backend_type = "mock"
+mock_status = 200
+mock_content_type = "application/json"
+mock_body = "{\"status\":\"ok\"}"
+# Mutually exclusive alternative to `mock_body`:
+# mock_body_file = "./fixtures/mock_health.json"
+
+[Server.ReverseRoutes."/internal/status"]
+backend_type = "admin"
+
+# --- Middleware Stack & Per-Layer Configuration ------------------------------
+
+[Server.Layers]
+enabled = [
+    "TraceId",
+    "Timing",
+    "Counter",
+    "Logger",
+    "SecurityHeaders",
+    "IpFilter",
+    "PathSanitizer",
+    "Cors",
+    "Decompression",
+    "MaxPayload",
+    "Inspection",
+    "Rbac",
+    "RateLimiter:TokenBucket",
+    "Compression",
+    "Cache",
+    "ConcurrencyLimit",
+    "AltSvc",
+]
+
+[Server.Layers.Logger]
+level = "info"
+
+[Server.Layers.SecurityHeaders]
+content_security_policy = "default-src 'self'; frame-ancestors 'none'"
+strict_transport_security = "max-age=63072000; includeSubDomains; preload"
+x_content_type_options = "nosniff"
+x_frame_options = "DENY"
+referrer_policy = "strict-origin-when-cross-origin"
+preserve_upstream = false
+
+[Server.Layers.IpFilter]
+allow_cidrs = ["192.0.2.0/24", "198.51.100.0/24", "2001:db8::/32"]
+deny_cidrs = ["203.0.113.50/32"]
+trust_forwarded_headers = true
+trusted_proxy_hops = 1
+
+[Server.Layers.Cors]
+# Explicit origins/methods/headers are required when `allow_credentials = true`.
+allowed_origins = ["https://admin.example.test"]
+allowed_methods = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"]
+allowed_headers = ["content-type", "authorization", "x-request-id"]
+allow_credentials = true
+
+[Server.Layers.Decompression]
+max_decompressed_bytes = 10485760
+
+[Server.Layers.MaxPayload]
+max_bytes = 10485760
+
+[Server.Layers.TokenBucketRateLimiter]
+max_capacity = 1000
+refill = 50
+duration_micros = 10000
+key_by = "identity"
+max_entries = 10000
+ttl_seconds = 300
+trust_forwarded_headers = false
+trusted_proxy_hops = 1
+
+[Server.Layers.ConcurrencyLimit]
+max_concurrent_requests = 2048
+load_shed = false
+queue_timeout_ms = 250
+
+[Server.Layers.Cache]
+namespace = "ref_gateway"
+
+[Server.Layers.Cache.rules."GET /rest*"]
+ttl_seconds = 60
+scope = "per_role"
+namespace = "ref_rest_items"
+vary_headers = ["accept-language", "accept"]
+max_entry_bytes = 524288
+max_request_body_bytes = 16384
+respect_cache_control = true
+expose_cache_header = false
+l2 = false
+
+[Server.Layers.Cache.rules."POST /transcode"]
+ttl_seconds = 30
+scope = "per_subject"
+namespace = "ref_transcode_queries"
+
+[Server.Layers.Cache.rules."HEAD /assets*"]
+ttl_seconds = 300
+scope = "public"
+
+[Server.Layers.Cache.rules."/legacy"]
+ttl_seconds = 120
+scope = "public"
+
+[Server.Layers.Cache.invalidations]
+"POST /rest" = ["ref_rest_items"]
+"PUT /rest/*" = ["ref_rest_items"]
+"DELETE /rest/*" = ["ref_rest_items"]
+
+[Server.AllowedPathes.GET]
+"/rest" = ["^/rest(/.*)?$"]
+"/assets" = ["^/assets(/.*)?$"]
+"/mock-health" = ["^/mock-health$"]
+"/internal/status" = ["^/internal/status$"]
+
+[Server.AllowedPathes.POST]
+"/grpc" = ["^/grpc(/.*)?$"]
+"/transcode" = ["^/transcode(/.*)?$"]
+"/dashboard-summary" = ["^/dashboard-summary$"]
+
+[Server.AllowedPathes.PUT]
+"/rest" = ["^/rest(/.*)?$"]
+
+[Server.AllowedPathes.DELETE]
+"/rest" = ["^/rest(/.*)?$"]
+
+[Server.AllowedPathes.PATCH]
+"/rest" = ["^/rest(/.*)?$"]
+
+[Server.AllowedPathes.HEAD]
+"/assets" = ["^/assets(/.*)?$"]
+
+[Server.rbac]
+"/grpc*" = ["Admin", "Operator", "Member"]
+"/transcode*" = ["Admin", "Operator", "Member"]
+"/rest*" = ["Admin", "Operator"]
+"/dashboard-summary" = ["Admin", "Operator"]
+"/app*" = ["Admin", "Operator", "Member"]
+"/assets*" = ["*"]
+"/legacy*" = ["*"]
+"/mock-health" = ["*"]
+"/internal/status" = ["Admin"]
+
+
+# =============================================================================
+# 2. `service = "Web"` — Embedded ServiceRegistry Handler + JWT Auth + RBAC
+# =============================================================================
+[[Server]]
+name = "ref_web_portal"
+enabled = false
+service = "Web"
+web_handler = "ref_web_app"
+ip = "127.0.0.1"
+port = 8443
+protocol = "https"
+authentication = "Jwt"
+
+[Server.server_certs]
+ssl_certificate = "../certs/letsencrypt/fullchain.pem"
+ssl_certificate_key = "../certs/letsencrypt/privkey.pem"
+session_cache_size = 20000
+session_tickets = true
+
+[Server.Layers]
+enabled = [
+    "TraceId",
+    "Logger",
+    "Delay",
+    "JwtAuth",
+    "Rbac",
+    "RateLimiter:Simple",
+    "ConcurrencyLimit",
+]
+
+[Server.Layers.Delay]
+delay_micros = 1000
+
+[Server.Layers.JWT]
+jwt_public_keys = ["../certs/idp/idp_public.pem"]
+cookie_fallback = "praeco-jwt"
+redirect_on_failure = "https://idp.example.test/auth/login_page?aud=web-portal"
+expected_issuer = "praeco-idp"
+expected_audience = "web-portal"
+revoke_on_paths = ["/logout"]
+require_jti = true
+max_token_lifetime_seconds = 2592000
+optional = false
+
+[Server.Layers.RateLimiter]
+requests_per_second = 100
+key_by = "ip"
+max_entries = 10000
+ttl_seconds = 300
+trust_forwarded_headers = false
+trusted_proxy_hops = 1
+
+[Server.Layers.ConcurrencyLimit]
+max_concurrent_requests = 1024
+load_shed = true
+
+[Server.rbac]
+"/*" = ["Admin", "Operator"]
+"/logout" = ["Admin", "Operator", "Member"]
+
+
+# =============================================================================
+# 3. `service = "Idp"` — Built-in Identity Provider (QR Challenge + EdDSA JWT)
+# =============================================================================
+[[Server]]
+name = "ref_idp"
+enabled = false
+service = "Idp"
+ip = "0.0.0.0"
+port = 8444
+protocol = "https"
+authentication = "OptionalClientCert"
+
+[Server.server_certs]
+ssl_certificate = "../certs/letsencrypt/fullchain.pem"
+ssl_certificate_key = "../certs/letsencrypt/privkey.pem"
+session_cache_size = 0
+session_tickets = false
+
+[[Server.client_certs]]
+ssl_client_ca = "../certs/mtls/ca.pem"
+ssl_client_crl = "../certs/mtls/ca.crl.pem"
+strict_crl = true
+
+[Server.IdpParams]
+jwt_private_key = "../certs/idp/idp_private.pem"
+jwt_public_key = "../certs/idp/idp_public.pem"
+token_expiry_seconds = 900
+session_ttl_seconds = 120
+# Note: Using a `__Host-` prefix forbids setting `cookie_domain` (RFC 6265bis).
+cookie_name = "praeco-jwt"
+cookie_domain = ".example.test"
+redirect_after_login = "https://admin.example.test/admin"
+debug_show_session_id = false
+issuer = "praeco-idp"
+allowed_audiences = ["admin-dashboard", "web-portal"]
+claims_webhook_url = "https://10.0.0.20:50053/internal/claims"
+claims_webhook_timeout_ms = 3000
+on_webhook_failure = "reject"
+claims_webhook_client_cert = "../certs/mtls/proxy-client.pem"
+claims_webhook_client_key = "../certs/mtls/proxy-client.key"
+claims_webhook_ca_cert = "../certs/mtls/ca.pem"
+
+[Server.Layers]
+enabled = ["TraceId", "Logger", "Inspection", "MaxPayload", "ConcurrencyLimit"]
+
+[Server.Layers.MaxPayload]
+max_bytes = 65536
+
+[Server.Layers.ConcurrencyLimit]
+max_concurrent_requests = 512
+
+[Server.AllowedPathes.GET]
+"/.well-known/jwks.json" = ["^/\\.well-known/jwks\\.json$"]
+"/auth/login_page" = ["^/auth/login_page(\\?[a-zA-Z0-9_=&%-]*)?$"]
+"/auth/status" = ["^/auth/status(\\?[a-zA-Z0-9_=&%-]*)?$"]
+
+[Server.AllowedPathes.POST]
+"/auth/login" = ["^/auth/login(\\?[a-zA-Z0-9_=&%-]*)?$"]
+"/auth/confirm" = ["^/auth/confirm(\\?[a-zA-Z0-9_=&%-]*)?$"]
+
+
+# =============================================================================
+# 4. `service = "StaticFiles"` — Standalone Static Asset / SPA Listener
+# =============================================================================
+[[Server]]
+name = "ref_static_files"
+enabled = false
+service = "StaticFiles"
+ip = "0.0.0.0"
+port = 8080
+protocol = "http"
+authentication = "None"
+
+[Server.StaticFilesParams]
+root = "./server/www"
+fallback_to_index = true
+
+[Server.Layers]
+enabled = ["TraceId", "Logger", "Compression"]
+
+
+# =============================================================================
+# 5. `service = "Admin"` — Standalone Telemetry & Status Endpoint (Loopback)
+# =============================================================================
+[[Server]]
+name = "ref_admin_telemetry"
+enabled = false
+service = "Admin"
+ip = "127.0.0.1"
+port = 9090
+protocol = "http"
+authentication = "None"
+
+[Server.Layers]
+enabled = ["TraceId", "Logger"]
+
+
+# =============================================================================
+# 6. `service = "Echo"` — Minimal Diagnostic Echo Listener
+# =============================================================================
+[[Server]]
+name = "ref_echo_diagnostic"
+enabled = false
+service = "Echo"
+ip = "127.0.0.1"
+port = 9099
+protocol = "http"
+authentication = "None"
+
+[Server.Layers]
+enabled = ["TraceId", "Logger"]

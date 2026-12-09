@@ -680,7 +680,7 @@ mod tests {
         .expect("load generated client cert");
         let leaf_der = certs.first().unwrap().as_ref();
 
-        let matched = extract_oids_from_cert_with_base(leaf_der, Some(&[1, 3, 6, 1, 4, 1, 65111]));
+        let matched = extract_oids_from_cert_with_base(leaf_der, Some(&[1, 3, 6, 1, 4, 1, 32473]));
         assert_eq!(matched, vec!["1"]);
 
         let non_matching =
@@ -1051,14 +1051,14 @@ mod tests {
             .first()
             .ok_or("missing leaf cert in praeco_client_pem")?
             .as_ref();
-        let base_oid = [1u64, 3, 6, 1, 4, 1, 65111];
+        let base_oid = [1u64, 3, 6, 1, 4, 1, 32473];
 
         let meta = extract_client_metadata_with_base(Some(&certs), Some(&base_oid));
         let (expected_pem, expected_san) = extract_cert_san_and_pem(leaf_der);
         let expected_oids = extract_oids_from_cert_with_base(leaf_der, Some(&base_oid));
 
         assert!(meta.pem.is_some());
-        assert!(meta.san.as_deref().is_some_and(|s| s.ends_with(".aweirich.eu")));
+        assert!(meta.san.as_deref().is_some_and(|s| s.ends_with(".example.test")));
         assert_eq!(meta.pem, expected_pem);
         assert_eq!(meta.san, expected_san);
         assert_eq!(meta.oids, vec!["1"]);

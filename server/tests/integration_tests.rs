@@ -568,7 +568,7 @@ async fn test_tls_http2_multiplexing_and_arcswap_hot_reload() {
     });
 
     let connector = build_public_tls_connector(&pki, vec![b"h2".to_vec()]);
-    let sni = ServerName::try_from("wurzelwerk.api.aweirich.eu".to_string()).unwrap();
+    let sni = ServerName::try_from("api.example.test".to_string()).unwrap();
     let tls_client = connector
         .connect(sni, client_io)
         .await
@@ -590,7 +590,7 @@ async fn test_tls_http2_multiplexing_and_arcswap_hot_reload() {
         handles.push(tokio::spawn(async move {
             let req = Request::builder()
                 .method(Method::GET)
-                .uri(format!("https://wurzelwerk.api.aweirich.eu/name?id={i}"))
+                .uri(format!("https://api.example.test/name?id={i}"))
                 .body(Empty::<Bytes>::new())
                 .unwrap();
             let resp = s.send_request(req).await.expect("H2 send_request");
@@ -629,7 +629,7 @@ async fn test_tls_http2_multiplexing_and_arcswap_hot_reload() {
     });
 
     let connector1 = build_public_tls_connector(&pki, vec![b"http/1.1".to_vec()]);
-    let sni2 = ServerName::try_from("wurzelwerk.api.aweirich.eu".to_string()).unwrap();
+    let sni2 = ServerName::try_from("api.example.test".to_string()).unwrap();
     let tls_client2 = connector1.connect(sni2, client_io2).await.unwrap();
     let (mut sender2, conn2) = hyper::client::conn::http1::handshake(TokioIo::new(tls_client2))
         .await
@@ -641,7 +641,7 @@ async fn test_tls_http2_multiplexing_and_arcswap_hot_reload() {
     let health_req = Request::builder()
         .method(Method::GET)
         .uri("/healthz")
-        .header("host", "wurzelwerk.api.aweirich.eu")
+        .header("host", "api.example.test")
         .body(Empty::<Bytes>::new())
         .unwrap();
     let health_resp = sender2.send_request(health_req).await.unwrap();
@@ -715,7 +715,7 @@ async fn test_run_tunnel_over_stream_with_proxy_protocol_v2() {
 
     let tunnel_cfg = TunnelConfig {
         target_url: "tls://localhost:7001".to_string(),
-        sni_domain: "wurzelwerk.api.aweirich.eu".to_string(),
+        sni_domain: "api.example.test".to_string(),
         ca_cert_path: pki.relay_ca_pem.to_string_lossy().to_string(),
         client_cert_path: pki.praeco_client_pem.to_string_lossy().to_string(),
         client_key_path: pki.praeco_client_key.to_string_lossy().to_string(),
@@ -742,14 +742,14 @@ async fn test_run_tunnel_over_stream_with_proxy_protocol_v2() {
         .expect("run_tunnel_over_stream");
     });
 
-    // Simulate Relay Server reading `REGISTER wurzelwerk.api.aweirich.eu PROXY_V2\n`
+    // Simulate Relay Server reading `REGISTER api.example.test PROXY_V2\n`
     let mut reader = tokio::io::BufReader::new(relay_side);
     let mut reg_line = String::new();
     reader
         .read_line(&mut reg_line)
         .await
         .expect("read REGISTER line");
-    assert_eq!(reg_line, "REGISTER wurzelwerk.api.aweirich.eu PROXY_V2\n");
+    assert_eq!(reg_line, "REGISTER api.example.test PROXY_V2\n");
 
     let relay_stream = reader.into_inner();
     let mut yamux_server =
@@ -776,7 +776,7 @@ async fn test_run_tunnel_over_stream_with_proxy_protocol_v2() {
 
     // Perform end-to-end TLS handshake over the Yamux stream
     let connector = build_public_tls_connector(&pki, vec![b"http/1.1".to_vec()]);
-    let sni = ServerName::try_from("wurzelwerk.api.aweirich.eu".to_string()).unwrap();
+    let sni = ServerName::try_from("api.example.test".to_string()).unwrap();
     let tls_stream = connector
         .connect(sni, compat_stream)
         .await
@@ -793,7 +793,7 @@ async fn test_run_tunnel_over_stream_with_proxy_protocol_v2() {
     let req = Request::builder()
         .method(Method::GET)
         .uri("/healthz")
-        .header("host", "wurzelwerk.api.aweirich.eu")
+        .header("host", "api.example.test")
         .body(Empty::<Bytes>::new())
         .unwrap();
     let resp = sender
@@ -896,7 +896,7 @@ async fn test_mtls_client_cert_and_static_files_integration() {
         });
 
         let no_cert_connector = build_public_tls_connector(&pki, vec![b"http/1.1".to_vec()]);
-        let sni = ServerName::try_from("wurzelwerk.api.aweirich.eu".to_string()).unwrap();
+        let sni = ServerName::try_from("api.example.test".to_string()).unwrap();
         if let Ok(mut tls_stream) = no_cert_connector.connect(sni, client_io).await {
             // In TLS 1.3, client cert rejection is surfaced on the first read/write after ClientHello
             let mut buf = [0u8; 16];
@@ -955,7 +955,7 @@ async fn test_mtls_client_cert_and_static_files_integration() {
         mtls_client_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         let mtls_connector = tokio_rustls::TlsConnector::from(Arc::new(mtls_client_cfg));
 
-        let sni = ServerName::try_from("wurzelwerk.api.aweirich.eu".to_string()).unwrap();
+        let sni = ServerName::try_from("api.example.test".to_string()).unwrap();
         let tls_stream = mtls_connector.connect(sni, client_io).await.unwrap();
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls_stream))
             .await
@@ -968,7 +968,7 @@ async fn test_mtls_client_cert_and_static_files_integration() {
         let req1 = Request::builder()
             .method(Method::GET)
             .uri("/hello.txt")
-            .header("host", "wurzelwerk.api.aweirich.eu")
+            .header("host", "api.example.test")
             .body(Empty::<Bytes>::new())
             .unwrap();
         let resp1 = sender.send_request(req1).await.unwrap();
@@ -980,7 +980,7 @@ async fn test_mtls_client_cert_and_static_files_integration() {
         let req2 = Request::builder()
             .method(Method::GET)
             .uri("/app/profile")
-            .header("host", "wurzelwerk.api.aweirich.eu")
+            .header("host", "api.example.test")
             .body(Empty::<Bytes>::new())
             .unwrap();
         let resp2 = sender.send_request(req2).await.unwrap();
@@ -1159,7 +1159,7 @@ async fn test_run_dual_stack_http2_and_http3_quic_end_to_end() {
     let tcp_stream = tokio::net::TcpStream::connect(addr)
         .await
         .expect("TCP connect to dual-stack");
-    let sni = ServerName::try_from("wurzelwerk.api.aweirich.eu".to_string()).unwrap();
+    let sni = ServerName::try_from("api.example.test".to_string()).unwrap();
     let tls_stream = connector.connect(sni, tcp_stream).await.expect("TLS connect");
     assert_eq!(tls_stream.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
 
@@ -1173,7 +1173,7 @@ async fn test_run_dual_stack_http2_and_http3_quic_end_to_end() {
 
     let h2_req = Request::builder()
         .method(Method::GET)
-        .uri("https://wurzelwerk.api.aweirich.eu/health")
+        .uri("https://api.example.test/health")
         .body(Empty::<Bytes>::new())
         .unwrap();
     let h2_resp = h2_sender.send_request(h2_req).await.expect("H2 request");
@@ -1202,7 +1202,7 @@ async fn test_run_dual_stack_http2_and_http3_quic_end_to_end() {
     client_endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_crypto)));
 
     let quic_conn = client_endpoint
-        .connect(addr, "wurzelwerk.api.aweirich.eu")
+        .connect(addr, "api.example.test")
         .unwrap()
         .await
         .expect("QUIC connect");
@@ -1217,7 +1217,7 @@ async fn test_run_dual_stack_http2_and_http3_quic_end_to_end() {
 
     let h3_req = Request::builder()
         .method(Method::GET)
-        .uri("https://wurzelwerk.api.aweirich.eu/name")
+        .uri("https://api.example.test/name")
         .body(())
         .unwrap();
     let mut h3_req_stream = h3_send_req.send_request(h3_req).await.expect("H3 send_request");
@@ -1238,10 +1238,10 @@ async fn test_run_dual_stack_http2_and_http3_quic_end_to_end() {
     drop(h3_req_stream);
 
     // Coalesced HTTP/3 request targeting a different host than the QUIC SNI
-    // (`wurzelwerk.api.aweirich.eu`) must return `421 Misdirected Request` (RFC 9114 §4.3.1).
+    // (`api.example.test`) must return `421 Misdirected Request` (RFC 9114 §4.3.1).
     let coalesced_h3_req = Request::builder()
         .method(Method::GET)
-        .uri("https://wurzelwerk.admin.aweirich.eu/coalesced")
+        .uri("https://admin.example.test/coalesced")
         .body(())
         .unwrap();
     let mut coalesced_h3_stream = h3_send_req
@@ -2520,9 +2520,9 @@ async fn test_aggregate_degraded_response_bypasses_cache_via_cache_bypass()
 }
 
 /// Verifies RFC 9113 §8.3.1 / §9.1.2 `421 Misdirected Request` across HTTP/2 and HTTP/1.1 TLS:
-/// When a client negotiates TLS SNI for one domain (e.g. `wurzelwerk.idp.aweirich.eu`) on a
+/// When a client negotiates TLS SNI for one domain (e.g. `idp.example.test`) on a
 /// multi-SAN certificate and sends a coalesced HTTP request for another domain (e.g.
-/// `wurzelwerk.admin.aweirich.eu`), Praeco responds with `421 Misdirected Request` before
+/// `admin.example.test`), Praeco responds with `421 Misdirected Request` before
 /// `InspectionLayer` would reject the foreign path with `403 Forbidden`, while matching requests
 /// (including case-insensitive, trailing-dot, and `:port` variants) continue succeeding.
 #[tokio::test]
@@ -2585,7 +2585,7 @@ async fn test_tls_http2_and_http1_connection_coalescing_returns_421_misdirected_
         });
 
         let connector = build_public_tls_connector(&pki, vec![b"h2".to_vec()]);
-        let sni = ServerName::try_from("wurzelwerk.idp.aweirich.eu".to_string()).unwrap();
+        let sni = ServerName::try_from("idp.example.test".to_string()).unwrap();
         let tls_client = connector
             .connect(sni, client_io)
             .await
@@ -2600,7 +2600,7 @@ async fn test_tls_http2_and_http1_connection_coalescing_returns_421_misdirected_
 
         let ok_req = Request::builder()
             .method(Method::GET)
-            .uri("https://wurzelwerk.idp.aweirich.eu/name")
+            .uri("https://idp.example.test/name")
             .body(Empty::<Bytes>::new())
             .unwrap();
         let ok_resp = sender.send_request(ok_req).await.unwrap();
@@ -2608,7 +2608,7 @@ async fn test_tls_http2_and_http1_connection_coalescing_returns_421_misdirected_
 
         let norm_req = Request::builder()
             .method(Method::GET)
-            .uri("https://WURZELWERK.IDP.AWEIRICH.EU.:443/name")
+            .uri("https://IDP.EXAMPLE.TEST.:443/name")
             .body(Empty::<Bytes>::new())
             .unwrap();
         let norm_resp = sender.send_request(norm_req).await.unwrap();
@@ -2617,7 +2617,7 @@ async fn test_tls_http2_and_http1_connection_coalescing_returns_421_misdirected_
         // Same-SNI disallowed path hits InspectionLayer -> 403 Forbidden
         let same_host_forbidden_req = Request::builder()
             .method(Method::GET)
-            .uri("https://wurzelwerk.idp.aweirich.eu/admin")
+            .uri("https://idp.example.test/admin")
             .body(Empty::<Bytes>::new())
             .unwrap();
         let same_host_forbidden_resp = sender.send_request(same_host_forbidden_req).await.unwrap();
@@ -2626,7 +2626,7 @@ async fn test_tls_http2_and_http1_connection_coalescing_returns_421_misdirected_
         // Coalesced foreign-host request hits SNI check first -> 421 Misdirected Request
         let coalesced_req = Request::builder()
             .method(Method::GET)
-            .uri("https://wurzelwerk.admin.aweirich.eu/admin")
+            .uri("https://admin.example.test/admin")
             .body(Empty::<Bytes>::new())
             .unwrap();
         let coalesced_resp = sender.send_request(coalesced_req).await.unwrap();
@@ -2643,7 +2643,7 @@ async fn test_tls_http2_and_http1_connection_coalescing_returns_421_misdirected_
 
         let followup_req = Request::builder()
             .method(Method::GET)
-            .uri("https://wurzelwerk.idp.aweirich.eu/name")
+            .uri("https://idp.example.test/name")
             .body(Empty::<Bytes>::new())
             .unwrap();
         let followup_resp = sender.send_request(followup_req).await.unwrap();
@@ -2676,7 +2676,7 @@ async fn test_tls_http2_and_http1_connection_coalescing_returns_421_misdirected_
         });
 
         let connector = build_public_tls_connector(&pki, vec![b"http/1.1".to_vec()]);
-        let sni = ServerName::try_from("wurzelwerk.idp.aweirich.eu".to_string()).unwrap();
+        let sni = ServerName::try_from("idp.example.test".to_string()).unwrap();
         let tls_client = connector
             .connect(sni, client_io)
             .await
@@ -2692,7 +2692,7 @@ async fn test_tls_http2_and_http1_connection_coalescing_returns_421_misdirected_
         let mismatch_req = Request::builder()
             .method(Method::GET)
             .uri("/admin")
-            .header("host", "wurzelwerk.admin.aweirich.eu")
+            .header("host", "admin.example.test")
             .body(Empty::<Bytes>::new())
             .unwrap();
         let mismatch_resp = sender.send_request(mismatch_req).await.unwrap();
@@ -2700,8 +2700,8 @@ async fn test_tls_http2_and_http1_connection_coalescing_returns_421_misdirected_
 
         let conflict_req = Request::builder()
             .method(Method::GET)
-            .uri("https://wurzelwerk.idp.aweirich.eu/name")
-            .header("host", "wurzelwerk.admin.aweirich.eu")
+            .uri("https://idp.example.test/name")
+            .header("host", "admin.example.test")
             .body(Empty::<Bytes>::new())
             .unwrap();
         let conflict_resp = sender.send_request(conflict_req).await.unwrap();
@@ -2710,7 +2710,7 @@ async fn test_tls_http2_and_http1_connection_coalescing_returns_421_misdirected_
         let ok_req = Request::builder()
             .method(Method::GET)
             .uri("/name")
-            .header("host", "wurzelwerk.idp.aweirich.eu:443")
+            .header("host", "idp.example.test:443")
             .body(Empty::<Bytes>::new())
             .unwrap();
         let ok_resp = sender.send_request(ok_req).await.unwrap();

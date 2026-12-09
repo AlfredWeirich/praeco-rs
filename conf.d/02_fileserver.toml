@@ -1,6 +1,6 @@
 [[Server]]
 # =============================================================================
-# Static File Server for ChatApp Frontend
+# Static File Server for SPA / Web Frontend
 # =============================================================================
 name = "fileserver"
 ip = "0.0.0.0"

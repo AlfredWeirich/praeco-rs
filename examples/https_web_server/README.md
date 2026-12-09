@@ -56,7 +56,7 @@ curl -v --http2 --cacert server_certs/self_signed/public_ca.pem https://127.0.0.
 # RBAC-geschützter Admin-Endpunkt ohne Admin-Rolle (erwartet: 403 Forbidden)
 curl -i --http2 --cacert server_certs/self_signed/public_ca.pem https://127.0.0.1:8443/admin/stats
 
-# mTLS mit Client-Zertifikat (OID 1.3.6.1.4.1.65111.1 -> Admin, erfordert PRAECO_CLIENT_CA=client_certs/ca.cert.pem)
+# mTLS mit Client-Zertifikat (OID 1.3.6.1.4.1.32473.1 -> Admin, erfordert PRAECO_CLIENT_CA=client_certs/ca.cert.pem)
 # Hinweis: Zertifikate lassen sich bei Bedarf mit `./client_certs/generate_mtls_oid_certs.sh -o 1` erzeugen.
 curl -v --http2 --cacert server_certs/self_signed/public_ca.pem \
   --cert client_certs/client.cert.pem --key client_certs/client.key.pem \

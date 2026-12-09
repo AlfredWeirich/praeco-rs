@@ -127,7 +127,7 @@ async fn test_e2e_relay_tunnel_routing_with_tls_termination() {
     let tunnels = new_session_map();
     let control_acceptor = build_control_mtls_acceptor(&pki, None);
 
-    let sni_domain = "wurzelwerk.api.aweirich.eu";
+    let sni_domain = "api.example.test";
 
     // 1. Connect simulated Praeco Gateway to Relay Control Plane
     let (praeco_ctrl_io, relay_ctrl_io) = tokio::io::duplex(65536);
@@ -249,7 +249,7 @@ async fn test_e2e_relay_tunnel_with_proxy_protocol_v2_propagation() {
     let tunnels = new_session_map();
     let control_acceptor = build_control_mtls_acceptor(&pki, None);
 
-    let sni_domain = "wurzelwerk.onboarding.aweirich.eu";
+    let sni_domain = "onboarding.example.test";
     let expected_client_addr: SocketAddr = "203.0.113.42:54321".parse().unwrap();
     let relay_local_addr: SocketAddr = "198.51.100.1:443".parse().unwrap();
 
@@ -381,7 +381,7 @@ async fn test_e2e_relay_multiplexes_concurrent_streams_over_single_tunnel() {
     let tunnels = new_session_map();
     let control_acceptor = build_control_mtls_acceptor(&pki, None);
 
-    let sni_domain = "wurzelwerk.admin.aweirich.eu";
+    let sni_domain = "admin.example.test";
     let num_concurrent_clients = 5usize;
 
     let (praeco_ctrl_io, relay_ctrl_io) = tokio::io::duplex(131072);
@@ -549,9 +549,9 @@ async fn test_e2e_active_tunnel_overwrite_rejected_and_reconnect_succeeds() {
     let tunnels = new_session_map();
     let control_acceptor = build_control_mtls_acceptor(&pki, None);
 
-    let sni_domain = "wurzelwerk.idp.aweirich.eu";
+    let sni_domain = "idp.example.test";
 
-    // 1. First tunnel registers `wurzelwerk.idp.aweirich.eu`
+    // 1. First tunnel registers `idp.example.test`
     let (praeco1_io, relay1_io) = tokio::io::duplex(65536);
     let tunnels1 = tunnels.clone();
     let acceptor1 = control_acceptor.clone();
@@ -676,7 +676,7 @@ async fn test_e2e_unregistered_sni_on_data_plane_dropped_cleanly() {
     });
 
     let client_connector = build_external_client_connector(&pki);
-    let target_sni = ServerName::try_from("wurzelwerk.api.aweirich.eu".to_string()).unwrap();
+    let target_sni = ServerName::try_from("api.example.test".to_string()).unwrap();
 
     // Handshake must fail cleanly because Relay closes the stream when no route exists
     let res = client_connector.connect(target_sni, client_data_io).await;
@@ -727,7 +727,7 @@ async fn test_e2e_tcp_control_and_data_plane_with_graceful_shutdown() {
         cancel_token.clone(),
     ));
 
-    let sni_domain = "wurzelwerk.api.aweirich.eu";
+    let sni_domain = "api.example.test";
 
     // Connect simulated Praeco Gateway over real TCP
     let praeco_tcp = TcpStream::connect(ctrl_addr).await.unwrap();
@@ -824,7 +824,7 @@ async fn test_run_data_plane_rate_limit_drops_excess_connections() {
     let tunnels = new_session_map();
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
     tunnels.insert(
-        "wurzelwerk.api.aweirich.eu".to_string(),
+        "api.example.test".to_string(),
         TunnelRoute {
             control: Control::new(tx),
             generation: 1,
@@ -851,7 +851,7 @@ async fn test_run_data_plane_rate_limit_drops_excess_connections() {
     ));
 
     let client_connector = build_external_client_connector(&pki);
-    let target_sni = ServerName::try_from("wurzelwerk.api.aweirich.eu".to_string()).unwrap();
+    let target_sni = ServerName::try_from("api.example.test".to_string()).unwrap();
 
     // First 2 connections consume the burst and reach `control.open_stream()`
     for _ in 0..2 {
@@ -896,7 +896,7 @@ async fn test_run_data_plane_concurrency_limit_enforced_over_tcp() {
     let tunnels = new_session_map();
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
     tunnels.insert(
-        "wurzelwerk.api.aweirich.eu".to_string(),
+        "api.example.test".to_string(),
         TunnelRoute {
             control: Control::new(tx),
             generation: 1,
@@ -957,7 +957,7 @@ async fn test_run_data_plane_concurrency_limit_enforced_over_tcp() {
     // 3rd connection now succeeds and reaches tunnel open_stream()
     let third_tcp = TcpStream::connect(data_addr).await.unwrap();
     let conn = build_external_client_connector(&pki);
-    let sni = ServerName::try_from("wurzelwerk.api.aweirich.eu".to_string()).unwrap();
+    let sni = ServerName::try_from("api.example.test".to_string()).unwrap();
     tokio::spawn(async move {
         let _ = conn.connect(sni, third_tcp).await;
     });
@@ -1030,7 +1030,7 @@ async fn test_control_plane_mtls_handshake_timeout_and_untrusted_client_rejected
     let res = no_auth_connector.connect(domain, client_io2).await;
     if let Ok(mut tls_stream) = res {
         // TLS 1.3 server sends CertificateRequest/alert after client Finished; reading/writing observes rejection
-        let _ = tls_stream.write_all(b"REGISTER wurzelwerk.api.aweirich.eu\n").await;
+        let _ = tls_stream.write_all(b"REGISTER api.example.test\n").await;
         let _ = tls_stream.flush().await;
         let mut buf = [0u8; 16];
         let _ = tls_stream.read(&mut buf).await;
@@ -1066,7 +1066,7 @@ async fn test_control_plane_crl_revocation_rejects_revoked_client_cert() {
     let domain = ServerName::try_from("localhost".to_string()).unwrap();
     if let Ok(mut tls_stream) = connector.connect(domain, client_io).await {
         let _ = tls_stream
-            .write_all(b"REGISTER wurzelwerk.api.aweirich.eu\n")
+            .write_all(b"REGISTER api.example.test\n")
             .await;
         let _ = tls_stream.flush().await;
         let mut buf = [0u8; 16];
@@ -1091,7 +1091,7 @@ async fn test_control_plane_malformed_and_oversized_register_commands_rejected()
 
     let oversized_payload = vec![b'a'; 1030];
     let bad_payloads: Vec<&[u8]> = vec![
-        b"INVALID wurzelwerk.api.aweirich.eu\n",
+        b"INVALID api.example.test\n",
         b"REGISTER ../etc/passwd\n",
         b"\xff\xfe\xfd\n",
         &oversized_payload,
@@ -1183,7 +1183,7 @@ async fn test_data_plane_scanner_slowloris_and_dead_tunnel_handled_cleanly() {
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     drop(rx);
     tunnels.insert(
-        "wurzelwerk.api.aweirich.eu".to_string(),
+        "api.example.test".to_string(),
         TunnelRoute {
             control: Control::new(tx),
             generation: 1,
@@ -1205,7 +1205,7 @@ async fn test_data_plane_scanner_slowloris_and_dead_tunnel_handled_cleanly() {
     let connector = build_external_client_connector(&pki);
     let res = connector
         .connect(
-            ServerName::try_from("wurzelwerk.api.aweirich.eu".to_string()).unwrap(),
+            ServerName::try_from("api.example.test".to_string()).unwrap(),
             client_io,
         )
         .await;
@@ -1224,7 +1224,7 @@ async fn test_control_plane_generation_guard_preserves_newer_route_on_stale_clea
     let tunnels = new_session_map();
     let control_acceptor = build_control_mtls_acceptor(&pki, None);
 
-    let sni_domain = "wurzelwerk.idp.aweirich.eu";
+    let sni_domain = "idp.example.test";
     let (praeco_io, relay_io) = tokio::io::duplex(65536);
     let tunnels_ctrl = tunnels.clone();
     let server_task = tokio::spawn(async move {
@@ -1321,7 +1321,7 @@ async fn test_control_plane_client_cert_without_dns_sans_rejected() {
         .await
         .expect("mTLS handshake with CA-signed cert must succeed before SAN check");
     let _ = tls
-        .write_all(b"REGISTER wurzelwerk.api.aweirich.eu\n")
+        .write_all(b"REGISTER api.example.test\n")
         .await;
     let _ = tls.flush().await;
 
@@ -1340,8 +1340,8 @@ async fn test_data_plane_case_insensitive_sni_routing() {
     let tunnels = new_session_map();
     let control_acceptor = build_control_mtls_acceptor(&pki, None);
 
-    let lower_sni = "wurzelwerk.api.aweirich.eu";
-    let upper_sni = "WURZELWERK.API.AWEIRICH.EU";
+    let lower_sni = "api.example.test";
+    let upper_sni = "API.EXAMPLE.TEST";
 
     // 1. Register tunnel using uppercase SNI in REGISTER (normalized to lowercase in SessionMap)
     let (praeco_ctrl_io, relay_ctrl_io) = tokio::io::duplex(65536);
@@ -1475,7 +1475,7 @@ async fn test_control_plane_unexpected_inbound_yamux_stream_keeps_tunnel_healthy
     let tunnels = new_session_map();
     let control_acceptor = build_control_mtls_acceptor(&pki, None);
 
-    let sni_domain = "wurzelwerk.api.aweirich.eu";
+    let sni_domain = "api.example.test";
     let (praeco_ctrl_io, relay_ctrl_io) = tokio::io::duplex(65536);
     let tunnels_ctrl = tunnels.clone();
     let ctrl_task = tokio::spawn(async move {

@@ -11,17 +11,68 @@ if [[ -f "$ROOT_DIR/.env" ]]; then
     set +a
 fi
 
-DEFAULT_CERTS_DIR="$(cd "$ROOT_DIR/../certs" 2>/dev/null && pwd || echo "$ROOT_DIR/../certs")"
-CERTS_DIR="${CERTS_DIR:-$DEFAULT_CERTS_DIR}"
+if [[ -z "${CERTS_DIR:-}" ]]; then
+    if [[ -d "$ROOT_DIR/../certs" ]]; then
+        CERTS_DIR="$(cd "$ROOT_DIR/../certs" && pwd)"
+    elif [[ -d "/etc/praeco/certs" ]]; then
+        CERTS_DIR="/etc/praeco/certs"
+    else
+        CERTS_DIR="$ROOT_DIR/../certs"
+    fi
+fi
 RELAY_DIR="$CERTS_DIR/relay"
 
 FORCE=false
-if [[ "${1:-}" == "-f" || "${1:-}" == "--force" ]]; then
-    FORCE=true
-elif [[ -n "${1:-}" ]]; then
-    echo "Usage: $0 [-f|--force]" >&2
-    exit 2
-fi
+CUSTOM_DOMAINS=()
+
+show_help() {
+    cat << EOF
+Usage: $0 [OPTIONS]
+
+Generates a self-signed Relay Control Plane PKI and Public Data Plane PKI in \$CERTS_DIR/relay.
+
+Options:
+  -d, --domain <DOMAIN>   Add SAN domain for relay client & public server certs (repeatable;
+                          replaces default *.example.test domains when specified)
+  -f, --force             Overwrite existing certificates in \$CERTS_DIR/relay
+  -h, --help              Show this help message and exit
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -f|--force)
+            FORCE=true
+            shift
+            ;;
+        -d|--domain)
+            if [[ -z "${2:-}" || "$2" == -* ]]; then
+                echo "❌ Error: Option $1 requires a domain name." >&2
+                exit 2
+            fi
+            CUSTOM_DOMAINS+=("$2")
+            shift 2
+            ;;
+        --domain=*)
+            DOMAIN_VAL="${1#*=}"
+            if [[ -z "$DOMAIN_VAL" ]]; then
+                echo "❌ Error: Option --domain= requires a domain name." >&2
+                exit 2
+            fi
+            CUSTOM_DOMAINS+=("$DOMAIN_VAL")
+            shift
+            ;;
+        -h|--help)
+            show_help
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            show_help >&2
+            exit 2
+            ;;
+    esac
+done
 
 mkdir -p -m 700 "$CERTS_DIR" "$RELAY_DIR"
 cd "$RELAY_DIR"
@@ -58,13 +109,17 @@ if [[ "$FORCE" != "true" ]]; then
 fi
 
 # Shared SNI / SAN domains for Control Plane (mTLS client cert) and Data Plane (public server cert)
-SERVICE_DOMAINS=(
-    "wurzelwerk.admin.aweirich.eu"
-    "wurzelwerk.onboarding.aweirich.eu"
-    "wurzelwerk.api.aweirich.eu"
-    "wurzelwerk.idp.aweirich.eu"
-    "nextcloud.aweirich.eu"
-)
+if [[ ${#CUSTOM_DOMAINS[@]} -gt 0 ]]; then
+    SERVICE_DOMAINS=("${CUSTOM_DOMAINS[@]}")
+else
+    SERVICE_DOMAINS=(
+        "admin.example.test"
+        "onboarding.example.test"
+        "api.example.test"
+        "idp.example.test"
+        "files.example.test"
+    )
+fi
 
 # 1a. Generate Relay CA
 openssl genrsa -out "$RELAY_CA_KEY" 4096

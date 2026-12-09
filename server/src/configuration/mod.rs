@@ -357,7 +357,7 @@ pub struct ServerConfig {
     pub oid_mapping: HashMap<String, UserRole>,
 
     /// Optional per-server PKI Base Object Identifier (OID) overriding the global
-    /// `pki_base_oid` in `Config.toml` (e.g. `"1.3.6.1.4.1.65111"`).
+    /// `pki_base_oid` in `Config.toml` (e.g. `"1.3.6.1.4.1.32473"`).
     ///
     /// When omitted, the global [`Config::pki_base_oid`] is used as fallback.
     #[serde(default)]
@@ -1483,7 +1483,7 @@ pub struct IdpParams {
     /// Name of the cookie to set for the issued JWT (default: "__Host-jwt").
     #[serde(default = "default_cookie_name")]
     pub cookie_name: String,
-    /// Optional domain for the cookie to allow sharing across subdomains (e.g. ".aweirich.eu").
+    /// Optional domain for the cookie to allow sharing across subdomains (e.g. ".example.com").
     pub cookie_domain: Option<String>,
     /// Default redirect path after successful login if no `redirect` param is present.
     #[serde(default = "default_redirect")]
@@ -3230,7 +3230,7 @@ pub(crate) fn intern_static_server_name(name: &str) -> &'static str {
     leaked
 }
 
-/// Parses a dot-separated OID string (e.g. `"1.3.6.1.4.1.65111"`) into `u64` components.
+/// Parses a dot-separated OID string (e.g. `"1.3.6.1.4.1.32473"`) into `u64` components.
 ///
 /// Supports 64-bit arcs such as UUID-based OIDs (`2.25.<uuid-int>`).
 ///
@@ -3309,18 +3309,28 @@ impl ServerConfig {
 
         let mut pki_info = ServerPkiInfo::default();
 
-        // Eagerly pre-load TLS CertifiedKey if HTTPS is enabled
+        // Eagerly pre-load TLS CertifiedKey if HTTPS is enabled (disk load skipped when `enabled = false`)
         if self.protocol == Protocol::Https {
             if let Some(cert_config) = &self.server_certs {
-                let loaded_key = crate::tls_conf::load_certified_key(static_name, cert_config)?;
-                if let Some(leaf_der) = loaded_key.cert.first()
-                    && let Ok((_, parsed_cert)) =
-                        x509_parser::parse_x509_certificate(leaf_der.as_ref())
+                if cert_config.ssl_certificate.trim().is_empty()
+                    || cert_config.ssl_certificate_key.trim().is_empty()
+                {
+                    return Err(Error::msg(format!(
+                        "Configuration error in Server '{}': [Server.server_certs] requires non-empty 'ssl_certificate' and 'ssl_certificate_key'.",
+                        self.name
+                    )));
+                }
+                if self.enabled {
+                    let loaded_key = crate::tls_conf::load_certified_key(static_name, cert_config)?;
+                    if let Some(leaf_der) = loaded_key.cert.first()
+                        && let Ok((_, parsed_cert)) =
+                            x509_parser::parse_x509_certificate(leaf_der.as_ref())
                     {
                         pki_info.server_cert_valid_until_unix =
                             Some(parsed_cert.validity().not_after.timestamp());
                     }
-                self.certified_key = Some(loaded_key);
+                    self.certified_key = Some(loaded_key);
+                }
             } else {
                 return Err(Error::msg(format!(
                     "Configuration error in Server '{}': Protocol is 'https' but [Server.server_certs] (ssl_certificate/key) is missing.",
@@ -3443,7 +3453,7 @@ impl ServerConfig {
             )));
         }
 
-        self.init_parsed_routes_with_registry(registry)?;
+        self.init_parsed_routes_internal(registry, self.enabled)?;
         if self.service == ServiceType::Router
             && self.router_params.is_none()
             && !self.parsed_routes.is_empty()
@@ -3462,7 +3472,7 @@ impl ServerConfig {
         // We discard the result ('let _') because we only care if it fails.
         let _ = self
             .layers
-            .build_middleware_layers(&self.name)
+            .build_middleware_layers_internal(&self.name, self.enabled)
             .with_context(|| format!("Configuration error in Server '{}'", self.name))?;
         // 3. === VALIDATION: HTTPS Requirements ===
         if self.protocol == Protocol::Https {
@@ -3602,9 +3612,17 @@ impl ServerConfig {
                 ))
             })?;
             
-            // Validate that IdP private key can be loaded
-            common::load_encoding_key(&idp_params.jwt_private_key)
-                .with_context(|| format!("{}: Failed to load IdP private key", self.name))?;
+            if idp_params.jwt_private_key.trim().is_empty() {
+                return Err(Error::msg(format!(
+                    "Configuration error in Server '{}': [Server.IdpParams] requires non-empty 'jwt_private_key'.",
+                    self.name
+                )));
+            }
+            if self.enabled {
+                // Validate that IdP private key can be loaded
+                common::load_encoding_key(&idp_params.jwt_private_key)
+                    .with_context(|| format!("{}: Failed to load IdP private key", self.name))?;
+            }
 
             validate_idp_cookie_and_redirect(idp_params, &self.name)?;
 
@@ -4075,6 +4093,14 @@ impl ServerConfig {
         &mut self,
         registry: Option<&crate::ServiceRegistry>,
     ) -> Result<(), Error> {
+        self.init_parsed_routes_internal(registry, self.enabled)
+    }
+
+    fn init_parsed_routes_internal(
+        &mut self,
+        registry: Option<&crate::ServiceRegistry>,
+        load_files_from_disk: bool,
+    ) -> Result<(), Error> {
         let mut rules = Vec::new();
         if let Some(map) = &self.rev_routes {
             // Determine the upstream protocol from RouterParams (defaults to HTTP).
@@ -4175,7 +4201,7 @@ impl ServerConfig {
                             prefix, cfg.backend_type
                         )));
                     }
-                    let local = Self::parse_local_backend(prefix, cfg, registry)?;
+                    let local = Self::parse_local_backend(prefix, cfg, registry, load_files_from_disk)?;
                     let header_policy =
                         Self::build_route_header_policy(prefix, cfg, cookie_fallback, &[])?;
                     let empty_target = Self::build_route_target(
@@ -4254,6 +4280,7 @@ impl ServerConfig {
         prefix: &str,
         cfg: &RouteConfig,
         registry: Option<&crate::ServiceRegistry>,
+        load_files_from_disk: bool,
     ) -> Result<ParsedLocalBackend, Error> {
         match cfg.backend_type {
             RouteBackendType::Web => {
@@ -4389,13 +4416,23 @@ impl ServerConfig {
                 let body = match (&cfg.mock_body, &cfg.mock_body_file) {
                     (Some(inline), None) => Bytes::copy_from_slice(inline.as_bytes()),
                     (None, Some(path)) => {
-                        let data = fs::read(path).with_context(|| {
-                            format!(
-                                "Configuration error: Route '{}' failed to read mock_body_file '{}'",
-                                prefix, path
-                            )
-                        })?;
-                        Bytes::from(data)
+                        if path.trim().is_empty() {
+                            return Err(Error::msg(format!(
+                                "Configuration error: Route '{}' mock_body_file must not be empty.",
+                                prefix
+                            )));
+                        }
+                        if load_files_from_disk {
+                            let data = fs::read(path).with_context(|| {
+                                format!(
+                                    "Configuration error: Route '{}' failed to read mock_body_file '{}'",
+                                    prefix, path
+                                )
+                            })?;
+                            Bytes::from(data)
+                        } else {
+                            Bytes::new()
+                        }
                     }
                     (None, None) => Bytes::new(),
                     (Some(_), Some(_)) => unreachable!("checked mutual exclusion above"),
@@ -4876,6 +4913,14 @@ impl Layers {
     /// Returns an error if an unknown layer name is encountered or if a required
     /// configuration section is absent, or if the layer order is invalid.
     pub fn build_middleware_layers(&self, server_name: &str) -> Result<Vec<MiddlewareLayer>, Error> {
+        self.build_middleware_layers_internal(server_name, true)
+    }
+
+    fn build_middleware_layers_internal(
+        &self,
+        server_name: &str,
+        load_keys_from_disk: bool,
+    ) -> Result<Vec<MiddlewareLayer>, Error> {
         self.validate_middleware_order()?;
 
         let mut layers: Vec<MiddlewareLayer> = self
@@ -4916,7 +4961,9 @@ impl Layers {
                                 server_name
                             ))
                         })?;
-                    if c.jwt_public_keys.is_empty() {
+                    if c.jwt_public_keys.is_empty()
+                        || c.jwt_public_keys.iter().any(|k| k.trim().is_empty())
+                    {
                         return Err(Error::msg(format!(
                             "{}: Layer 'JwtAuth': jwt_public_keys must not be empty",
                             server_name
@@ -4934,8 +4981,10 @@ impl Layers {
                             server_name
                         )));
                     }
-                    // Validate decoding keys can actually be loaded
-                    common::load_decoding_keys(&c.jwt_public_keys)?;
+                    if load_keys_from_disk {
+                        // Validate decoding keys can actually be loaded
+                        common::load_decoding_keys(&c.jwt_public_keys)?;
+                    }
                     Ok(MiddlewareLayer::JwtAuth(c.clone()))
                 }
                 "ConcurrencyLimit" => {

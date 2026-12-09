@@ -110,4 +110,4 @@ Once Jaeger is running, it listens on several ports:
 Simply open your browser and navigate to:
 👉 **[http://localhost:16686](http://localhost:16686)**
 
-There, you can select your server (e.g., `chatapp_server` or `praeco-rs`) under "Service" on the left and click "Find Traces" to see the visualized spans.
+There, you can select your server (e.g., `praeco-relay` or `praeco-rs`) under "Service" on the left and click "Find Traces" to see the visualized spans.

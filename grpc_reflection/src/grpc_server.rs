@@ -5,7 +5,7 @@
 //! exposes the gRPC Server Reflection endpoint so dynamic clients (like our Router)
 //! can query its schema at runtime.
 //!
-//! usage: curl -v -k -X POST -H "Content-Type: application/json" -d '{"includeCpu":true,"includeMemory":true}' https://192.168.178.175:1336/api/grpc/system.SystemMetrics/GetHealth
+//! usage: curl -v -k -X POST -H "Content-Type: application/json" -d '{"includeCpu":true,"includeMemory":true}' https://127.0.0.1:1336/api/grpc/system.SystemMetrics/GetHealth
 
 use clap::{Parser, ValueEnum};
 use std::collections::HashMap;

@@ -61,13 +61,13 @@ impl TestPki {
         let mut pub_srv_params = CertificateParams::new(vec![
             "localhost".to_string(),
             "127.0.0.1".to_string(),
-            "wurzelwerk.api.aweirich.eu".to_string(),
-            "wurzelwerk.onboarding.aweirich.eu".to_string(),
-            "wurzelwerk.admin.aweirich.eu".to_string(),
-            "wurzelwerk.idp.aweirich.eu".to_string(),
+            "api.example.test".to_string(),
+            "onboarding.example.test".to_string(),
+            "admin.example.test".to_string(),
+            "idp.example.test".to_string(),
         ])
         .expect("public server SANs");
-        pub_srv_params.distinguished_name = cn_dn("wurzelwerk.api.aweirich.eu");
+        pub_srv_params.distinguished_name = cn_dn("api.example.test");
         pub_srv_params.key_usages = vec![
             KeyUsagePurpose::DigitalSignature,
             KeyUsagePurpose::KeyEncipherment,
@@ -111,10 +111,10 @@ impl TestPki {
 
         let client_serial: u64 = 1001;
         let mut client_params = CertificateParams::new(vec![
-            "wurzelwerk.api.aweirich.eu".to_string(),
-            "wurzelwerk.onboarding.aweirich.eu".to_string(),
-            "wurzelwerk.admin.aweirich.eu".to_string(),
-            "wurzelwerk.idp.aweirich.eu".to_string(),
+            "api.example.test".to_string(),
+            "onboarding.example.test".to_string(),
+            "admin.example.test".to_string(),
+            "idp.example.test".to_string(),
         ])
         .expect("client SANs");
         client_params.serial_number = Some(SerialNumber::from(client_serial));
@@ -125,7 +125,7 @@ impl TestPki {
         ];
         client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         let mut oid_ext = CustomExtension::from_oid_content(
-            &[1, 3, 6, 1, 4, 1, 65111, 1],
+            &[1, 3, 6, 1, 4, 1, 32473, 1],
             b"Proxy-RBAC-Role".to_vec(),
         );
         oid_ext.set_criticality(false);

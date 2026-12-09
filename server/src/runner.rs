@@ -2676,6 +2676,21 @@ pub fn setup_tracing(
     }
 }
 
+/// Resolves the Praeco configuration file path from process CLI arguments,
+/// `PRAECO_CONFIG`/`CONFIG_DIR` environment variables, working directory, or
+/// `/etc/praeco/Config.toml` via [`common::config_path::resolve_config_path`].
+#[cfg(feature = "cli")]
+fn resolve_cli_config_path() -> Result<String, anyhow::Error> {
+    common::config_path::resolve_config_path(&common::config_path::ConfigPathSpec {
+        specific_env_var: "PRAECO_CONFIG",
+        config_dir_subdir: "praeco",
+        default_filename: "Config.toml",
+        local_candidates: &["Config.toml"],
+        system_fallback: std::path::Path::new("/etc/praeco/Config.toml"),
+    })
+    .map_err(anyhow::Error::from)
+}
+
 /// Shared CLI entry point for both the standard `praeco-rs` binary and custom
 /// hybrid Rust applications integrating with `Config.toml` (`features = ["cli"]`).
 ///
@@ -2698,7 +2713,9 @@ pub fn setup_tracing(
 /// # Startup & Lifecycle Sequence
 ///
 /// 1. Records process start time (`init_process_start_time`) for `/_admin` telemetry.
-/// 2. Reads an optional config path from `argv[1]`, defaulting to `"Config.toml"`.
+/// 2. Resolves the configuration path via CLI (`-c`/`--config <PATH>`, `--config=<PATH>`,
+///    or positional `argv[1]`), `PRAECO_CONFIG`, `CONFIG_DIR`, local `Config.toml`, or
+///    `/etc/praeco/Config.toml` (defaulting to `"Config.toml"`).
 /// 3. Installs `rustls` `aws-lc-rs` as the process default crypto provider if unset.
 /// 4. Loads, validates, and resolves `Config.toml` (and `includes`) against `registry`
 ///    via [`Config::init_with_registry`].
@@ -2714,9 +2731,10 @@ pub fn setup_tracing(
 ///
 /// # Errors
 ///
-/// Returns an error if `Config.toml` cannot be loaded or fails fail-closed schema,
-/// certificate, or `ServiceRegistry` handler validation, if the Tokio runtime or
-/// tracing subscriber fails to initialize, or if OS signal / listener setup fails.
+/// Returns an error if CLI config flags are invalid, if `Config.toml` cannot be loaded or
+/// fails fail-closed schema, certificate, or `ServiceRegistry` handler validation, if the
+/// Tokio runtime or tracing subscriber fails to initialize, or if OS signal / listener setup
+/// fails.
 ///
 /// # Examples
 ///
@@ -2747,9 +2765,7 @@ pub fn run_cli_with_registry(registry: crate::ServiceRegistry) -> Result<(), any
     use anyhow::Context as _;
 
     crate::middleware::admin::init_process_start_time();
-    let arg = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "Config.toml".to_string());
+    let arg = resolve_cli_config_path()?;
 
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         rustls::crypto::aws_lc_rs::default_provider()
@@ -2963,7 +2979,7 @@ mod tests {
 
             [Server.tunnel]
             target_url = "not a valid url"
-            sni_domain = "wurzelwerk.api.aweirich.eu"
+            sni_domain = "api.example.test"
             client_cert_path = "{cli_pem}"
             client_key_path = "{cli_key}"
             ca_cert_path = "{ca_pem}"

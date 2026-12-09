@@ -1016,7 +1016,7 @@ mod tests {
 
             prepare_proxy_headers(
                 &mut headers,
-                "nextcloud",
+                "files_proxy",
                 None,
                 &extensions,
                 &config,

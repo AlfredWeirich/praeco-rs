@@ -256,4 +256,38 @@ mod tests {
         let _ = fs::remove_file(&typo_path);
         assert!(matches!(typo_res, Err(RelayError::ConfigParse(_))));
     }
+
+    #[test]
+    fn test_relay_config_reference_toml_parses_all_fields() {
+        let ref_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/RelayConfig.reference.toml"
+        );
+        let cfg = RelayConfig::load(ref_path)
+            .expect("RelayConfig.reference.toml must deserialize cleanly");
+        assert_eq!(cfg.control_plane_addr, "0.0.0.0:7001");
+        assert_eq!(cfg.data_plane_addr, "0.0.0.0:443");
+        assert!(cfg.crl_path.is_some());
+        assert!(cfg.enable_opentelemetry.is_some());
+        assert!(cfg.jaeger_endpoint.is_some());
+        assert!(cfg.otel_log_level.is_some());
+        assert!(cfg.otel_sample_ratio.is_some());
+        assert!(cfg.log_dir.is_some());
+        assert!(cfg.rate_limit_connections_per_sec.is_some());
+        assert!(cfg.rate_limit_burst.is_some());
+        assert!(cfg.data_plane_idle_timeout_secs.is_some());
+        assert!(cfg.tcp_keepalive_secs.is_some());
+        assert!(cfg.max_concurrent_connections.is_some());
+        assert!(cfg.max_concurrent_connections_per_ip.is_some());
+        assert!(cfg.client_hello_timeout_secs.is_some());
+        assert!(cfg.control_plane_handshake_timeout_secs.is_some());
+        assert!(cfg.tunnel_stream_open_timeout_secs.is_some());
+        assert!(cfg.max_yamux_streams.is_some());
+        assert!(cfg.enable_proxy_protocol.is_some());
+        assert!(cfg.control_plane_max_concurrent_connections.is_some());
+        assert!(cfg.control_plane_max_concurrent_connections_per_ip.is_some());
+        assert!(cfg.crl_reload_interval_secs.is_some());
+        assert!(cfg.strict_crl.is_some());
+        assert!(cfg.same_cert_takeover_probe_timeout_ms.is_some());
+    }
 }

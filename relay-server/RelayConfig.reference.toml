@@ -1,0 +1,95 @@
+###############################################################################
+# PRAECO RELAY SERVER — COMPLETE REFERENCE CONFIGURATION
+###############################################################################
+# Exhaustive, strictly schema-validated reference showing every field in
+# `RelayConfig` (`#[serde(deny_unknown_fields)]`) with neutral dummy values.
+###############################################################################
+
+# =============================================================================
+# Network Bindings
+# =============================================================================
+
+# Control Plane: internal mTLS endpoint where Praeco Gateways register tunnels.
+control_plane_addr = "0.0.0.0:7001"
+
+# Data Plane: public SNI pass-through TCP entrypoint for external clients.
+data_plane_addr = "0.0.0.0:443"
+
+# =============================================================================
+# Control Plane mTLS Certificates & CRL Enforcement
+# =============================================================================
+
+# CA certificate used to verify connecting Praeco Gateway client certificates.
+ca_cert_path = "../certs/relay/relay_ca.pem"
+
+# Relay Control Plane server certificate chain and private key.
+server_cert_path = "../certs/relay/relay_server.pem"
+server_key_path = "../certs/relay/relay_server.key"
+
+# Optional PEM Certificate Revocation List (CRL) for revoking compromised Gateways.
+crl_path = "../certs/relay/relay_ca.crl.pem"
+
+# Interval in seconds for reloading `crl_path` and re-verifying active tunnels (0 = disabled).
+crl_reload_interval_secs = 60
+
+# Fail-closed CRL check (reject expired/malformed/missing-nextUpdate CRLs).
+strict_crl = true
+
+# =============================================================================
+# Observability & Logging
+# =============================================================================
+
+enable_opentelemetry = false
+jaeger_endpoint = "http://127.0.0.1:4317"
+otel_log_level = "info"
+otel_sample_ratio = 0.25
+
+# Optional directory for daily rolling log files (`relay.YYYY-MM-DD.log`).
+log_dir = "logs"
+
+# =============================================================================
+# Rate Limiting, Timeouts & DoS Hardening
+# =============================================================================
+
+# Max allowed new data-plane TCP connections per second per source IP.
+rate_limit_connections_per_sec = 50
+
+# Max allowed data-plane TCP connection burst per source IP.
+rate_limit_burst = 100
+
+# Data-plane idle timeout in seconds (0 = disabled).
+data_plane_idle_timeout_secs = 1800
+
+# TCP keepalive probe interval in seconds on data-plane sockets.
+tcp_keepalive_secs = 60
+
+# Max global concurrent connections on the data plane.
+max_concurrent_connections = 10000
+
+# Max concurrent data-plane connections per IP (IPv6 aggregated by /64).
+max_concurrent_connections_per_ip = 100
+
+# Timeout in seconds to read the TLS ClientHello on the data plane.
+client_hello_timeout_secs = 10
+
+# Timeout in seconds for the Control Plane mTLS handshake.
+control_plane_handshake_timeout_secs = 10
+
+# Timeout in seconds for opening a Yamux tunnel stream and sending initial data.
+tunnel_stream_open_timeout_secs = 5
+
+# Maximum concurrent Yamux streams per tunnel session.
+max_yamux_streams = 4096
+
+# Enable binary HAProxy PROXY-Protocol v2 header propagation when negotiated.
+enable_proxy_protocol = true
+
+# Max global concurrent connections on the control plane (Port 7001).
+control_plane_max_concurrent_connections = 256
+
+# Max concurrent control-plane connections per IP (IPv6 aggregated by /64).
+control_plane_max_concurrent_connections_per_ip = 16
+
+# Timeout in milliseconds when probing an existing tunnel driver's liveness before
+# performing a same-certificate takeover.
+same_cert_takeover_probe_timeout_ms = 1500
