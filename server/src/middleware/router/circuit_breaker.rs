@@ -1,7 +1,7 @@
 //! # 3-State Circuit Breaker & Outlier Detection for Upstream Nodes
 //!
 //! This module implements a lock-free, atomic **3-State Circuit Breaker**
-//! (`Closed` $\rightarrow$ `Open` $\rightarrow$ `HalfOpen`) and **Outlier Detection**
+//! (`Closed` → `Open` → `HalfOpen`) and **Outlier Detection**
 //! for reverse-proxy upstream backends ([`UpstreamNode`](crate::configuration::UpstreamNode)).
 //!
 //! ## State Machine

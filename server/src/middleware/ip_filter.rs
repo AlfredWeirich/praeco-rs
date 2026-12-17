@@ -57,11 +57,11 @@ use crate::{ServiceRespBody, SrvError};
 //  CIDR Representation & Bitwise Matching
 // ============================================================================
 
-/// A pre-compiled IPv4 or IPv6 CIDR network range for $O(1)$ bitwise matching.
+/// A pre-compiled IPv4 or IPv6 CIDR network range for `O(1)` bitwise matching.
 ///
 /// Supports both explicit prefix notation (e.g. `"10.0.0.0/8"`, `"2001:db8::/32"`)
-/// and single-host notation without a slash (e.g. `"127.0.0.1"` $\rightarrow$ `/32`,
-/// `"::1"` $\rightarrow$ `/128`).
+/// and single-host notation without a slash (e.g. `"127.0.0.1"` → `/32`,
+/// `"::1"` → `/128`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpCidr {
     /// IPv4 network prefix and bitmask.
@@ -89,10 +89,10 @@ impl IpCidr {
     ///
     /// # Examples
     ///
-    /// - `"10.0.0.0/8"` $\rightarrow$ IPv4 `/8` network
-    /// - `"192.168.1.50"` $\rightarrow$ IPv4 `/32` single host
-    /// - `"2001:db8::/32"` $\rightarrow$ IPv6 `/32` network
-    /// - `"::1"` $\rightarrow$ IPv6 `/128` single host
+    /// - `"10.0.0.0/8"` → IPv4 `/8` network
+    /// - `"192.168.1.50"` → IPv4 `/32` single host
+    /// - `"2001:db8::/32"` → IPv6 `/32` network
+    /// - `"::1"` → IPv6 `/128` single host
     ///
     /// # Errors
     ///

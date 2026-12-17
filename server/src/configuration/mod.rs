@@ -2949,7 +2949,7 @@ pub struct AllowedPathes {
 
 /// Pre-compiled regex patterns for path inspection for a specific HTTP method.
 ///
-/// Supports exact path matching (fast $O(1)$ HashMap lookup) and prefix matching
+/// Supports exact path matching (fast `O(1)` HashMap lookup) and prefix matching
 /// with longest-prefix-match-wins ordering.
 #[derive(Debug, Clone, Default)]
 pub struct MethodRules {
