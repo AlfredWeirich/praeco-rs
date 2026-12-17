@@ -412,15 +412,17 @@ async fn test_e2e_dragonfly_tls_and_mtls_with_test_pki_aws_lc_rs()
     for cert in CertificateDer::pem_file_iter(&pki.relay_ca_pem)? {
         client_roots.add(cert?)?;
     }
-    let verifier =
-        rustls::server::WebPkiClientVerifier::builder(Arc::new(client_roots)).build()?;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(client_roots),
+        Arc::clone(&provider),
+    )
+    .build()?;
     let srv_certs: Vec<CertificateDer<'static>> =
         CertificateDer::pem_file_iter(&pki.relay_server_pem)?
             .collect::<Result<Vec<_>, _>>()?;
     let srv_key = PrivateKeyDer::from_pem_file(&pki.relay_server_key)?;
-    let tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
+    let tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
     .with_safe_default_protocol_versions()?
     .with_client_cert_verifier(verifier)
     .with_single_cert(srv_certs, srv_key)?;

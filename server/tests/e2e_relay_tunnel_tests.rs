@@ -67,9 +67,13 @@ fn build_external_client_tls_connector(
             .add(cert.expect("parse public_ca.pem"))
             .expect("add public_ca.pem");
     }
-    let mut cfg = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("safe default TLS protocol versions")
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
     cfg.alpn_protocols = alpn;
     tokio_rustls::TlsConnector::from(Arc::new(cfg))
 }

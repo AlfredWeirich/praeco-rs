@@ -57,9 +57,13 @@ fn build_public_tls_connector(
             .add(cert.expect("parse public_ca.pem"))
             .expect("add public_ca.pem");
     }
-    let mut client_cfg = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let mut client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("safe default TLS protocol versions")
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
     client_cfg.alpn_protocols = alpn_protocols;
     tokio_rustls::TlsConnector::from(Arc::new(client_cfg))
 }
@@ -948,10 +952,14 @@ async fn test_mtls_client_cert_and_static_files_integration() {
                 .collect();
         let client_key = PrivateKeyDer::from_pem_file(&pki.praeco_client_key).unwrap();
 
-        let mut mtls_client_cfg = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_client_auth_cert(client_certs, client_key)
-            .unwrap();
+        let mut mtls_client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(root_store)
+        .with_client_auth_cert(client_certs, client_key)
+        .unwrap();
         mtls_client_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         let mtls_connector = tokio_rustls::TlsConnector::from(Arc::new(mtls_client_cfg));
 
@@ -1190,9 +1198,13 @@ async fn test_run_dual_stack_http2_and_http3_quic_end_to_end() {
     for cert in CertificateDer::pem_file_iter(&pki.public_ca_pem).unwrap() {
         root_store.add(cert.unwrap()).unwrap();
     }
-    let mut quic_client_tls = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let mut quic_client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
     quic_client_tls.alpn_protocols = vec![b"h3".to_vec()];
 
     let quic_crypto =

@@ -187,6 +187,16 @@ pub fn tls_config(
 /// Like [`tls_config`], but preserves the TLS [`ServerSessionMemoryCache`](rustls::server::ServerSessionMemoryCache)
 /// and `Ticketer` from `previous` when client authentication mode, session policy, and
 /// loaded client CA/CRL DER bytes are unchanged (`P2-08`).
+/// Returns the active process-default [`rustls::crypto::CryptoProvider`], or falls back
+/// to [`rustls::crypto::aws_lc_rs::default_provider()`] if none has been installed yet.
+pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+}
+
+/// Builds a [`RustlsServerConfig`] and returns the preserved session-resumption state
+/// so that subsequent `SIGHUP` reloads can reuse ticket keys and session caches.
 ///
 /// # Errors
 ///
@@ -204,8 +214,15 @@ pub fn tls_config_preserving_sessions(
         fallback_key,
     ));
 
+    let provider = crypto_provider();
     // Create a fresh Rustls config builder (supports TLS 1.3 and TLS 1.2)
-    let config_builder = rustls::ServerConfig::builder();
+    let config_builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| {
+            Error::msg(format!(
+                "{server_name}: Failed to configure TLS protocol versions: {e}"
+            ))
+        })?;
 
     let require_client_auth = authentication_method == crate::configuration::AuthenticationMethod::ClientCert
         || authentication_method == crate::configuration::AuthenticationMethod::OptionalClientCert;
@@ -278,8 +295,11 @@ pub fn tls_config_preserving_sessions(
         // Build a WebPKI-based client certificate verifier with loaded root CAs and CRLs.
         // This verifier checks that client certificates are signed by a trusted CA
         // and have not been revoked (if CRLs are provided).
-        let mut builder = rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store))
-            .with_crls(crls);
+        let mut builder = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(root_store),
+            Arc::clone(&provider),
+        )
+        .with_crls(crls);
 
         if enforce_crl_expiration {
             builder = builder.enforce_revocation_expiration();
@@ -957,7 +977,8 @@ mod tests {
             Some(&state_v1),
         )?;
 
-        let mut pub_client_cfg = rustls::ClientConfig::builder()
+        let mut pub_client_cfg = rustls::ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()?
             .with_root_certificates(root_store.clone())
             .with_no_client_auth();
         pub_client_cfg.resumption = rustls::client::Resumption::in_memory_sessions(32);
@@ -1017,7 +1038,8 @@ mod tests {
 
         let client_certs = load_certs(common::test_pki::TestPki::s(&pki.nosan_client_pem), "cli")?;
         let client_key = load_single_key(common::test_pki::TestPki::s(&pki.nosan_client_key), "cli")?;
-        let mut mtls_client_cfg = rustls::ClientConfig::builder()
+        let mut mtls_client_cfg = rustls::ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()?
             .with_root_certificates(root_store)
             .with_client_auth_cert(client_certs, client_key)?;
         mtls_client_cfg.resumption = rustls::client::Resumption::in_memory_sessions(32);
@@ -1095,7 +1117,8 @@ mod tests {
             root_store.add(cert)?;
         }
         let client_cfg = Arc::new(
-            rustls::ClientConfig::builder()
+            rustls::ClientConfig::builder_with_provider(crypto_provider())
+                .with_safe_default_protocol_versions()?
                 .with_root_certificates(root_store)
                 .with_no_client_auth(),
         );

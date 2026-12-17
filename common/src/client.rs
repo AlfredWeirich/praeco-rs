@@ -219,9 +219,13 @@ mod tests {
     fn test_build_hyper_client_with_custom_keepalive_and_timeouts() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let root_store = rustls::RootCertStore::empty();
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+        let tls_config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("safe default TLS protocol versions")
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
 
         let cfg = ClientPoolConfig {
             connect_timeout: Some(Duration::from_secs(3)),

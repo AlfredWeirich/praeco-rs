@@ -59,10 +59,14 @@ fn build_control_plane_client_connector(pki: &TestPki) -> TlsConnector {
     let key = PrivateKeyDer::from_pem_file(&pki.praeco_client_key)
         .expect("Failed to read praeco_client.key");
 
-    let client_config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_client_auth_cert(certs, key)
-        .expect("Failed to build mTLS client config");
+    let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("Failed to configure TLS protocol versions")
+    .with_root_certificates(root_store)
+    .with_client_auth_cert(certs, key)
+    .expect("Failed to build mTLS client config");
 
     TlsConnector::from(Arc::new(client_config))
 }
@@ -78,10 +82,14 @@ fn build_backend_e2e_acceptor(pki: &TestPki) -> TlsAcceptor {
     let key = PrivateKeyDer::from_pem_file(&pki.praeco_public_key)
         .expect("Failed to read praeco_public.key");
 
-    let server_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .expect("Failed to build backend server config");
+    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("Failed to configure TLS protocol versions")
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .expect("Failed to build backend server config");
 
     TlsAcceptor::from(Arc::new(server_config))
 }
@@ -98,9 +106,13 @@ fn build_external_client_connector(pki: &TestPki) -> TlsConnector {
             .expect("Failed to add backend CA");
     }
 
-    let client_config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("Failed to configure TLS protocol versions")
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
 
     TlsConnector::from(Arc::new(client_config))
 }
@@ -1006,9 +1018,13 @@ async fn test_control_plane_mtls_handshake_timeout_and_untrusted_client_rejected
         root_store.add(cert.unwrap()).unwrap();
     }
     let no_auth_connector = TlsConnector::from(Arc::new(
-        rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth(),
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(root_store)
+        .with_no_client_auth(),
     ));
 
     let (client_io2, server_io2) = tokio::io::duplex(65536);
@@ -1292,10 +1308,14 @@ async fn test_control_plane_client_cert_without_dns_sans_rejected() {
         .unwrap();
     let client_key = PrivateKeyDer::from_pem_file(&pki.nosan_client_key).unwrap();
     let no_san_connector = TlsConnector::from(Arc::new(
-        rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_client_auth_cert(client_certs, client_key)
-            .unwrap(),
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(root_store)
+        .with_client_auth_cert(client_certs, client_key)
+        .unwrap(),
     ));
 
     let control_acceptor = build_control_mtls_acceptor(&pki, None);
@@ -1423,9 +1443,13 @@ async fn test_data_plane_case_insensitive_sni_routing() {
 
     // 2. Build a real ClientHello for lower_sni and patch the SNI bytes in-place to uppercase
     let client_cfg = Arc::new(
-        rustls::ClientConfig::builder()
-            .with_root_certificates(RootCertStore::empty())
-            .with_no_client_auth(),
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(RootCertStore::empty())
+        .with_no_client_auth(),
     );
     let mut rustls_conn = rustls::ClientConnection::new(
         client_cfg,

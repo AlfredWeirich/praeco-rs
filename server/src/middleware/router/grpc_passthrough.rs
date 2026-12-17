@@ -90,9 +90,12 @@ mod tests {
 
 
         let root_store = rustls::RootCertStore::empty();
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+        let tls_config =
+            rustls::ClientConfig::builder_with_provider(crate::tls_conf::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("safe default TLS protocol versions")
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
         let pool_config = common::client::ClientPoolConfig {
             http2_only: true,
             ..Default::default()
@@ -213,9 +216,12 @@ mod tests {
 
 
         let root_store = rustls::RootCertStore::empty();
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+        let tls_config =
+            rustls::ClientConfig::builder_with_provider(crate::tls_conf::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("safe default TLS protocol versions")
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
         let pool_config = common::client::ClientPoolConfig {
             http2_only: true,
             ..Default::default()
@@ -292,9 +298,12 @@ mod tests {
 
 
         let root_store = rustls::RootCertStore::empty();
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+        let tls_config =
+            rustls::ClientConfig::builder_with_provider(crate::tls_conf::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("safe default TLS protocol versions")
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
         let pool_config = common::client::ClientPoolConfig {
             http2_only: true,
             ..Default::default()
@@ -391,9 +400,12 @@ mod tests {
         });
 
         let root_store = rustls::RootCertStore::empty();
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+        let tls_config =
+            rustls::ClientConfig::builder_with_provider(crate::tls_conf::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("safe default TLS protocol versions")
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
         let pool_config = common::client::ClientPoolConfig {
             http2_only: true,
             ..Default::default()

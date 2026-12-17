@@ -432,20 +432,25 @@ pub fn build_tls_client_config(
     cert: Option<&str>,
     key: Option<&str>,
 ) -> Result<ClientConfig, Error> {
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| anyhow!("Failed to configure client TLS protocol versions: {e}"))?
+        .with_root_certificates(root_store);
+
     match (cert, key) {
         (Some(cert_path), Some(key_path)) => {
             // mTLS: load client cert chain + private key
             let certs = load_certs(cert_path, "mtlsclient")?;
             let key = load_single_key(key_path, "mtlsclient")?;
-            ClientConfig::builder()
-                .with_root_certificates(root_store)
+            builder
                 .with_client_auth_cert(certs, key)
                 .map_err(|e| anyhow!("Failed to build client TLS config: {e}"))
         }
         // No client auth — standard TLS
-        _ => Ok(ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth()),
+        _ => Ok(builder.with_no_client_auth()),
     }
 }
 
@@ -1089,9 +1094,12 @@ mod tests {
             &pki.praeco_public_key.to_string_lossy(),
             "tls_summary_test",
         )?;
-        let mut srv_cfg = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(srv_certs, srv_key)?;
+        let mut srv_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(srv_certs, srv_key)?;
         srv_cfg.alpn_protocols = vec![b"h2".to_vec()];
 
         let root_store =

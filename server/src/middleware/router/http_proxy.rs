@@ -746,9 +746,12 @@ mod tests {
         });
 
         let root_store = rustls::RootCertStore::empty();
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+        let tls_config =
+            rustls::ClientConfig::builder_with_provider(crate::tls_conf::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("safe default TLS protocol versions")
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
         let client = common::client::build_hyper_client(tls_config, common::client::ClientPoolConfig::default());
 
         let matched_params = matchit::Params::new();
@@ -841,9 +844,12 @@ mod tests {
 
 
         let root_store = rustls::RootCertStore::empty();
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+        let tls_config =
+            rustls::ClientConfig::builder_with_provider(crate::tls_conf::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("safe default TLS protocol versions")
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
         let client = common::client::build_hyper_client(tls_config, common::client::ClientPoolConfig::default());
 
         let matched_params = matchit::Params::new();
@@ -911,9 +917,12 @@ mod tests {
 
 
         let root_store = rustls::RootCertStore::empty();
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+        let tls_config =
+            rustls::ClientConfig::builder_with_provider(crate::tls_conf::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("safe default TLS protocol versions")
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
         let client = common::client::build_hyper_client(tls_config, common::client::ClientPoolConfig::default());
 
         let matched_params = matchit::Params::new();
@@ -977,9 +986,12 @@ mod tests {
 
 
         let root_store = rustls::RootCertStore::empty();
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+        let tls_config =
+            rustls::ClientConfig::builder_with_provider(crate::tls_conf::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("safe default TLS protocol versions")
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
         let client = common::client::build_hyper_client(tls_config, common::client::ClientPoolConfig::default());
 
         let matched_params = matchit::Params::new();
@@ -1040,9 +1052,12 @@ mod tests {
 
 
         let root_store = rustls::RootCertStore::empty();
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+        let tls_config =
+            rustls::ClientConfig::builder_with_provider(crate::tls_conf::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("safe default TLS protocol versions")
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
         let client = common::client::build_hyper_client(tls_config, common::client::ClientPoolConfig::default());
 
         let matched_params = matchit::Params::new();
@@ -1117,9 +1132,12 @@ mod tests {
 
 
         let root_store = rustls::RootCertStore::empty();
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+        let tls_config =
+            rustls::ClientConfig::builder_with_provider(crate::tls_conf::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("safe default TLS protocol versions")
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
         let client = common::client::build_hyper_client(tls_config, common::client::ClientPoolConfig::default());
 
         let matched_params = matchit::Params::new();
@@ -1197,9 +1215,12 @@ mod tests {
         });
 
 
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth();
+        let tls_config =
+            rustls::ClientConfig::builder_with_provider(crate::tls_conf::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("safe default TLS protocol versions")
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
         let client = common::client::build_hyper_client(
             tls_config,
             common::client::ClientPoolConfig::default(),
@@ -1433,9 +1454,12 @@ mod tests {
             grpc_reflection_lock: tokio::sync::Mutex::new(()),
         });
 
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth();
+        let tls_config =
+            rustls::ClientConfig::builder_with_provider(crate::tls_conf::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("safe default TLS protocol versions")
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
         let client = common::client::build_hyper_client(
             tls_config,
             common::client::ClientPoolConfig::default(),

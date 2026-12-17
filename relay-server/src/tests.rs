@@ -73,10 +73,14 @@ use std::net::IpAddr;
             .unwrap();
         let key = PrivateKeyDer::from_pem_file(&pki.praeco_client_key).unwrap();
 
-        let client_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_client_auth_cert(certs, key)
-            .unwrap();
+        let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(root_store)
+        .with_client_auth_cert(certs, key)
+        .unwrap();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
 
         let domain = rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();
@@ -380,9 +384,13 @@ use std::net::IpAddr;
     fn build_client_hello_bytes(server_name: rustls::pki_types::ServerName<'static>) -> Vec<u8> {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let cfg = Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(RootCertStore::empty())
-                .with_no_client_auth(),
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth(),
         );
         let mut conn = rustls::ClientConnection::new(cfg, server_name).unwrap();
         let mut out = Vec::new();
@@ -599,9 +607,13 @@ use std::net::IpAddr;
         // Build a real TLS ClientHello with SNI "stalled.example.com"
         let root_store = rustls::RootCertStore::empty();
         let tls_cfg = Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth(),
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(root_store)
+            .with_no_client_auth(),
         );
         let server_name = rustls::pki_types::ServerName::try_from("stalled.example.com").unwrap();
         let mut client_conn = rustls::ClientConnection::new(tls_cfg, server_name).unwrap();
@@ -726,10 +738,14 @@ use std::net::IpAddr;
                 .map(|c| c.unwrap())
                 .collect();
         let client_key = PrivateKeyDer::from_pem_file(&pki.praeco_client_key).unwrap();
-        let client_cfg = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_client_auth_cert(client_certs, client_key)
-            .unwrap();
+        let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(root_store)
+        .with_client_auth_cert(client_certs, client_key)
+        .unwrap();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
         let domain = rustls::pki_types::ServerName::try_from("localhost").unwrap();
         let mut tls_client = connector.connect(domain, client_io).await.unwrap();

@@ -76,7 +76,12 @@ fn setup_mtls_acceptor_and_serials(
         root_store.add(cert?)?;
     }
 
-    let mut verifier_builder = WebPkiClientVerifier::builder(Arc::new(root_store));
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+
+    let mut verifier_builder =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(root_store), Arc::clone(&provider));
     let mut revoked_serials = std::collections::HashSet::new();
 
     if let Some(path) = crl_path {
@@ -119,7 +124,8 @@ fn setup_mtls_acceptor_and_serials(
         CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_file(key_path)?;
 
-    let config = rustls::ServerConfig::builder()
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)?;
 

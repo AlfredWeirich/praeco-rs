@@ -111,9 +111,12 @@
         >,
     ) {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let tls = rustls::ClientConfig::builder()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth();
+        let tls =
+            rustls::ClientConfig::builder_with_provider(crate::tls_conf::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("safe default TLS protocol versions")
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
         let http_client = common::client::build_hyper_client(
             tls.clone(),
             common::client::ClientPoolConfig::default(),

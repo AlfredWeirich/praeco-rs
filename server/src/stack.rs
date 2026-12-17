@@ -944,10 +944,17 @@ pub fn build_tunnel_tls_connector(
     let key = rustls::pki_types::PrivateKeyDer::from_pem_file(&tunnel.client_key_path)
         .map_err(|e| SrvError::Other(format!("Failed to load tunnel client key: {e}")))?;
 
-    let client_config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_client_auth_cert(certs, key)
-        .map_err(|e| SrvError::Other(format!("Failed to build tunnel TLS client config: {e}")))?;
+    let client_config =
+        rustls::ClientConfig::builder_with_provider(crate::tls_conf::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| {
+                SrvError::Other(format!(
+                    "Failed to configure tunnel TLS protocol versions: {e}"
+                ))
+            })?
+            .with_root_certificates(root_store)
+            .with_client_auth_cert(certs, key)
+            .map_err(|e| SrvError::Other(format!("Failed to build tunnel TLS client config: {e}")))?;
 
     Ok(tokio_rustls::TlsConnector::from(Arc::new(client_config)))
 }

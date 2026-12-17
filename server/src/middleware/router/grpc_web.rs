@@ -1168,9 +1168,12 @@ mod tests {
         headers: hyper::HeaderMap,
     ) -> Response<ServiceRespBody> {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth();
+        let tls_config =
+            rustls::ClientConfig::builder_with_provider(crate::tls_conf::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("safe default TLS protocol versions")
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
         let client = common::client::build_hyper_client(
             tls_config,
             common::client::ClientPoolConfig {
