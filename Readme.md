@@ -2,7 +2,7 @@
 # praeco-rs - Enterprise Zero-Trust API Gateway: the European sovereign proxy
 
 https://medium.com/@alfred.weirich/tokio-tower-hyper-and-rustls-building-high-performance-and-secure-servers-in-rust-part-11-7782d195ce2a?source=friends_link&sk=00042bfce222ddd16d8cd5f0380f161a
-(Part 1 to 11)
+(Part 1 to 14)
 
 ---
 
@@ -13,71 +13,22 @@ https://medium.com/@alfred.weirich/tokio-tower-hyper-and-rustls-building-high-pe
 Designed for zero-trust enterprise environments, it provides deep mTLS integration, declarative middleware pipelines, dynamic JSON-to-gRPC transcoding (acting as a REST-to-gRPC Gateway), and zero-downtime hot-reloading.
 
 ---
-> **Quality & Verification:** Hardened with workspace-wide `deny(clippy::unwrap_used, clippy::expect_used)` in production code, strict `#[serde(deny_unknown_fields)]` schema validation, an extensive automated unit & integration test suite, and regular AI-assisted security & code reviews.
-
----
-
-### Response Cache & Singleflight Benchmark (`v0.8.1` and `v0.8.3`)
-**Local L1 (`v0.8.1`):**
-
-Measured A/B comparison with identical minimal gateway configurations (without cache vs. with `CacheLayer` + lazy precompression + O(1) `Singleflight`) on Apple M4 Max (16 cores, macOS `arm64`, `--release`), `wrk -t4 -c32 -d5s --latency` against a local Python SQLite mock DB backend (`5,000` indexed rows, `10 ms` simulated query latency, ~5.5 KiB JSON / ~1.2 KiB `gzip` payload):
-
-| Scenario | Without Cache | With Cache | Speedup | Avg Latency | p99 Latency | Backend DB Queries |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`GET /api/products`** (plain JSON) | 2,247.1 req/s | **183,945.3 req/s** | **81.9x** | 14.23 ms → **158.63 µs** | 18.62 ms → **219.00 µs** | 11,309 → **1** |
-| **`GET /api/products`** (`gzip` precompressed) | 2,221.7 req/s | **185,449.2 req/s** | **83.5x** | 14.36 ms → **156.98 µs** | 18.37 ms → **212.00 µs** | 11,187 → **0*** |
-| **`POST /api/query`** (SHA-256 body-hashed RPC) | 2,238.0 req/s | **183,886.8 req/s** | **82.2x** | 14.26 ms → **159.23 µs** | 18.18 ms → **218.00 µs** | 11,281 → **1** |
-
-\* Served directly from the lazily precompressed `OnceCell` `gzip` variant populated on the already-warmed entry (`0` additional upstream calls, `0` per-HIT re-compression).  
-**Invalidation & Stampede Protection (`Singleflight`):** Immediately after `POST /api/mutate` (O(1) generation invalidation), `32` concurrent clients requesting `/api/products` produced **`31 COALESCED` + `1 MISS`** and triggered **only `1` backend DB query** instead of `32`.  
-**Reproduce locally:** Run `bench/cache/run_bench.sh` (`DURATION=5s CONNECTIONS=32 THREADS=4 DB_DELAY_MS=10 ./bench/cache/run_bench.sh`).
-
-**Distributed L2 (`v0.8.3`, `--features cache-l2-dragonfly`):**
-
-With a local Dragonfly container (`./start_dragonfly.sh start && DURATION=3s ./bench/cache/run_bench.sh --build --l2`), restarting `praeco-rs` with a completely cold L1 RAM immediately served `HIT-L2` → `HIT` with **`0` backend DB queries**, achieving **188,973.5 req/s** (`156.96 µs` avg) on plain `GET`, **191,051.1 req/s** (`153.35 µs` avg) on `gzip`, and **188,070.5 req/s** (`158.02 µs` avg) on `POST /api/query` (vs. `~1,945 req/s` uncached and `~190k req/s` L1-only), preserving L1 hot-path speed while adding multi-node sharing and live Pub/Sub invalidation.
-
----
-
-**Newly Added**: 
-* **TLS & Post-Quantum Cryptography (PQC) Handshake Observability (`v0.9.0-rc.2`)**: Added the dedicated `praeco::tls` tracing target logging negotiated TLS/mTLS parameters (`tls_version`, `cipher_suite`, `kx_group`, `pqc`, `alpn`, `handshake`) for inbound TLS listeners and outbound relay control-plane tunnels (plus QUIC/HTTP/3 `tls_version`, `alpn`, and `sni`) with a zero-cost `tracing::enabled!` fast path (`RUST_LOG="info,praeco::tls=warn"`), alongside unconditional lock-free `ServerMetrics` PQC/classical/resumed handshake counters exposed in Admin `/status` JSON (`tls_handshakes_{pqc,classical,resumed}`) and Prometheus `/metrics` (`praeco_server_tls_handshakes_total{server,kx_type="pqc|classical"}`, `praeco_server_tls_handshakes_resumed_total{server}`). Updated workspace crates to `praeco-common 0.7.0` and `praeco-relay-server 0.5.0`.
-* **Hybrid App Hosting (`ServiceRegistry`) & Declarative Local `Router` Backends (`v0.9.0-rc.1`)**: Embed custom Rust modules (`WebRouter<S = ()>` with compile-time-safe `State<S>` / `FromRef<T>` + `.with_state(...)` for pure `async fn` handlers, or Tower/Tonic `BoxedCloneService` handlers) into a `praeco-rs` runtime via `ServiceRegistry` (`run_cli_with_registry` / `run_with_config_and_registry` / `build_service_stack_with_registry`) to build standalone applications with Praeco's full feature set (TLS/H3 termination, WAF, JWT/mTLS/RBAC, compression, L1/L2 caching, and `SIGHUP` dry-run hot-reloads)—controlled by a single `Config.toml`. Expose registered handlers as a dedicated `service = "Web"` server or mount them (`backend_type = "web"`) alongside declarative local `static_files` (with optional SPA fallback), `redirect` (`301`/`302`/`307`/`308`), and `mock` responses, upstream `rest`/`grpc`/`aggregate` pools, and `/_admin` (with clean local route reporting in `/status` and `/metrics`). See [ReadmeWeb.md](ReadmeWeb.md) and [`examples/hybrid_web_portal`](examples/hybrid_web_portal).
-* **Distributed Dragonfly/Redis L2 Cache, `421` SNI Protection & Mandatory IdP `?aud` (`v0.8.3`)**:
-  * **Optional Distributed L2 Cache (`--features cache-l2-dragonfly`)**: Added `[cache.l2]` and per-rule `l2` opt-in ([L2Cache.md](L2Cache.md)), `PRC2` wire codec with `async-compression` & zip-bomb guard (`cache/l2.rs`), atomic `L2WriteBudget` + 3-state fail-open `L2CircuitBreaker`, and [`DragonflyL2Backend`](server/src/middleware/cache/dragonfly.rs) supervised by `otp-actor` (`OneForOne`: `L2ConnectionActor` `0-ns` `cache_state()` fast-fail, micro-batching `L2WriterActor` with `on_stop` drain, Pub/Sub `L2InvalidationActor` with `origin_node_id` echo filtering & `K-07` generation-drop L1 resync, `tls`/`rediss` mTLS with `aws-lc-rs`, and `password_file`). Default builds keep zero L2 dependencies (`default-features` unaffected); wired into startup/`SIGHUP`/shutdown, `/status` (`.cache.l2`, credential-redacted), Prometheus `/metrics` (`praeco_cache_l2_*`, `outcome="hit_l2"`), cluster-wide `POST ?action=purge_cache`, and multi-node embedding (`SharedResponseCache::connect_with_dragonfly_l2`, `build_service_stack_with_*`). Verified via full-stack `duplex` tests, `--l2` benchmarks, and 4 live Dragonfly E2E/chaos tests (including parallel 2-OS-process clustering).
-  * **RFC 9113/9114 `421 Misdirected Request` on SNI/Authority Mismatch**: Bound TLS-terminated HTTP/1.1, HTTP/2, QUIC/HTTP/3, and Yamux tunnel (`tunnel_sni_domain`) connections via `ConnectionHandler::with_expected_sni(...)`, returning `421 Misdirected Request` (`Cache-Control: no-store`) whenever `:authority`/`Host` mismatches, conflicts, duplicates, or is missing—preventing cross-domain `403` errors from browser connection coalescing on multi-domain SAN certificates.
-  * **Mandatory `?aud` on IdP Token Issuance (`Behavior-Breaking`)**: `POST /auth/login` and `POST /auth/token` now require `?aud=<audience>` (`400 Bad Request` when omitted) whenever `allowed_audiences` is non-empty.
-* **Strict Fail-Closed IdP Audience Validation (`v0.8.2`)**: Unified `POST /auth/login` and `POST /auth/token` through `IdpService::resolve_audience` so unlisted or empty `?aud=...` values are consistently rejected with `400 Bad Request` after mTLS auth (preventing audience enumeration).
-* **Process-Wide W-TinyLFU Response Cache & Cancellation-Safe `Singleflight` (`v0.8.1`)**: Added [`CacheLayer`](server/src/middleware/cache/mod.rs) (`"Cache"` in `[Server.Layers].enabled`) backed by a process-wide `moka` W-TinyLFU [`SharedResponseCache`](server/src/middleware/cache/mod.rs) shared across all `[[Server]]` instances (preserved across `SIGHUP` reloads when `max_bytes` is unchanged) and a shard-locked (`DashMap`), cancellation-safe [`Singleflight`](server/src/middleware/cache/mod.rs) coalescer (`watch` + `WaiterGuard` + `Arc::ptr_eq`-guarded `MapCleanupGuard`). Supports opt-in per-path rules (`[Server.Layers.Cache.rules]`, including exact `"POST /path"` rules with SHA-256 body hashing for JSON RPCs, binary `grpc-web` with verified `grpc-status: 0` trailers, and native HTTP/2 Unary gRPC with trailer replay), lazy `gzip`/`br` precompression on cache entries when `"Compression"` is enabled, O(1) generation-keyed cross-server `[Server.Layers.Cache.invalidations]`, cross-server `namespace` sharing, `public` / `per_role` / multi-issuer-safe `per_subject` isolation scopes, RFC 9111 `Vary` response validation, fixed buffering deadlines (`timeout_at`) shared with the 256 MiB router `BufferBudget`, `CacheBypass` for partially degraded `aggregate` (`_errors`) responses, JSON `/status` & Prometheus cache metrics, and `POST ?action=purge_cache` in `Admin`.
-* **Standalone Fail-Closed `RbacLayer`, `OptionalJwt` & `WebRouter` Auth Integration (`v0.8.0`, Breaking)**: Extracted RBAC out of `RouterService` (removing `RouteConfig::allowed_roles` / `ParsedRoute::allowed_roles`) into a generic fail-closed `"Rbac"` middleware layer (`RbacLayer`) with method-aware rules (`"GET /users/*"`), startup pattern validation (`CompiledRbac::from_raw -> Result`), and enforced `JwtAuth` → `Rbac` ordering; added `AuthenticationMethod::OptionalJwt` & `JwtAuthConfig.optional` (with `Guest` fallback); added `praeco_rs::web` auth extractors (`UserRoles`, `ClientOids`, `ClientSan`, `JwtClaims`) plus `*_with_roles` / `WebRouter::rbac_rules()`; updated `examples/https_web_server` to `0.2.0`.
-* **Security Dependency Update (`v0.7.1`)**: Raised workspace `url` minimum requirement to `2.5.9` (`RUSTSEC-2026-0592`).
-* **Fail-Closed CRL/JWT Hardening, 256 MiB Buffer Budget & Zero-Alloc Hot Paths (`v0.7.0`, Breaking)**: Fail-closed CRL defaults (`strict_crl = true` + handshake `nextUpdate`), right-to-left `X-Forwarded-For` (`trusted_proxy_hops`), inline Ed25519 JWT verification (`4 KiB` cap, O(1) `kid` routing, `require_jti = true`, `max_token_lifetime_seconds`, `ExpiryMinHeap`), 256 MiB global response buffer budget & 4 MiB per-route default, `RouteHeaderPolicy` default `Authorization`/`Cookie` stripping, workspace-wide `deny(clippy::unwrap_used, clippy::expect_used)`, `PreservedTlsSessionState` across reloads, single-stream gRPC reflection, single-pass X.509 DER parsing, typed `WebhookFailurePolicy`, and zero-copy `Arc` certificate extensions.
-* **Live `SIGHUP` Hot-Reload Completeness, Per-Server `pki_base_oid` & Resilience Hardening (`v0.6.2`)**: Per-request `ArcSwap` stack and OID-mapping reload (`ConnectionHandler::with_dynamic_stack_and_oids`), live TLS/mTLS/CRL reload (`start_single_server_reloadable`), per-server `pki_base_oid`, `SIGTERM` handling, unified `aws-lc-rs` crypto, `#[serde(deny_unknown_fields)]`, `IdleTimeoutBody`/`H3Body` timeouts, circuit-breaker epoch guards, `grpc_web` hardening, and self-contained ephemeral `TestPki`.
-* **Embedded Web Router, Typed Extractors & WAF Sync (`web` feature, `v0.6.1`)**: Optional `praeco_rs::web` module (`features = ["web"]`) providing a `matchit`-backed `WebRouter`, Axum-style typed extractors (`Query<T>`, `Path<T>`, `PathParams`, `Json<T>`, `TraceId`, `Request<SrvBody>`), `IntoResponse`, and single-source-of-truth `WebRouter::allowed_pathes()` generation for Praeco's `Inspection` WAF layer.
-* **Supervised Listeners, Graceful Draining & Ordered Hot-Reload Restarts (`v0.6.0`)**: `start_single_server` and `spawn_dual_stack` supervise TCP, UDP/QUIC (`h3` `GOAWAY`), Yamux tunnel streams, and active health-check tasks end-to-end with configurable `graceful_shutdown_timeout_seconds` (default `10` s), transient `accept()` error backoff, and `SocketReleaseBarrier`-coordinated `SIGHUP` restarts that release old sockets before re-binding without `EADDRINUSE`.
-* **Parallel Fan-Out / Aggregator Routes (`backend_type = "aggregate"`, `v0.6.0`)**: Accepts a single `GET` or `POST` client request, fans out concurrently across mixed `grpc_transcoding` (via Reflection) and `rest` targets with zero-copy `keyed`/`broadcast` payload slicing (`RawValue` + `Bytes::slice_ref`), per-target query/header policies, independent circuit breakers, sanitized `required = false` graceful degradation (`null` + `_errors`), and zero-copy `ChunkedBytesBody` JSON frame assembly.
-* **Outbound Zero-Trust Tunneling (SNI Relay) & Static File Server**: Multiplexed outbound mTLS (`yamux`) reverse tunnels with fail-closed `PROXY v2` client IP propagation, plus a native SPA-capable static file server (`StaticFiles`).
-* **Built-in Identity Provider (IdP), Claims Webhook & JWKS**: Issues signed Ed25519 JWTs from mTLS identities (with `OptionalClientCert` support, `iss`/`aud` enforcement, live role-fetching webhooks, `/.well-known/jwks.json`, and `revoke_on_paths` automatic JTI revocation).
-* **Zero-Allocation `IpFilterLayer` & RFC 3986 `PathSanitizerLayer`**: Pre-compiled IPv4/IPv6 CIDR allowlists/blocklists (`deny`-before-`allow`, `PROXY v2` aware) plus mandatory URI canonicalization and path-traversal rejection.
-* **3-State Circuit Breaker, Outlier Detection & Bounded Retry Buffering**: Lock-free `Closed` → `Open` → `HalfOpen` (single-probe) circuit breaking across both single-node and multi-node routes with passive `502`/`503`/`504` & gRPC `UNAVAILABLE` outlier detection, connect-only retry discipline for non-idempotent gRPC calls, and configurable `max_retry_buffer_bytes` (default 64 KiB).
-* **Built-in Admin & Telemetry Service (`Admin`)**: Dedicated `service = "Admin"` listener or router-mounted `backend_type = "admin"` exposing `/healthz` (`/health`), `/status`, `/upstreams`, and Prometheus `/metrics` (with strict label escaping against exposition format injection) with strict `404` routing, per-layer security block counters, circuit-breaker telemetry, clean local route reporting (`web`, `static_files`, `redirect`, `mock`), response latency EMA, and X.509 certificate / CRL expiration monitoring. Unauthenticated standalone `Admin` listeners are enforced loopback-only and read-only (`POST ?action=...` returns `403`), `backend_type = "admin"` requires authentication or explicit RBAC, and `POST` control actions enforce fail-closed `Sec-Fetch-Site` and `Origin` anti-CSRF checks plus `admin::audit` logging.
-* **Embeddable Library Crate & `cli` Feature Gate**: Decoupled listener/lifecycle orchestration (`praeco_rs::runner`) and stream-generic Tower stack assembly (`praeco_rs::stack`) from the CLI binary (`src/server.rs`). External Rust applications can depend on `praeco-rs = { version = "0.9.0-rc.2", default-features = false }` without pulling in `mimalloc`, `tracing-subscriber`, or OTLP exporters, and run full gateway pipelines over TCP, QUIC, Yamux tunnels, or in-memory `tokio::io::duplex` streams.
-
-> **Full Changelogs:** See [`server/CHANGELOG.md`](server/CHANGELOG.md) (`praeco-rs`), [`common/CHANGELOG.md`](common/CHANGELOG.md) (`praeco-common`), [`relay-server/CHANGELOG.md`](relay-server/CHANGELOG.md) (`praeco-relay-server`), and [`client/CHANGELOG.md`](client/CHANGELOG.md) (`praeco-client`).
-
----
-
-## 1. Features
+## 1. Features of `praeco-rs`
 
 | Feature | `praeco-rs` | Pingora (Cloudflare) | Sōzu |
 | :--- | :--- | :--- | :--- |
 | **Primary Architecture** | Tokio, Hyper v1, Tower, Rustls | Custom Async Runtime & State Machine | Custom Event Loop (Mio) |
+| **Built-in Services & Backends** | **Multi-role server (`Router`, `Web`, `StaticFiles`/SPA, `Idp`, `Admin`, `Echo` (for testing) & route backends (`rest`, `grpc_passthrough`, `grpc_transcoding`, `aggregate` fan-out, `web`, `static_files`, `admin`, `redirect`, `mock`)** | Reverse proxy (custom services via Rust traits) | Reverse proxy (HTTP/TCP upstreams) |
 | **HTTP Protocols** | HTTP/1.1, HTTP/2, HTTP/3 (QUIC) + `Alt-Svc` | HTTP/1.1, HTTP/2 (H3 in progress) | HTTP/1.1, HTTP/2 |
-| **Security & Auth** | mTLS (`ClientCert` / `OptionalClientCert`) & JWT (`Jwt` / `OptionalJwt`, `revoke_on_paths`), unified fail-closed `RbacLayer` (method & path OID RBAC), Built-in IdP (JWKS/Webhook), CIDR `IpFilter`, RFC 3986 `PathSanitizer` | Pluggable, but requires custom code | Standard TLS, SNI routing |
+| **Security & Auth** | mTLS (`ClientCert` / `OptionalClientCert`, fail-closed CRL, E2E upstream mTLS) & JWT (`Jwt` / `OptionalJwt`, JTI/`revoke_on_paths`), fail-closed `RbacLayer` (method & path OID RBAC), Built-in IdP (mTLS-to-JWT, DeviceAuth, JWKS/Webhook), `IpFilter` (CIDR), RFC 3986 `PathSanitizer`, auto `SecurityHeaders`/CORS, Edge Header Sanitization & Identity Forwarding | Pluggable, but requires custom code | Standard TLS, SNI routing |
 | **gRPC Support** | **Full (Passthrough & JSON Transcoding via Reflection)** | Basic Proxying | Basic Proxying |
 | **Observability** | OpenTelemetry (OTLP + W3C `traceparent`), Prometheus `/metrics`, Admin JSON (`/status`, `/upstreams`, `/healthz`) | Pluggable via Rust code | Pluggable via Rust code |
-| **Middleware Model** | Declarative `tower::Service` stack via TOML (with order validation) | Callbacks / Traits on Session | Custom Filters |
+| **Middleware Model** | Declarative `tower::Service` stack via hot-reloadable TOML Configuration-File (with layer-order validation) | Callbacks / Traits on Session | Custom Filters |
 | **WAF / Inspection** | Built-in Regex Path/Query Allow-Listing + Decompression Bomb & Payload Limits | Pluggable / Scriptable | Custom Filters |
+| **Rate Limiting & DoS** | Built-in Token-Bucket & Fixed-Window Rate Limiters (IPv6 `/64`, fail-closed `max_entries`), Global & Per-IP Connection Limits, Concurrency Limits, HTTP/2 Rapid-Reset & Slowloris Hardening | `pingora-limits` crate (Rust API) | Basic connection limits |
 | **Configuration** | Hot-Reloadable (SIGHUP + ArcSwap + Dry-Run) | Programmable (in Rust) | Dynamic (Zero-Downtime Hot-Reload) |
 | **Load Balancing** | Advanced (RoundRobin, LeastConn, Sticky, Random, HighestScore) + 3-State Circuit Breaker | Advanced (Consistent Hash, Least Conn) | Advanced |
+| **NAT Traversal / SNI Relay** | **Built-in `praeco-relay` SNI Relay Server (outbound mTLS + Yamux multiplexed tunnels, SAN-to-SNI auth, End-to-End TLS, fail-closed PROXY Protocol v2)** | External (`cloudflared`) | None built-in |
 | **Library / Embedding** | **Embeddable (`runner` + `stack`, `cli` feature gate, `AsyncRead + AsyncWrite` generic)** | Library-first (Rust) | Binary daemon |
 
 ---
@@ -93,7 +44,7 @@ With a local Dragonfly container (`./start_dragonfly.sh start && DURATION=3s ./b
 - **Lightweight WAF, Decompression Bomb & Payload Protection**: Includes a Regex-based `InspectionLayer` validating `(method, path, query)` against an allow-list with zero heap allocations on the happy path, paired with `SrvDecompressionLayer` (`max_decompressed_bytes`) bomb protection and streaming `MaxPayloadLayer` (`max_bytes`) enforcement.
 - **Strict RFC 3986 Path Sanitization & Traversal Protection**: Enforces canonical URI paths across all layers and upstream dispatch. Rejects directory traversal attempts (`..`, `%2e%2e`), encoded slashes (`%2f`), null bytes (`%00`), semicolon matrix parameters (`;` / `%3b`), and backslashes with `400 Bad Request`, normalizes trailing slashes on exact RBAC rules, and collapses multi-slashes (`//`) to eliminate semantic desync and RBAC/WAF bypasses.
 - **Out-of-the-box REST to gRPC Gateway**: Unlike Pingora or Sōzu, `praeco-rs` can dynamically reflect backend gRPC schemas and translate incoming REST/JSON requests into binary Protobuf on the fly (JSON-to-gRPC transcoding) with non-blocking async I/O, upstream deadlines (`request_timeout_seconds`), configurable per-route response caps (`max_response_bytes`, default 4 MiB) paired with a 256 MiB process-wide response buffer budget, and automatic compression bypass for `application/grpc*` streams to preserve HTTP/2 trailers. This eliminates the need for separate sidecars like Envoy for transcoding.
-- **Bespoke Zero-Trust RBAC via Custom OIDs & Flexible Auth Modes**: The proxy natively extracts custom Object Identifiers (OIDs) directly from mTLS client certificates (`ClientCert` or `OptionalClientCert` for mixed authenticated/guest endpoints) or JWTs (`Jwt` or `OptionalJwt` for mixed public/JWT-protected endpoints) and maps them to internal `UserRole`s (e.g., Admin, Operator, Seller) using stack-allocated `SmallVec<[UserRole; 6]>` slices to avoid per-request heap allocations.
+- **Zero-Trust RBAC via Custom OIDs & Flexible Auth Modes**: The proxy natively extracts custom Object Identifiers (OIDs) directly from mTLS client certificates (`ClientCert` or `OptionalClientCert` for mixed authenticated/guest endpoints) or JWTs (`Jwt` or `OptionalJwt` for mixed public/JWT-protected endpoints) and maps them to internal `UserRole`s (e.g., Admin, Operator, Seller) using stack-allocated `SmallVec<[UserRole; 6]>` slices to avoid per-request heap allocations.
   * **Unified Fail-Closed `RbacLayer` (All Services)**: Define method- and path-level rules (`[Server.rbac] "/*" = ["Admin", "Seller"]`, `"/api/*" = ["Admin"]`, `"GET /users/*" = ["Viewer", "Admin"]`, explicit `["Admin", "Seller"]` endpoint exceptions, fail-closed empty deny-rules `[]`, and explicit public `["*"]`) enforced uniformly by the `"Rbac"` middleware layer across `Router`, `WebRouter`, `StaticFiles`, `Admin`, and embedded Tonic gRPC services. The gateway acts as a strict Policy Enforcement Point (PEP), rejecting unmatched or unauthorized calls at the edge with 403 Forbidden before backend resources are consumed.
   * **Identity Forwarding & Edge Header Sanitization**: Unconditionally strips client-supplied `Forwarded`, `X-Forwarded-*`, `X-Real-IP`, and `x-client-*` headers across HTTP/1.1, HTTP/2, and HTTP/3, re-populating `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto`, and `X-Forwarded-Host` (including `:authority`) authoritatively from the verified socket/PROXY-v2 peer. If the upstream server needs to know who the caller is, the proxy forwards verified roles (`header_roles`), client IP (`header_client_ip`), SAN (`header_san`), or the client certificate (`header_cert`) via `[Server.client_cert_forwarding]`.
 - **Advanced Upstream Management & 3-State Circuit Breaker**: Built-in support for multiple load-balancing strategies (`RoundRobin`, `Random`, `LeastConnections`, `Sticky`, `HighestScore`) combined with **Active Health Checking**, **Outlier Detection (`502`/`503`/`504` & gRPC `UNAVAILABLE`)**, a lock-free **3-State Circuit Breaker (`Closed` → `Open` → `HalfOpen` single-probe)**, and **Bounded Retry Buffering (`max_retry_buffer_bytes`, default 64 KiB)** ensures traffic is only routed to healthy nodes without thundering-herd probes or unbounded RAM buffering on large uploads. Client-side errors (payload limits, decompression bombs, client aborts on request bodies) are cleanly isolated from upstream transport failures so healthy upstreams are never blacklisted by malicious or broken clients.
@@ -120,17 +71,51 @@ With a local Dragonfly container (`./start_dragonfly.sh start && DURATION=3s ./b
 
 ---
 
-## 4. Open Points & Roadmap
+### 3. Response Cache & Singleflight Benchmark (`v0.8.1` and `v0.8.3`)
+**3.1 Local L1 (`v0.8.1`):**
+
+Measured A/B comparison with identical minimal gateway configurations (without cache vs. with `CacheLayer` + lazy precompression + O(1) `Singleflight`) on Apple M4 Max (16 cores, macOS `arm64`, `--release`), `wrk -t4 -c32 -d5s --latency` against a local Python SQLite mock DB backend (`5,000` indexed rows, `10 ms` simulated query latency, ~5.5 KiB JSON / ~1.2 KiB `gzip` payload):
+
+| Scenario | Without Cache | With Cache | Speedup | Avg Latency | p99 Latency | Backend DB Queries |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`GET /api/products`** (plain JSON) | 2,247.1 req/s | **183,945.3 req/s** | **81.9x** | 14.23 ms → **158.63 µs** | 18.62 ms → **219.00 µs** | 11,309 → **1** |
+| **`GET /api/products`** (`gzip` precompressed) | 2,221.7 req/s | **185,449.2 req/s** | **83.5x** | 14.36 ms → **156.98 µs** | 18.37 ms → **212.00 µs** | 11,187 → **0*** |
+| **`POST /api/query`** (SHA-256 body-hashed RPC) | 2,238.0 req/s | **183,886.8 req/s** | **82.2x** | 14.26 ms → **159.23 µs** | 18.18 ms → **218.00 µs** | 11,281 → **1** |
+
+\* Served directly from the lazily precompressed `OnceCell` `gzip` variant populated on the already-warmed entry (`0` additional upstream calls, `0` per-HIT re-compression).  
+**Invalidation & Stampede Protection (`Singleflight`):** Immediately after `POST /api/mutate` (O(1) generation invalidation), `32` concurrent clients requesting `/api/products` produced **`31 COALESCED` + `1 MISS`** and triggered **only `1` backend DB query** instead of `32`.  
+**Reproduce locally:** Run `bench/cache/run_bench.sh` (`DURATION=5s CONNECTIONS=32 THREADS=4 DB_DELAY_MS=10 ./bench/cache/run_bench.sh`).
+
+**3.2 Distributed L2 (`v0.8.3`, `--features cache-l2-dragonfly`):**
+
+With a local Dragonfly container (`./start_dragonfly.sh start && DURATION=3s ./bench/cache/run_bench.sh --build --l2`), restarting `praeco-rs` with a completely cold L1 RAM immediately served `HIT-L2` → `HIT` with **`0` backend DB queries**, achieving **188,973.5 req/s** (`156.96 µs` avg) on plain `GET`, **191,051.1 req/s** (`153.35 µs` avg) on `gzip`, and **188,070.5 req/s** (`158.02 µs` avg) on `POST /api/query` (vs. `~1,945 req/s` uncached and `~190k req/s` L1-only), preserving L1 hot-path speed while adding multi-node sharing and live Pub/Sub invalidation.
+
+---
+
+## 4. Newly Added *(Recent Highlights)*:
+* **`v0.9.0-rc.2`**: TLS & Post-Quantum Cryptography (PQC) handshake observability (`praeco::tls` tracing target + `/status` and Prometheus `/metrics` PQC/classical/resumed counters).
+* **`v0.9.0-rc.1`**: Hybrid app hosting via `ServiceRegistry` (`service = "Web"` / `backend_type = "web"` with `WebRouter<S>`) and declarative local `Router` backends (`static_files`, `redirect`, `mock`). See [ReadmeWeb.md](ReadmeWeb.md) and [`examples/hybrid_web_portal`](examples/hybrid_web_portal).
+* **`v0.8.3`**: Optional distributed Dragonfly/Redis L2 cache (`--features cache-l2-dragonfly`, see [L2Cache.md](L2Cache.md)), `421 Misdirected Request` SNI/authority protection, and mandatory `?aud` on IdP token issuance.
+* **`v0.8.1`**: Process-wide W-TinyLFU L1 response cache (`CacheLayer`) with cancellation-safe `Singleflight`, lazy `gzip`/`br` precompression, and O(1) generation invalidation.
+* **`v0.8.0`**: Standalone fail-closed `RbacLayer` (method & path OID RBAC across all services), `OptionalJwt`, and `WebRouter` auth extractors.
+
+> **Full Release History & Details:** For earlier releases (`v0.6.x`–`v0.7.x`) and complete change details, see [`server/CHANGELOG.md`](server/CHANGELOG.md) (`praeco-rs`), [`common/CHANGELOG.md`](common/CHANGELOG.md) (`praeco-common`), [`relay-server/CHANGELOG.md`](relay-server/CHANGELOG.md) (`praeco-relay-server`), and [`client/CHANGELOG.md`](client/CHANGELOG.md) (`praeco-client`).
+
+---
+
+
+
+## 5. Open Points & Roadmap
 
 To elevate `praeco-rs` even further, the following points remain on the roadmap:
 
-### 1. Per-Client Audience Restriction via Claims Webhook (IdP)
+### 5.1 Per-Client Audience Restriction via Claims Webhook (IdP)
 Today any valid client certificate may request any audience listed in `[Server.IdpParams].allowed_audiences`. Planned solution: extend the Claims Webhook (`claims_webhook_url`) so that, besides `oids`, it returns the audiences the authenticated subject (`sub`) is allowed to obtain, e.g. request `{"sub": "...", "cert_oids": [...], "requested_aud": "admin-dashboard"}` → response `{"oids": ["1"], "allowed_audiences": ["admin-dashboard"]}`. The IdP would then intersect the result with the global `allowed_audiences` and reject non-permitted requests with `403 Forbidden` (fail-closed on webhook errors, consistent with `on_webhook_failure`). Alternative without a webhook: a static SAN/CN → audiences mapping in `IdpParams`.
 
-### 2. Configurable Stdout Logging Toggle (`log_stdout`)
+### 5.2 Configurable Stdout Logging Toggle (`log_stdout`)
 Currently, `stdout_layer` is always attached to the `tracing_subscriber::Registry` even when `log_dir` is configured (in both `praeco-rs` and `praeco-relay-server`). Planned enhancement: add an optional global `log_stdout = true` setting so file-only deployments can disable ANSI terminal formatting and stdout I/O completely when `log_dir` is set.
 
-### 3. Post-Quantum Cryptography (PQC) Roadmap
+### 5.3 Post-Quantum Cryptography (PQC) Roadmap
 Hybrid post-quantum key exchange (**`X25519MLKEM768`**) is already active by default across `praeco-rs`, `praeco-client`, and `praeco-relay-server` via `rustls` (`aws-lc-rs`, `prefer-post-quantum`), protecting against *Harvest Now, Decrypt Later* while remaining interoperable with modern browsers, `curl`/OpenSSL, and gRPC clients. Negotiated TLS parameters are logged under the dedicated tracing target `praeco::tls` and aggregated per server in `ServerMetrics` / Admin `/status` & `/metrics`. Remaining roadmap items:
 - **Internal Control-Plane `ML-DSA` Certificates (`praeco-rs` ↔ `praeco-relay-server`):** Because both endpoints on the internal mTLS tunnel (`relay_ca`, port `7001`) are fully controlled by `rustls` + `aws-lc-rs` (which already support PKCS#8 `ML-DSA-44`/`65`/`87` keys and `rustls-webpki` verification), this link is the planned first target for pure PQC X.509 certificates (`ML-DSA-65`/`87`), while public-facing server certificates remain classical (ECDSA/RSA) until public CA and browser support matures.
 - **QUIC / HTTP/3 (`quinn`) Handshake Observability:** Expose the negotiated `kx_group` and `cipher_suite` in QUIC/HTTP/3 `praeco::tls` logs and `ServerMetrics` once upstream `quinn` adds them to its public `HandshakeData` struct (avoiding private `__`-prefixed crate features or custom `quinn::crypto::Session` forks).
@@ -138,7 +123,9 @@ Hybrid post-quantum key exchange (**`X25519MLKEM768`**) is already active by def
 
 ---
 
-## Usage / Quick Start
+## 6. Usage / Quick Start
+
+### 6.1 Configuration
 
 `praeco-rs` is entirely driven by its declarative configuration file. 
 Here is a **minimal example** of a `Config.toml` that sets up a simple reverse proxy with logging and compression:
@@ -176,7 +163,7 @@ max_concurrent_requests = 1000
 > The proxy offers extensive settings for mTLS, RBAC OIDs, JSON-to-gRPC transcoding, and rate limiting. 
 > **See [Config.md](Config.md) for a complete documentation of all available parameters.**
 
-### Installation & Running
+### 6.2 Installation & Running
 
 **Option 1: Install via Cargo (Recommended)**
 If you just want to run the proxy, you can install the pre-compiled executable directly from GitHub. Cargo will automatically download the source and compile it in release mode:
@@ -257,7 +244,7 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-#### Programmatic Embedding Without `Config.toml` (Binary gRPC Aggregator Example)
+#### Option 4: Programmatic Embedding Without `Config.toml` (Binary gRPC Aggregator Example)
 For applications that configure `ServerConfig` purely in Rust (`..Default::default()`, no `Config.toml` on disk) and wrap a typed `tonic` gRPC service (e.g. binary Protobuf-to-Protobuf fan-out) with Praeco's middleware stack, see [`server/examples/embedded_grpc_aggregator.rs`](server/examples/embedded_grpc_aggregator.rs):
 
 - **What it does:** Spawns two typed `tonic` gRPC backend services (`user.UserService/GetUser` and `order.OrderService/CountOrders`), implements a typed Protobuf-to-Protobuf `aggregator.DashboardService/GetDashboard` service that fans out concurrently via `tokio::join!` while forwarding Praeco's `x-trace-id`, bridges `tonic::service::Routes` via `praeco_rs::wrap_tonic_routes`, wraps it with `praeco_rs::build_service_stack_with_base` (`TraceId`, `IpFilter`, `MaxPayload`, `TraceLayer`/`ServerMetrics`, and `PathSanitizerLayer`), starts the gateway with `start_single_server`, executes a real binary gRPC request against it, and shuts down cleanly via `CancellationToken`.
@@ -272,7 +259,7 @@ Aggregator received request with x-trace-id="00-..."
 Aggregated gRPC Response -> user_name='Alice (42)', order_count=7, cache-control=no-store
 ```
 
-#### Programmatic Embedding Without `Config.toml` (HTTPS + HTTP/3 Web Server Crate)
+#### Option 5: Programmatic Embedding Without `Config.toml` (HTTPS + HTTP/3 Web Server Crate)
 For a standalone binary crate embedding `praeco-rs` (`default-features = false, features = ["web"]`) as a hardened HTTPS + HTTP/3 (QUIC) web server with composable endpoint handlers, see [`examples/https_web_server`](examples/https_web_server):
 
 - **What it does:** Keeps `src/main.rs` focused purely on wiring domain endpoints (`/`, `/healthz`, `/whoami`, `/admin/stats`, `/users/{id}`, `/greet?user_name=alice[&age=17]`, `POST /api/echo`) using `praeco_rs::web::{WebRouter, Path, Query, Json, TraceId, UserRoles, ClientOids, ClientSan, JwtClaims}` and `IntoResponse`, while `src/bootstrap.rs` encapsulates programmatic `ServerConfig` defaults, TLS 1.3 certs, and graceful `Ctrl+C` shutdown.
@@ -392,7 +379,7 @@ cargo run -p praeco-client --bin client -- -s https -v h3 \
 ```
 
 
-### Attachment:
+### 7. Attachment:
 Here is a **FULL example** of a `Config.toml` from a production system:
 
 ```toml
@@ -660,7 +647,7 @@ log_dir = "logs"
 
 ---
 
-## Workspace Crates
+## 8. Workspace Crates
 
 This repository is organized as a Cargo workspace containing `praeco-rs` and companion crates/tools:
 
