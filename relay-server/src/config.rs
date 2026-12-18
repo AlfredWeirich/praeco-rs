@@ -37,8 +37,14 @@ pub struct RelayConfig {
     pub otel_sample_ratio: Option<f64>,
     
     /// Optional directory path for persistent, non-blocking daily rolling log files.
-    /// If omitted or None, the relay server will only log to Standard Output (stdout).
+    /// If omitted or None, the relay server will only log to Standard Output (stdout)
+    /// unless `log_stdout = false` is configured.
     pub log_dir: Option<String>,
+    /// Whether to emit ANSI-formatted logs to standard output (stdout).
+    /// Defaults to `true` when omitted. Set to `false` for file-only (`log_dir`),
+    /// OTLP-only (`enable_opentelemetry = true`), or completely silent operation.
+    #[serde(default)]
+    pub log_stdout: Option<bool>,
     
     /// Max allowed new TCP connections per second per IP.
     pub rate_limit_connections_per_sec: Option<u32>,
@@ -99,6 +105,7 @@ impl Default for RelayConfig {
             otel_log_level: Some("info".into()),
             otel_sample_ratio: Some(1.0),
             log_dir: None,
+            log_stdout: Some(true),
             rate_limit_connections_per_sec: Some(50),
             rate_limit_burst: Some(100),
             data_plane_idle_timeout_secs: Some(1800),
@@ -122,6 +129,12 @@ impl Default for RelayConfig {
 }
 
 impl RelayConfig {
+    /// Returns whether ANSI stdout logging is enabled (`true` when `log_stdout` is omitted).
+    #[inline]
+    pub fn log_stdout_enabled(&self) -> bool {
+        self.log_stdout.unwrap_or(true)
+    }
+
     /// Loads the configuration from a TOML file at the specified path.
     /// 
     /// # Arguments
@@ -273,6 +286,8 @@ mod tests {
         assert!(cfg.otel_log_level.is_some());
         assert!(cfg.otel_sample_ratio.is_some());
         assert!(cfg.log_dir.is_some());
+        assert_eq!(cfg.log_stdout, Some(true));
+        assert!(cfg.log_stdout_enabled());
         assert!(cfg.rate_limit_connections_per_sec.is_some());
         assert!(cfg.rate_limit_burst.is_some());
         assert!(cfg.data_plane_idle_timeout_secs.is_some());
@@ -289,5 +304,41 @@ mod tests {
         assert!(cfg.crl_reload_interval_secs.is_some());
         assert!(cfg.strict_crl.is_some());
         assert!(cfg.same_cert_takeover_probe_timeout_ms.is_some());
+    }
+
+    #[test]
+    fn test_log_stdout_default_and_explicit_values() {
+        assert!(RelayConfig::default().log_stdout_enabled());
+
+        let base = r#"
+            control_plane_addr = "127.0.0.1:7001"
+            data_plane_addr = "127.0.0.1:8443"
+            ca_cert_path = "ca.pem"
+            server_cert_path = "cert.pem"
+            server_key_path = "key.pem"
+        "#;
+
+        let omitted: RelayConfig = toml::from_str(base).expect("omitted log_stdout must parse");
+        assert_eq!(omitted.log_stdout, None);
+        assert!(omitted.log_stdout_enabled());
+
+        let explicit_true: RelayConfig =
+            toml::from_str(&format!("{base}\nlog_stdout = true")).expect("log_stdout = true");
+        assert_eq!(explicit_true.log_stdout, Some(true));
+        assert!(explicit_true.log_stdout_enabled());
+
+        let file_only: RelayConfig = toml::from_str(&format!(
+            "{base}\nlog_dir = \"logs\"\nlog_stdout = false"
+        ))
+        .expect("file-only relay config");
+        assert_eq!(file_only.log_dir.as_deref(), Some("logs"));
+        assert_eq!(file_only.log_stdout, Some(false));
+        assert!(!file_only.log_stdout_enabled());
+
+        let silent: RelayConfig =
+            toml::from_str(&format!("{base}\nlog_stdout = false")).expect("silent relay config");
+        assert_eq!(silent.log_dir, None);
+        assert_eq!(silent.log_stdout, Some(false));
+        assert!(!silent.log_stdout_enabled());
     }
 }

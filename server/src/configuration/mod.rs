@@ -255,6 +255,11 @@ pub struct Config {
     pub tokio_threads: Option<usize>,
     /// Directory where log files will be stored (if file logging is enabled).
     pub log_dir: Option<String>,
+    /// Whether to emit ANSI-formatted logs to standard output (stdout).
+    /// Defaults to `true` when omitted. Set to `false` for file-only (`log_dir`),
+    /// OTLP-only (`enable_opentelemetry = true`), or completely silent operation.
+    #[serde(default)]
+    pub log_stdout: Option<bool>,
     /// Optional global log level fallback used when `RUST_LOG` is unset and inherited
     /// by servers that do not specify their own `log_level`.
     #[serde(default)]
@@ -3184,6 +3189,12 @@ impl Config {
         let arc_config = Self::load_with_registry(config_file, registry)?;
         Self::update_global(arc_config.clone());
         Ok(arc_config)
+    }
+
+    /// Returns whether ANSI stdout logging is enabled (`true` when `log_stdout` is omitted).
+    #[inline]
+    pub fn log_stdout_enabled(&self) -> bool {
+        self.log_stdout.unwrap_or(true)
     }
 
     /// Returns a cloned `Arc<Config>` from the global configuration singleton if initialized.

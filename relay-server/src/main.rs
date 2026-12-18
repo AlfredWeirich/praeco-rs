@@ -79,6 +79,7 @@ fn setup_tracing(
     Option<opentelemetry_sdk::trace::SdkTracerProvider>,
 )> {
     let log_dir = config.log_dir.as_deref();
+    let log_stdout = config.log_stdout_enabled();
     let enable_otlp = config.enable_opentelemetry.unwrap_or(false);
     let jaeger_endpoint = config
         .jaeger_endpoint
@@ -87,11 +88,13 @@ fn setup_tracing(
     let otel_log_level = config.otel_log_level.as_deref().unwrap_or("info");
     let otel_sample_ratio = config.otel_sample_ratio.unwrap_or(1.0);
 
-    let console_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let stdout_layer = tracing_subscriber::fmt::layer()
-        .with_ansi(true)
-        .with_filter(console_filter);
+    let stdout_layer = log_stdout.then(|| {
+        let console_filter =
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+        tracing_subscriber::fmt::layer()
+            .with_ansi(true)
+            .with_filter(console_filter)
+    });
 
     let (telemetry_layer, tracer_provider) = if enable_otlp {
         let sampler = if (otel_sample_ratio - 1.0).abs() < f64::EPSILON {
@@ -132,7 +135,7 @@ fn setup_tracing(
         (None, None)
     };
 
-    if let Some(dir) = log_dir {
+    let (file_layer, guard) = if let Some(dir) = log_dir {
         let file_appender = RollingFileAppender::builder()
             .rotation(tracing_appender::rolling::Rotation::DAILY)
             .filename_prefix("relay")
@@ -154,24 +157,29 @@ fn setup_tracing(
             .with_filter(
                 EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
             );
-
-        let subscriber = Registry::default()
-            .with(telemetry_layer)
-            .with(stdout_layer)
-            .with(file_layer);
-
-        tracing::subscriber::set_global_default(subscriber)
-            .context("Failed to set global tracing subscriber with file layer")?;
-
-        Ok((Some(guard), tracer_provider))
+        (Some(file_layer), Some(guard))
     } else {
-        let subscriber = Registry::default().with(telemetry_layer).with(stdout_layer);
+        (None, None)
+    };
 
-        tracing::subscriber::set_global_default(subscriber)
-            .context("Failed to set global tracing subscriber")?;
-
-        Ok((None, tracer_provider))
+    // When every sink is disabled (`log_stdout = false`, no `log_dir`, no OTLP),
+    // install `NoSubscriber` rather than an unfiltered empty `Registry` so all
+    // callsites cache `Interest::never()` with zero span-slab allocations.
+    if telemetry_layer.is_none() && stdout_layer.is_none() && file_layer.is_none() {
+        tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::default())
+            .context("Failed to set silent global tracing subscriber")?;
+        return Ok((None, None));
     }
+
+    let subscriber = Registry::default()
+        .with(telemetry_layer)
+        .with(stdout_layer)
+        .with(file_layer);
+
+    tracing::subscriber::set_global_default(subscriber)
+        .context("Failed to set global tracing subscriber")?;
+
+    Ok((guard, tracer_provider))
 }
 
 /// Resolves the Relay Server configuration file path from process CLI arguments,
@@ -433,6 +441,46 @@ mod tests {
             !file_out.contains('\x1b'),
             "file log must not contain ANSI escapes: {file_out}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_file_only_and_silent_subscribers_when_stdout_disabled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let stdout_buf = SharedWriter::default();
+        let file_buf = SharedWriter::default();
+        let log_stdout = false;
+
+        let stdout_layer =
+            log_stdout.then(|| fmt::layer().with_ansi(true).with_writer(stdout_buf.clone()));
+        let file_layer = Some(
+            fmt::layer()
+                .fmt_fields(FileFormatFields::default())
+                .with_ansi(false)
+                .with_writer(file_buf.clone()),
+        );
+
+        let subscriber = Registry::default().with(stdout_layer).with(file_layer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(sni = "silent.example.test", "relay file-only event");
+        });
+
+        assert!(
+            stdout_buf.into_string()?.is_empty(),
+            "stdout must receive nothing when log_stdout = false"
+        );
+        let file_out = file_buf.into_string()?;
+        assert!(file_out.contains("relay file-only event"), "file: {file_out}");
+        assert!(
+            !file_out.contains('\x1b'),
+            "file log must not contain ANSI escapes: {file_out}"
+        );
+
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            let span = tracing::info_span!("silent_relay_span");
+            assert!(span.is_disabled());
+            assert!(!tracing::enabled!(tracing::Level::ERROR));
+        });
         Ok(())
     }
 }

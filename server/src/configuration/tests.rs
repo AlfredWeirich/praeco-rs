@@ -2934,6 +2934,8 @@ enabled = []
             .expect("Config.reference.toml must load and finalize cleanly");
 
         assert_eq!(cfg.tokio_threads, Some(8));
+        assert_eq!(cfg.log_stdout, Some(true));
+        assert!(cfg.log_stdout_enabled());
         assert_eq!(cfg.pki_base_oid.as_deref(), Some("1.3.6.1.4.1.32473"));
         assert!(cfg.parsed_pki_base_oid.is_some());
         let cache = cfg.cache.as_ref().expect("global [cache] must be present");
@@ -2977,4 +2979,39 @@ enabled = []
                 expected
             );
         }
+    }
+
+    #[test]
+    fn test_log_stdout_default_and_explicit_modes() {
+        let default_cfg: Config = toml::from_str("").expect("empty Config must parse");
+        assert_eq!(default_cfg.log_stdout, None);
+        assert!(default_cfg.log_stdout_enabled());
+
+        let explicit_true: Config =
+            toml::from_str("log_stdout = true").expect("log_stdout = true must parse");
+        assert_eq!(explicit_true.log_stdout, Some(true));
+        assert!(explicit_true.log_stdout_enabled());
+
+        let file_only: Config = toml::from_str(
+            r#"
+            log_dir = "logs"
+            log_stdout = false
+            "#,
+        )
+        .expect("file-only config must parse");
+        assert_eq!(file_only.log_dir.as_deref(), Some("logs"));
+        assert_eq!(file_only.log_stdout, Some(false));
+        assert!(!file_only.log_stdout_enabled());
+
+        // Silent / OTLP-only (log_stdout = false without log_dir) must be accepted.
+        let silent_or_otlp: Config = toml::from_str(
+            r#"
+            log_stdout = false
+            enable_opentelemetry = true
+            "#,
+        )
+        .expect("OTLP-only config without log_dir must parse");
+        assert_eq!(silent_or_otlp.log_dir, None);
+        assert_eq!(silent_or_otlp.log_stdout, Some(false));
+        assert!(!silent_or_otlp.log_stdout_enabled());
     }

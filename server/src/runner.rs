@@ -2170,6 +2170,22 @@ async fn apply_config_reload(
 
     // 3. APPLY PASS: Atomic config swap and diff/manage listeners.
     info!("Dry-run passed. Applying new configuration...");
+    if let Some(prev_config) = Config::try_global() {
+        if prev_config.log_stdout_enabled() != new_config.log_stdout_enabled() {
+            warn!(
+                previous = prev_config.log_stdout_enabled(),
+                requested = new_config.log_stdout_enabled(),
+                "Global 'log_stdout' changed on SIGHUP; process restart is required for tracing subscriber changes to take effect."
+            );
+        }
+        if prev_config.log_dir != new_config.log_dir {
+            warn!(
+                previous = ?prev_config.log_dir,
+                requested = ?new_config.log_dir,
+                "Global 'log_dir' changed on SIGHUP; process restart is required for file logging changes to take effect."
+            );
+        }
+    }
     Config::update_global(new_config.clone());
     #[cfg(feature = "cache-l2-dragonfly")]
     crate::reconcile_global_l2_cache(new_config.cache.as_ref()).await;
@@ -2590,6 +2606,7 @@ pub fn setup_tracing(
     };
 
     let log_dir = config.log_dir.as_deref();
+    let log_stdout = config.log_stdout_enabled();
     let enable_otlp = config.enable_opentelemetry.unwrap_or(false);
     let jaeger_endpoint = config
         .jaeger_endpoint
@@ -2599,14 +2616,15 @@ pub fn setup_tracing(
     let otel_sample_ratio = config.otel_sample_ratio.unwrap_or(1.0);
 
     let default_directive = default_env_filter_directive(config);
-    let console_filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(default_directive))
-        .and(PerServerLogFilter);
-    let telemetry_filter = EnvFilter::new(otel_log_level);
-
-    let stdout_layer = fmt::layer().with_ansi(true).with_filter(console_filter);
+    let stdout_layer = log_stdout.then(|| {
+        let console_filter = EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| EnvFilter::new(default_directive))
+            .and(PerServerLogFilter);
+        fmt::layer().with_ansi(true).with_filter(console_filter)
+    });
 
     let (telemetry_layer, tracer_provider) = if enable_otlp {
+        let telemetry_filter = EnvFilter::new(otel_log_level);
         let sampler = if (otel_sample_ratio - 1.0).abs() < f64::EPSILON {
             opentelemetry_sdk::trace::Sampler::AlwaysOn
         } else {
@@ -2643,7 +2661,7 @@ pub fn setup_tracing(
         (None, None)
     };
 
-    if let Some(dir) = log_dir {
+    let (file_layer, guard) = if let Some(dir) = log_dir {
         let file_appender = RollingFileAppender::builder()
             .rotation(tracing_appender::rolling::Rotation::DAILY)
             .filename_prefix("praeco")
@@ -2660,20 +2678,27 @@ pub fn setup_tracing(
             .with_ansi(false)
             .with_writer(non_blocking_appender)
             .with_filter(file_filter);
-
-        let subscriber = Registry::default()
-            .with(telemetry_layer)
-            .with(stdout_layer)
-            .with(file_layer);
-
-        tracing::subscriber::set_global_default(subscriber)?;
-
-        Ok((Some(guard), tracer_provider))
+        (Some(file_layer), Some(guard))
     } else {
-        let subscriber = Registry::default().with(telemetry_layer).with(stdout_layer);
-        tracing::subscriber::set_global_default(subscriber)?;
-        Ok((None, tracer_provider))
+        (None, None)
+    };
+
+    // When every sink is disabled (`log_stdout = false`, no `log_dir`, no OTLP),
+    // install `NoSubscriber` rather than an unfiltered empty `Registry` so all
+    // callsites cache `Interest::never()` with zero span-slab allocations.
+    if telemetry_layer.is_none() && stdout_layer.is_none() && file_layer.is_none() {
+        tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::default())?;
+        return Ok((None, None));
     }
+
+    let subscriber = Registry::default()
+        .with(telemetry_layer)
+        .with(stdout_layer)
+        .with(file_layer);
+
+    tracing::subscriber::set_global_default(subscriber)?;
+
+    Ok((guard, tracer_provider))
 }
 
 /// Resolves the Praeco configuration file path from process CLI arguments,
@@ -3699,5 +3724,83 @@ mod tests {
         assert!(!out.contains("top-level tls info suppressed"), "out: {out}");
         assert!(out.contains("top-level tls warn allowed"), "out: {out}");
         assert!(out.contains("inherited info should appear"), "out: {out}");
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn test_log_stdout_disabled_supports_file_only_and_silent_nosubscriber() {
+        use std::io;
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::{EnvFilter, Layer as _, Registry, fmt, layer::SubscriberExt as _};
+
+        #[derive(Clone, Default)]
+        struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+        impl SharedWriter {
+            fn into_string(self) -> String {
+                String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+            }
+        }
+        impl io::Write for SharedWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> fmt::MakeWriter<'a> for SharedWriter {
+            type Writer = SharedWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        // 1. File-only mode (`log_stdout = false`, `log_dir = Some(...)`):
+        let stdout_buf = SharedWriter::default();
+        let file_buf = SharedWriter::default();
+        let log_stdout = false;
+
+        let stdout_layer = log_stdout.then(|| {
+            fmt::layer()
+                .with_ansi(true)
+                .with_writer(stdout_buf.clone())
+                .with_filter(EnvFilter::new("info"))
+        });
+        let file_layer = Some(
+            fmt::layer()
+                .fmt_fields(super::FileFormatFields::default())
+                .with_ansi(false)
+                .with_writer(file_buf.clone())
+                .with_filter(EnvFilter::new("info")),
+        );
+
+        let subscriber = Registry::default().with(stdout_layer).with(file_layer);
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("request", server = "file_only_srv");
+            let _enter = span.enter();
+            tracing::info!("file-only event");
+        });
+
+        assert!(
+            stdout_buf.into_string().is_empty(),
+            "stdout must stay empty when log_stdout = false"
+        );
+        let file_out = file_buf.into_string();
+        assert!(file_out.contains("file-only event"), "file: {file_out}");
+        assert!(
+            !file_out.contains('\x1b'),
+            "file log must not contain ANSI escapes: {file_out}"
+        );
+
+        // 2. Completely silent mode (`log_stdout = false`, `log_dir = None`, OTLP off):
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            let span = tracing::info_span!("silent_span");
+            assert!(
+                span.is_disabled(),
+                "NoSubscriber must disable spans with zero slab allocations"
+            );
+            assert!(!tracing::enabled!(tracing::Level::ERROR));
+        });
     }
 }

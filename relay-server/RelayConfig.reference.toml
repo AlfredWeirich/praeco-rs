@@ -47,6 +47,11 @@ otel_sample_ratio = 0.25
 # Optional directory for daily rolling log files (`relay.YYYY-MM-DD.log`).
 log_dir = "logs"
 
+# Emit ANSI-formatted logs to standard output (stdout). Defaults to `true`.
+# Set to `false` for file-only (`log_dir`), OTLP-only (`enable_opentelemetry = true`),
+# or completely silent zero-overhead operation (uses `NoSubscriber`).
+log_stdout = true
+
 # =============================================================================
 # Rate Limiting, Timeouts & DoS Hardening
 # =============================================================================

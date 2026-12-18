@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 HTTP/2 & HTTP/3 reverse-proxy interoperability fixes and `SecurityHeaders` upstream preservation for full web applications (e.g. Nextcloud, PHP/Apache `http/1.1` backends) behind `RouterService`.
 
 ### Added
+* **Configurable Global `log_stdout` Toggle (`src/configuration/mod.rs`, `src/runner.rs`, `examples/aggregate_fanout`, `Config.md`, `Config.reference.toml`):**
+  * Added optional global `Config.log_stdout: Option<bool>` (default `true`, helper `Config::log_stdout_enabled()`) so file-only (`log_dir` + `log_stdout = false`), OTLP-only (`enable_opentelemetry = true` + `log_stdout = false`), and completely silent deployments can disable ANSI terminal formatting and stdout I/O completely.
+  * Attached `stdout_layer` and `file_layer` conditionally as `Option<Layer>` in `setup_tracing`, and installed `tracing::subscriber::NoSubscriber` when all three sinks (`stdout`, `log_dir`, OTLP) are disabled so callsites cache `Interest::never()` with zero span-slab allocations while `ServerMetrics` and `TraceIdLayer` continue working unconditionally.
+  * Logged an explicit `warn!` during `SIGHUP` hot-reloads if startup-only global `log_stdout` or `log_dir` values change.
 * **Per-Server & Global `log_level` Configuration (`src/configuration/mod.rs`, `src/middleware/logger.rs`, `src/stack.rs`, `src/runner.rs`, `Config.md`, `conf.d/01_example_gateway.toml`):**
   * Added `LogLevel` (`trace`, `debug`, `info`, `warn`, `error`, `off`, case-insensitive with `"warning"` alias), optional root `Config.log_level`, optional per-server `[[Server]].log_level`, and optional `[Server.Layers.Logger].level` (`alias = "log_level"`).
   * When `log_level` is omitted on a server (or in `[Server.Layers.Logger]`), it inherits the root `log_level` or falls back unchanged to the global `RUST_LOG` / `"info"` filter; configuring `[Server.Layers.Logger]` without `"Logger"` in `enabled` fails closed during config validation.

@@ -18,7 +18,7 @@ Every parameter includes:
 2. [Global System Settings](#global-system-settings)
    - [Includes (`includes`)](#includes-includes)
    - [Tokio Worker Threads (`tokio_threads`)](#tokio-worker-threads-tokio_threads)
-   - [Log Directory & Stdout Interaction (`log_dir`)](#log-directory--stdout-interaction-log_dir)
+   - [Log Directory & Stdout Toggle (`log_dir`, `log_stdout`)](#log-directory--stdout-toggle-log_dir-log_stdout)
    - [Global Log Level (`log_level`)](#global-log-level-log_level)
    - [PKI Base Object Identifier (`pki_base_oid`)](#pki-base-object-identifier-pki_base_oid)
    - [Process-Wide Response Cache (`[cache]`)](#process-wide-response-cache-cache)
@@ -117,7 +117,9 @@ Global settings are defined at the root of `Config.toml` (outside any `[[Server]
 | :--- | :--- | :--- | :--- | :--- |
 | [`includes`](#includes-includes) | Array of Strings | Optional | `[]` (None) | Glob patterns to external modular configuration files. |
 | [`tokio_threads`](#tokio-worker-threads-tokio_threads) | Integer | Optional | Available CPU Cores * 2 | Number of async worker OS threads for the Tokio runtime. |
-| [`log_dir`](#log-directory--stdout-interaction-log_dir) | String | Optional | `None` (Stdout only) | Directory for asynchronous, non-blocking rolling log files. |
+| [`log_dir`](#log-directory--stdout-toggle-log_dir-log_stdout) | String | Optional | `None` (No file logs) | Directory for asynchronous, non-blocking rolling log files. |
+| [`log_stdout`](#log-directory--stdout-toggle-log_dir-log_stdout) | Boolean | Optional | `true` | Emit ANSI-formatted logs to stdout (`false` disables stdout layer completely for file-only, OTLP-only, or silent mode). |
+| [`log_level`](#global-log-level-log_level) | String | Optional | `None` (`RUST_LOG` / `"info"`) | Global minimum log level fallback inherited by servers without a custom `log_level`. |
 | [`pki_base_oid`](#pki-base-object-identifier-pki_base_oid) | String | Optional | `None` | Base Private Enterprise Number (PEN) OID for role mapping. |
 | [`[cache]`](#process-wide-response-cache-cache) | Table | Optional | Defaults (`256 MiB`, `60s`) | Process-wide L1 W-TinyLFU HTTP response cache shared across all servers, with optional `[cache.l2]` distributed tier. |
 | [`[cache.l2]`](#optional-distributed-l2-cache-cachel2) | Table | Optional | `None` (Disabled) | Optional distributed Dragonfly/Redis L2 cache tier behind L1 with Pub/Sub invalidation (requires `--features cache-l2-dragonfly`). |
@@ -167,19 +169,25 @@ tokio_threads = 16
 
 ---
 
-### Log Directory & Stdout Interaction (`log_dir`)
+### Log Directory & Stdout Toggle (`log_dir`, `log_stdout`)
 
-- **Data Type:** String (Filesystem directory path)
-- **Requirement:** Optional
-- **Default Value:** `None` (Stdout-only logging)
+- **`log_dir`:**
+  - **Data Type:** String (Filesystem directory path)
+  - **Requirement:** Optional
+  - **Default Value:** `None` (No file logging)
+- **`log_stdout`:**
+  - **Data Type:** Boolean (`true` / `false`)
+  - **Requirement:** Optional
+  - **Default Value:** `true` (ANSI stdout logging enabled)
 
 #### Detailed Mechanics & System Impact:
-- **Does stdout still receive logs when `log_dir` is set?**
-  **YES, DEFINITELY.** Setting `log_dir` does **not** disable terminal logging. Praeco uses a composite subscriber architecture (`tracing_subscriber::Registry`):
-  1. **Standard Output Layer (`stdout_layer`):** Always active. Outputs colored, human-readable log lines with ANSI formatting (`with_ansi(true)`).
-  2. **File Logging Layer (`file_layer`):** Dynamically attached only when `log_dir` is configured.
-  3. **Telemetry Layer (`telemetry_layer`):** Active when `enable_opentelemetry = true`.
-  All active layers receive every log event simultaneously.
+- **How `log_dir`, `log_stdout`, and `enable_opentelemetry` combine:**
+  Praeco uses a composite subscriber architecture (`tracing_subscriber::Registry`) where each output sink is attached conditionally as an `Option<Layer>`:
+  1. **Standard Output Layer (`stdout_layer`):** Attached when `log_stdout = true` (default). Outputs colored, human-readable log lines with ANSI formatting (`with_ansi(true)`). When `log_stdout = false`, this layer and its `EnvFilter` are omitted completely (zero ANSI formatting and zero stdout I/O).
+  2. **File Logging Layer (`file_layer`):** Attached only when `log_dir` is configured (`with_ansi(false)`, isolated `FileFormatFields`).
+  3. **Telemetry Layer (`telemetry_layer`):** Attached when `enable_opentelemetry = true` (filtered independently via `otel_log_level`).
+  4. **Completely Silent Mode (`log_stdout = false`, no `log_dir`, `enable_opentelemetry = false`):** Instead of attaching an empty unfiltered `Registry`, Praeco installs `tracing::subscriber::NoSubscriber`, caching `Interest::never()` globally across all callsites (0 ns, zero span-slab allocations) while lock-free `ServerMetrics` (Admin `/status`, Prometheus `/metrics`) and `TraceIdLayer` header propagation continue working unconditionally.
+  - **Startup-Only (`SIGHUP` Note):** Because Rust's global tracing subscriber is initialized once per process, changing `log_stdout` or `log_dir` on `SIGHUP` logs a warning and requires a process restart to take effect.
 
 - **Non-Blocking Asynchronous Disk I/O:**
   File logging wraps `tracing_appender::rolling::RollingFileAppender` inside `tracing_appender::non_blocking`. Log records are dispatched to an internal memory buffer and written to disk by a dedicated background worker thread (`WorkerGuard`). **Disk latency or disk I/O stalls never block the async Tokio worker threads.**
@@ -206,9 +214,9 @@ RUST_LOG="warn,praeco::tls=info" praeco-rs
 > Muting `praeco::tls` logs (e.g. `praeco::tls=warn`) activates the zero-cost `tracing::enabled!` fast path on the handshake hot path, while the lock-free `ServerMetrics` PQC/classical/resumed handshake counters in Admin `/status` and Prometheus `/metrics` continue counting unconditionally.
 
 ```toml
-# Enable rolling daily logs in the /var/log/praeco directory
-# Logs will appear BOTH on stdout (with ANSI color) AND in /var/log/praeco/praeco.YYYY-MM-DD.log
+# Enable rolling daily logs in /var/log/praeco and disable ANSI terminal output (file-only daemon)
 log_dir = "/var/log/praeco"
+log_stdout = false
 ```
 
 ---
@@ -1496,7 +1504,8 @@ The Praeco Relay Server operates as a standalone public TCP/SNI edge router.
 | `jaeger_endpoint` | String | Optional | `"http://localhost:4317"` | OTLP gRPC endpoint for Relay traces. |
 | `otel_log_level` | String | Optional | `"info"` | Log level filter for exported Relay telemetry spans. |
 | `otel_sample_ratio` | Float (`f64`) | Optional | `1.0` | Sampling ratio for Relay traces (`0.0` to `1.0`). |
-| `log_dir` | String | Optional | `None` (Stdout only) | Directory path for asynchronous, non-blocking daily rolling log files (`relay.YYYY-MM-DD.log`). |
+| `log_dir` | String | Optional | `None` (No file logs) | Directory path for asynchronous, non-blocking daily rolling log files (`relay.YYYY-MM-DD.log`). |
+| `log_stdout` | Boolean | Optional | `true` | Emit ANSI-formatted logs to stdout. Set to `false` for file-only (`log_dir`), OTLP-only (`enable_opentelemetry = true`), or completely silent operation (`NoSubscriber`). |
 | `rate_limit_connections_per_sec` | Integer | Optional | `50` | Maximum new TCP connections permitted per second per client IP / IPv6 `/64` subnet on the data plane (bounded to 100,000 active buckets, falling back to a shared O(1) overflow bucket on saturation). |
 | `rate_limit_burst` | Integer | Optional | `100` | Maximum burst of new TCP connections permitted per client IP / IPv6 `/64` subnet. |
 | `data_plane_idle_timeout_secs` | Integer | Optional | `1800` (30 mins) | Inactivity timeout in seconds for established data-plane connections (`0` disables). |

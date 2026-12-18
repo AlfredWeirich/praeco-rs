@@ -19,8 +19,13 @@
 tokio_threads = 8
 
 # Directory for asynchronous daily-rolling log files (`praeco.YYYY-MM-DD.log`).
-# Omit to log strictly to stdout.
+# Omit to disable file logging.
 log_dir = "logs"
+
+# Emit ANSI-formatted logs to standard output (stdout). Defaults to `true`.
+# Set to `false` for file-only (`log_dir`), OTLP-only (`enable_opentelemetry = true`),
+# or completely silent zero-overhead operation (uses `NoSubscriber`).
+log_stdout = true
 
 # Global minimum log level fallback ("trace" | "debug" | "info" | "warn" | "error" | "off").
 # Individual [[Server]] or [Server.Layers.Logger] blocks may override this.

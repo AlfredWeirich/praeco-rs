@@ -96,6 +96,7 @@ With a local Dragonfly container (`./start_dragonfly.sh start && DURATION=3s ./b
 
 ## 5. Newly Added *(Recent Highlights)*
 
+* **Unreleased (`main`)**: Global `log_stdout` toggle (default `true`; supports file-only, OTLP-only, and zero-overhead `NoSubscriber` silent mode in `praeco-rs` & `praeco-relay-server`), global & per-server `log_level`, `SecurityHeaders.preserve_upstream`, and HTTP/2+HTTP/3 upstream interoperability hardening.
 * **`v0.9.0-rc.2`**: TLS & Post-Quantum Cryptography (PQC) handshake observability (`praeco::tls` tracing target + `/status` and Prometheus `/metrics` PQC/classical/resumed counters).
 * **`v0.9.0-rc.1`**: Hybrid app hosting via `ServiceRegistry` (`service = "Web"` / `backend_type = "web"` with `WebRouter<S>`) and declarative local `Router` backends (`static_files`, `redirect`, `mock`). See [ReadmeWeb.md](ReadmeWeb.md) and [`examples/hybrid_web_portal`](examples/hybrid_web_portal).
 * **`v0.8.3`**: Optional distributed Dragonfly/Redis L2 cache (`--features cache-l2-dragonfly`, see [Config.md](Config.md#optional-distributed-l2-cache-cachel2)), `421 Misdirected Request` SNI/authority protection, and mandatory `?aud` on IdP token issuance.
@@ -113,10 +114,7 @@ To elevate `praeco-rs` even further, the following points remain on the roadmap:
 ### 6.1 Per-Client Audience Restriction via Claims Webhook (IdP)
 Today any valid client certificate may request any audience listed in `[Server.IdpParams].allowed_audiences`. Planned solution: extend the Claims Webhook (`claims_webhook_url`) so that, besides `oids`, it returns the audiences the authenticated subject (`sub`) is allowed to obtain, e.g. request `{"sub": "...", "cert_oids": [...], "requested_aud": "admin-dashboard"}` → response `{"oids": ["1"], "allowed_audiences": ["admin-dashboard"]}`. The IdP would then intersect the result with the global `allowed_audiences` and reject non-permitted requests with `403 Forbidden` (fail-closed on webhook errors, consistent with `on_webhook_failure`). Alternative without a webhook: a static SAN/CN → audiences mapping in `IdpParams`.
 
-### 6.2 Configurable Stdout Logging Toggle (`log_stdout`)
-Currently, `stdout_layer` is always attached to the `tracing_subscriber::Registry` even when `log_dir` is configured (in both `praeco-rs` and `praeco-relay-server`). Planned enhancement: add an optional global `log_stdout = true` setting so file-only deployments can disable ANSI terminal formatting and stdout I/O completely when `log_dir` is set.
-
-### 6.3 Post-Quantum Cryptography (PQC) Roadmap
+### 6.2 Post-Quantum Cryptography (PQC) Roadmap
 Hybrid post-quantum key exchange (**`X25519MLKEM768`**) is already active by default across `praeco-rs`, `praeco-client`, and `praeco-relay-server` via `rustls` (`aws-lc-rs`, `prefer-post-quantum`), protecting against *Harvest Now, Decrypt Later* while remaining interoperable with modern browsers, `curl`/OpenSSL, and gRPC clients. Negotiated TLS parameters are logged under the dedicated tracing target `praeco::tls` and aggregated per server in `ServerMetrics` / Admin `/status` & `/metrics`. Remaining roadmap items:
 - **Internal Control-Plane `ML-DSA` Certificates (`praeco-rs` ↔ `praeco-relay-server`):** Because both endpoints on the internal mTLS tunnel (`relay_ca`, port `7001`) are fully controlled by `rustls` + `aws-lc-rs` (which already support PKCS#8 `ML-DSA-44`/`65`/`87` keys and `rustls-webpki` verification), this link is the planned first target for pure PQC X.509 certificates (`ML-DSA-65`/`87`), while public-facing server certificates remain classical (ECDSA/RSA) until public CA and browser support matures.
 - **QUIC / HTTP/3 (`quinn`) Handshake Observability:** Expose the negotiated `kx_group` and `cipher_suite` in QUIC/HTTP/3 `praeco::tls` logs and `ServerMetrics` once upstream `quinn` adds them to its public `HandshakeData` struct (avoiding private `__`-prefixed crate features or custom `quinn::crypto::Session` forks).
@@ -392,6 +390,7 @@ cargo run -p praeco-client --bin client -- -s https -v h3 \
 | **[Config.reference.toml](Config.reference.toml)** | Annotated reference `Config.toml` covering all available keys. |
 | **[ReadmeWeb.md](ReadmeWeb.md)** | Step-by-step guide for hybrid app hosting (`ServiceRegistry`, `WebRouter<S>`, `State<S>` / `FromRef<T>`, local backends). |
 | **[idp.md](idp.md)** | Built-in Identity Provider (mTLS-to-JWT, QR/DeviceAuth, JWKS, Claims Webhook, JTI revocation). |
+| **[Logging.md](Logging.md)** | Logging & tracing guide (`log_stdout`, `log_dir`, `log_level`, `RUST_LOG`, `praeco::tls`, OTLP, `SIGHUP` behavior, and recipes). |
 | **[opentelemetrie.md](opentelemetrie.md)** | Deep-dive into OpenTelemetry (OTLP), Jaeger tracing, and `traceparent` propagation. |
 | **[certs.md](certs.md)** | PKI, mTLS trust zones, isolated Root CAs, and CRL architecture *(German)*. |
 | **[relay-server/README.md](relay-server/README.md)** | Standalone Layer-4 SNI Relay Server (`yamux` + `PROXY v2`) setup and configuration. |

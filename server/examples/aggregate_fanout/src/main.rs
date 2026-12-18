@@ -845,14 +845,20 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     };
 
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,praeco_rs=info,aggregate_fanout=info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
-
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    info!(config_path = %args.config_path, "Lade Praeco-Konfiguration");
     let config = Config::init(&args.config_path)?;
+    if config.log_stdout_enabled() {
+        let filter = EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| EnvFilter::new("info,praeco_rs=info,aggregate_fanout=info"));
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    } else {
+        let _ = tracing::subscriber::set_global_default(
+            tracing::subscriber::NoSubscriber::default(),
+        );
+    }
+
+    info!(config_path = %args.config_path, "Lade Praeco-Konfiguration");
     let cancel = CancellationToken::new();
 
     let (endpoints, gateway_handle) = start_stack_and_wait(config, cancel.clone()).await?;

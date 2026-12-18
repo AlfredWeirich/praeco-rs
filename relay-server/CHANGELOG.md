@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+* **Configurable `log_stdout` Toggle (`src/config.rs`, `src/main.rs`, `RelayConfig.reference.toml`):**
+  * Added optional `RelayConfig.log_stdout: Option<bool>` (default `true`, helper `RelayConfig::log_stdout_enabled()`) to disable ANSI stdout logging in file-only (`log_dir`), OTLP-only (`enable_opentelemetry = true`), or completely silent deployments.
+  * Installed `tracing::subscriber::NoSubscriber` when all three sinks (`stdout`, `log_dir`, OTLP) are disabled so callsites cache `Interest::never()` with zero span-slab allocations.
+
+### Changed
+* Migrated `rustls` `ServerConfig` and `WebPkiClientVerifier` builders to `builder_with_provider()` for `rustls 0.23.49+` compatibility without deprecation warnings.
+
 ---
 
 ## [0.5.0] - 2026-12-07
