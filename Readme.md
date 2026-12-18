@@ -94,7 +94,9 @@ With a local Dragonfly container (`./start_dragonfly.sh start && DURATION=3s ./b
 
 ### 4.3 Pure Echo Baseline (No Logging, No Optional Layers — HTTP/1.1, HTTP/2 & HTTP/3 mTLS)
 
-Measured on Apple M4 Max (16 cores, macOS `arm64`, `--release`) against [`bench/echo/config_echo.toml`](bench/echo/config_echo.toml) (`service = "Echo"`, `[Server.Layers] enabled = []`, `log_stdout = false`, `enable_opentelemetry = false` → `NoSubscriber` silent mode with **0 bytes** stdout/stderr output), plus an ephemeral ECDSA P-256 `ClientCert` mTLS listener on port `18443`:
+Measured in `--release` mode against [`bench/echo/config_echo.toml`](bench/echo/config_echo.toml) (`service = "Echo"`, `[Server.Layers] enabled = []`, `log_stdout = false`, `enable_opentelemetry = false` → `NoSubscriber` silent mode with **0 bytes** stdout/stderr output), plus an ephemeral ECDSA P-256 `ClientCert` mTLS listener on port `18443`, using `H2_TOOL=oha DURATION=5s CONNECTIONS=64 H2_MAX_STREAMS=128 ./bench/echo/run_bench.sh --all`:
+
+**macOS — Apple M4 Max (16 cores, `arm64`):**
 
 | Protocol | Scenario | Throughput | Avg Latency | p50 Latency | p99 Latency | Non-2xx |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -107,7 +109,20 @@ Measured on Apple M4 Max (16 cores, macOS `arm64`, `--release`) against [`bench/
 | HTTP/3 `QUIC mTLS` (`praeco-client`) | **`GET /` (zero-copy)** | **212,356.0 req/s** | 4.82 ms | 4.68 ms | 7.05 ms | 0 |
 | HTTP/3 `QUIC mTLS` (`praeco-client`) | **`POST /` (body echo)** | **226,867.0 req/s** | 4.51 ms | 4.39 ms | 6.55 ms | 0 |
 
-*(Notes: Non-pipelined HTTP/1.1 saturates macOS loopback syscalls at ~180k req/s. Multiplexed HTTP/2 batches HPACK-compressed frames across `64 × 128 = 8,192` in-flight streams—matching Praeco's `max_concurrent_streams(128)` cap—pushing plaintext `h2c` past **1.12M req/s** (`8,192 / 1,125,820 ≈ 7.28 ms` avg per Little's Law) and full TLS 1.3 + `ClientCert` **mTLS** to **888k req/s**. HTTP/3 QUIC mTLS reaches **212k–227k req/s** across `16 × 64 = 1,024` streams on macOS loopback where Darwin lacks kernel UDP GSO/GRO; on Linux ≥ 5.0, `quinn-udp` automatically enables `UDP_SEGMENT`/`UDP_GRO` batching.)*
+**Linux — AMD Ryzen 9 5950X (16 cores / 32 threads, Ubuntu 22.04.5 LTS `x86_64`, Linux 6.8):**
+
+| Protocol | Scenario | Throughput | Avg Latency | p50 Latency | p99 Latency | Non-2xx |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| HTTP/1.1 (`wrk`) | **`GET /` (zero-copy)** | **410,169.3 req/s** | 98.85 µs | 84.00 µs | 216.00 µs | 0 |
+| HTTP/1.1 (`wrk`) | **`POST /` (JSON echo)** | **385,969.7 req/s** | 99.93 µs | 86.00 µs | 200.00 µs | 0 |
+| HTTP/2 `h2c` (`oha`) | **`GET /` (zero-copy)** | **932,060.1 req/s** | 8.75 ms | 8.02 ms | 21.23 ms | 0 |
+| HTTP/2 `h2c` (`oha`) | **`POST /` (body echo)** | **619,520.0 req/s** | 13.18 ms | 12.05 ms | 31.30 ms | 0 |
+| HTTP/2 `mTLS` (`praeco-client`) | **`GET /` (zero-copy)** | **774,650.0 req/s** | 10.55 ms | 9.58 ms | 26.98 ms | 0 |
+| HTTP/2 `mTLS` (`praeco-client`) | **`POST /` (body echo)** | **457,871.0 req/s** | 17.83 ms | 16.66 ms | 42.73 ms | 0 |
+| HTTP/3 `QUIC mTLS` (`praeco-client`) | **`GET /` (zero-copy)** | **502,652.0 req/s** | 2.03 ms | 2.01 ms | 3.54 ms | 0 |
+| HTTP/3 `QUIC mTLS` (`praeco-client`) | **`POST /` (body echo)** | **487,524.0 req/s** | 2.10 ms | 2.06 ms | 3.74 ms | 0 |
+
+*(Notes: Non-pipelined HTTP/1.1 saturates macOS loopback syscalls at ~180k req/s, whereas Linux loopback reaches **410k req/s** at **< 100 µs** average latency. Multiplexed HTTP/2 batches HPACK-compressed frames across `64 × 128 = 8,192` in-flight streams—matching Praeco's `max_concurrent_streams(128)` cap—pushing plaintext `h2c` to **1.12M req/s** on M4 Max (**932k req/s** on Linux) and full TLS 1.3 + `ClientCert` **mTLS** to **888k req/s** on M4 Max (**775k req/s** on Linux, with significantly tighter p99 tail latency of **27 ms**). For HTTP/3 QUIC mTLS across `16 × 64 = 1,024` streams, Darwin lacks kernel UDP GSO/GRO (~212k–227k req/s on macOS), while Linux 6.8 enables `quinn-udp` `UDP_SEGMENT`/`UDP_GRO` batching automatically—more than doubling throughput to **503k req/s** (`GET`) and **488k req/s** (`POST`) at **~2.0 ms** avg latency.)*
 
 **Reproduce locally:**
 ```bash
