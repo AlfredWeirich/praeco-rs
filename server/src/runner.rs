@@ -27,7 +27,7 @@ use tracing::{error, info, trace, warn};
 use crate::{
     BoxedCloneService, ConnectionHandler, H3Body, SrvError,
     configuration::{
-        AuthenticationMethod, CachedDescriptorPool, Config, Protocol, RoleVec, RouteBackendType,
+        AuthenticationMethod, CachedDescriptorPool, Config, Protocol, RouteBackendType,
         ServerConfig, ServerMetrics, ServiceType, TunnelConfig, UserRole,
     },
     connection_tracker::{AcquireError, ConnectionTracker},
@@ -1611,25 +1611,32 @@ async fn run_udp_accept_loop(
     }
 }
 
-fn map_h3_oids_to_roles(
-    oids: &[String],
-    oid_mapping: &HashMap<String, UserRole>,
-) -> RoleVec<6> {
-    let mut roles: RoleVec<6> = oids
-        .iter()
-        .map(|oid| {
-            oid_mapping
-                .get(oid)
-                .cloned()
-                .unwrap_or_else(UserRole::guest)
-        })
-        .filter(|role| *role != UserRole::guest())
-        .collect();
+/// Maximum concurrent HTTP/3 request streams processed per QUIC connection.
+const MAX_CONCURRENT_H3_STREAMS: u32 = 128;
 
-    if roles.is_empty() {
-        roles.push(UserRole::guest());
+/// Shared per-connection state for multiplexed HTTP/3 request streams.
+///
+/// Bundling [`ConnectionHandler`] and the stream concurrency [`tokio::sync::Semaphore`] into a
+/// single [`Arc`] reduces per-request reference counting in [`handle_h3_connection`] from eight
+/// separate atomic increments to one.
+struct H3ConnState {
+    handler: ConnectionHandler,
+    semaphore: tokio::sync::Semaphore,
+}
+
+/// Panic-safe RAII permit guard for an active HTTP/3 stream task.
+///
+/// Returns one permit to [`H3ConnState::semaphore`] on drop (even during stack unwinding),
+/// allowing [`handle_h3_connection`] to drain all in-flight streams on shutdown without a
+/// [`JoinSet`] completion queue waking the accept loop on every finished request.
+struct H3StreamGuard {
+    state: Arc<H3ConnState>,
+}
+
+impl Drop for H3StreamGuard {
+    fn drop(&mut self) {
+        self.state.semaphore.add_permits(1);
     }
-    roles
 }
 
 /// Handles a single HTTP/3 (QUIC) connection and dispatches its request streams through [`ConnectionHandler`].
@@ -1685,21 +1692,28 @@ async fn handle_h3_connection(
         });
         extract_client_metadata_with_base(client_certs, pki_base_oid.as_deref())
     };
-    let oids = client_meta.oids;
-    let client_cert_pem: Option<Arc<str>> = client_meta.pem.map(Arc::from);
-    let encoded_pem_header = crate::precompute_encoded_pem_header(client_cert_pem.as_deref());
-    let client_cert_san: Option<Arc<str>> = client_meta.san.map(Arc::from);
 
-    let mut cached_oid_map = live_oid_mapping.load_full();
-    let mut shared_roles = Arc::new(map_h3_oids_to_roles(&oids, &cached_oid_map));
-    let shared_oids = Arc::new(oids);
+    let conn_state = Arc::new(H3ConnState {
+        handler: ConnectionHandler::with_dynamic_stack_and_oids(
+            dynamic_stack,
+            peer_addr,
+            client_meta.oids,
+            client_meta.pem,
+            client_meta.san,
+            live_oid_mapping,
+        )
+        .with_expected_sni(negotiated_sni),
+        semaphore: tokio::sync::Semaphore::new(MAX_CONCURRENT_H3_STREAMS as usize),
+    });
 
     let h3_conn = h3_quinn::Connection::new(connection);
     let mut h3_server: h3::server::Connection<h3_quinn::Connection, bytes::Bytes> =
         h3::server::Connection::new(h3_conn).await?;
 
-    let stream_semaphore = Arc::new(tokio::sync::Semaphore::new(128));
-    let mut stream_tasks: JoinSet<()> = JoinSet::new();
+    // Local abort-handle buffer swept lazily once per window so finished stream tasks never
+    // wake the accept loop, while stuck tasks are still aborted if `drain_timeout` expires.
+    let mut active_aborts: Vec<tokio::task::AbortHandle> =
+        Vec::with_capacity((MAX_CONCURRENT_H3_STREAMS as usize) * 2);
 
     loop {
         tokio::select! {
@@ -1710,35 +1724,30 @@ async fn handle_h3_connection(
                 }
                 break;
             }
-            Some(res) = stream_tasks.join_next(), if !stream_tasks.is_empty() => {
-                log_task_result(server_name, "H3 stream", res);
-            }
             accepted = h3_server.accept() => match accepted {
                 Ok(Some(resolver)) => {
-                    let permit = match stream_semaphore.clone().try_acquire_owned() {
-                        Ok(p) => p,
+                    match conn_state.semaphore.try_acquire() {
+                        Ok(permit) => permit.forget(),
                         Err(_) => {
-                            warn!("{}: Max concurrent H3 streams reached (128), shedding request", server_name);
+                            warn!(
+                                "{}: Max concurrent H3 streams reached ({}), shedding request",
+                                server_name, MAX_CONCURRENT_H3_STREAMS
+                            );
                             continue;
                         }
-                    };
-                    let current_oid_map = live_oid_mapping.load();
-                    if !Arc::ptr_eq(&current_oid_map, &cached_oid_map) {
-                        cached_oid_map = Arc::clone(&current_oid_map);
-                        shared_roles = Arc::new(map_h3_oids_to_roles(&shared_oids, &cached_oid_map));
                     }
 
-                    let dynamic_stack_for_req = dynamic_stack.clone();
-                    let roles_for_req = shared_roles.clone();
-                    let shared_oids_for_req = shared_oids.clone();
-                    let req_cert_pem = client_cert_pem.clone();
-                    let req_encoded_pem_hdr = encoded_pem_header.clone();
-                    let req_cert_san = client_cert_san.clone();
-                    let req_expected_sni = negotiated_sni.clone();
+                    if active_aborts.len() >= MAX_CONCURRENT_H3_STREAMS as usize {
+                        active_aborts.retain(|h| !h.is_finished());
+                    }
 
-                    stream_tasks.spawn(async move {
+                    let guard = H3StreamGuard {
+                        state: Arc::clone(&conn_state),
+                    };
+
+                    let jh = tokio::spawn(async move {
                         const H3_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
-                        let _permit = permit;
+                        let guard = guard;
                         match tokio::time::timeout(
                             H3_HEADER_READ_TIMEOUT,
                             resolver.resolve_request(),
@@ -1748,22 +1757,11 @@ async fn handle_h3_connection(
                             Ok(Ok((req, stream))) => {
                                 let (mut sender, receiver) = stream.split();
 
-                                let handler = ConnectionHandler::with_dynamic_stack_shared_arc(
-                                    dynamic_stack_for_req,
-                                    peer_addr,
-                                    roles_for_req,
-                                    req_cert_pem,
-                                    req_encoded_pem_hdr,
-                                    req_cert_san,
-                                    shared_oids_for_req,
-                                )
-                                .with_expected_sni(req_expected_sni);
-
                                 let (parts, _) = req.into_parts();
                                 let body = H3Body::new(receiver);
                                 let hyper_req = Request::from_parts(parts, body.boxed());
 
-                                match handler.handle(hyper_req).await {
+                                match guard.state.handler.handle_ref(hyper_req).await {
                                     Ok(res) => {
                                         let (res_parts, mut res_body) = res.into_parts();
                                         if let Err(e) = sender
@@ -1832,6 +1830,7 @@ async fn handle_h3_connection(
                             }
                         }
                     });
+                    active_aborts.push(jh.abort_handle());
                 }
                 Ok(None) | Err(_) => break,
             }
@@ -1840,7 +1839,26 @@ async fn handle_h3_connection(
 
     // Let in-flight request streams finish; `h3_server` stays alive until they are done
     // because dropping it closes the QUIC connection.
-    drain_tasks(&mut stream_tasks, server_name, "H3 stream", drain_timeout).await;
+    if tokio::time::timeout(
+        drain_timeout,
+        conn_state.semaphore.acquire_many(MAX_CONCURRENT_H3_STREAMS),
+    )
+    .await
+    .is_err()
+    {
+        active_aborts.retain(|h| !h.is_finished());
+        if !active_aborts.is_empty() {
+            warn!(
+                "{}: H3 stream did not finish within {:?}; aborting {} remaining task(s)",
+                server_name,
+                drain_timeout,
+                active_aborts.len()
+            );
+            for handle in &active_aborts {
+                handle.abort();
+            }
+        }
+    }
     drop(h3_server);
     Ok(())
 }
@@ -3803,5 +3821,101 @@ mod tests {
             );
             assert!(!tracing::enabled!(tracing::Level::ERROR));
         });
+    }
+
+    #[tokio::test]
+    async fn h3_conn_state_handle_ref_and_panic_safe_stream_guard_drain() {
+        use crate::BoxCloneSyncService;
+        use bytes::Bytes;
+
+        let echo_svc: BoxedCloneService =
+            BoxCloneSyncService::new(tower::service_fn(|req: Request<crate::SrvBody>| async move {
+                let roles = req
+                    .extensions()
+                    .get::<Arc<crate::configuration::RoleVec<6>>>()
+                    .map(|r| {
+                        r.iter()
+                            .map(|u| u.0.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default();
+                let body: crate::ServiceRespBody = http_body_util::Full::new(Bytes::from(roles))
+                    .map_err(SrvError::from)
+                    .boxed();
+                Ok(Response::new(body))
+            }));
+
+        let dynamic_stack = Arc::new(ArcSwap::from_pointee(echo_svc));
+        let mut initial_oids = HashMap::new();
+        initial_oids.insert("1.2.3.4".to_string(), UserRole("Viewer".into()));
+        let live_oids = Arc::new(ArcSwap::from_pointee(initial_oids));
+
+        let conn_state = Arc::new(super::H3ConnState {
+            handler: ConnectionHandler::with_dynamic_stack_and_oids(
+                dynamic_stack,
+                "127.0.0.1:4433".parse().unwrap(),
+                vec!["1.2.3.4".to_string()],
+                None,
+                Some("bench.local".to_string()),
+                Arc::clone(&live_oids),
+            )
+            .with_expected_sni(Some(Arc::from("bench.local"))),
+            semaphore: tokio::sync::Semaphore::new(super::MAX_CONCURRENT_H3_STREAMS as usize),
+        });
+
+        // 1. Normal stream request via shared `handle_ref` + `H3StreamGuard`
+        conn_state.semaphore.try_acquire().unwrap().forget();
+        let guard = super::H3StreamGuard {
+            state: Arc::clone(&conn_state),
+        };
+        let empty_body: crate::SrvBody = http_body_util::Empty::<Bytes>::new()
+            .map_err(|never| match never {})
+            .boxed();
+        let req = Request::builder()
+            .uri("https://bench.local/echo")
+            .body(empty_body)
+            .unwrap();
+        let resp = guard.state.handler.handle_ref(req).await.unwrap();
+        let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body_bytes[..], b"Viewer");
+        drop(guard);
+
+        // 2. SIGHUP reload of `live_oid_mapping` updates resolved role through shared `&self`
+        let mut updated_oids = HashMap::new();
+        updated_oids.insert("1.2.3.4".to_string(), UserRole("Admin".into()));
+        live_oids.store(Arc::new(updated_oids));
+
+        let empty_body2: crate::SrvBody = http_body_util::Empty::<Bytes>::new()
+            .map_err(|never| match never {})
+            .boxed();
+        let req2 = Request::builder()
+            .uri("https://bench.local/echo")
+            .body(empty_body2)
+            .unwrap();
+        let resp2 = conn_state.handler.handle_ref(req2).await.unwrap();
+        let body_bytes2 = resp2.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body_bytes2[..], b"Admin");
+
+        // 3. Even if a spawned stream task panics, `H3StreamGuard::drop` restores its permit
+        // so graceful drain (`acquire_many(MAX_CONCURRENT_H3_STREAMS)`) never deadlocks.
+        conn_state.semaphore.try_acquire().unwrap().forget();
+        let panic_guard = super::H3StreamGuard {
+            state: Arc::clone(&conn_state),
+        };
+        let jh = tokio::spawn(async move {
+            let _g = panic_guard;
+            panic!("simulated stream panic");
+        });
+        assert!(jh.await.unwrap_err().is_panic());
+
+        let drained = tokio::time::timeout(
+            Duration::from_secs(1),
+            conn_state
+                .semaphore
+                .acquire_many(super::MAX_CONCURRENT_H3_STREAMS),
+        )
+        .await;
+        assert!(drained.is_ok(), "all stream permits must be restored");
     }
 }

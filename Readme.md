@@ -92,25 +92,33 @@ Measured A/B comparison with identical minimal gateway configurations (without c
 
 With a local Dragonfly container (`./start_dragonfly.sh start && DURATION=3s ./bench/cache/run_bench.sh --build --l2`), restarting `praeco-rs` with a completely cold L1 RAM immediately served `HIT-L2` → `HIT` with **`0` backend DB queries**, achieving **188,973.5 req/s** (`156.96 µs` avg) on plain `GET`, **191,051.1 req/s** (`153.35 µs` avg) on `gzip`, and **188,070.5 req/s** (`158.02 µs` avg) on `POST /api/query` (vs. `~1,945 req/s` uncached and `~190k req/s` L1-only), preserving L1 hot-path speed while adding multi-node sharing and live Pub/Sub invalidation.
 
-### 4.3 Pure Echo Baseline (No Logging, No Optional Layers — HTTP/1.1 & HTTP/2 `h2c`)
+### 4.3 Pure Echo Baseline (No Logging, No Optional Layers — HTTP/1.1, HTTP/2 & HTTP/3 mTLS)
 
-Measured on Apple M4 Max (16 cores, macOS `arm64`, `--release`) against [`bench/echo/config_echo.toml`](bench/echo/config_echo.toml) (`service = "Echo"`, `[Server.Layers] enabled = []`, `log_stdout = false`, `enable_opentelemetry = false` → `NoSubscriber` silent mode with **0 bytes** stdout/stderr output):
+Measured on Apple M4 Max (16 cores, macOS `arm64`, `--release`) against [`bench/echo/config_echo.toml`](bench/echo/config_echo.toml) (`service = "Echo"`, `[Server.Layers] enabled = []`, `log_stdout = false`, `enable_opentelemetry = false` → `NoSubscriber` silent mode with **0 bytes** stdout/stderr output), plus an ephemeral ECDSA P-256 `ClientCert` mTLS listener on port `18443`:
 
 | Protocol | Scenario | Throughput | Avg Latency | p50 Latency | p99 Latency | Non-2xx |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| HTTP/1.1 (`wrk`) | **`GET /` (zero-copy)** | **179,066.5 req/s** | 313.32 µs | 315.00 µs | 385.00 µs | 0 |
-| HTTP/1.1 (`wrk`) | **`POST /` (JSON echo)** | **178,008.0 req/s** | 326.54 µs | 327.00 µs | 389.00 µs | 0 |
-| HTTP/2 `h2c` (`oha`) | **`GET /` (zero-copy)** | **1,124,377.2 req/s** | 7.25 ms | 5.79 ms | 23.36 ms | 0 |
-| HTTP/2 `h2c` (`oha`) | **`POST /` (body echo)** | **959,082.5 req/s** | 8.51 ms | 6.76 ms | 32.88 ms | 0 |
+| HTTP/1.1 (`wrk`) | **`GET /` (zero-copy)** | **178,510.8 req/s** | 318.94 µs | 321.00 µs | 385.00 µs | 0 |
+| HTTP/1.1 (`wrk`) | **`POST /` (JSON echo)** | **180,437.2 req/s** | 324.87 µs | 325.00 µs | 387.00 µs | 0 |
+| HTTP/2 `h2c` (`oha`) | **`GET /` (zero-copy)** | **1,125,819.5 req/s** | 7.25 ms | 5.64 ms | 26.64 ms | 0 |
+| HTTP/2 `h2c` (`oha`) | **`POST /` (body echo)** | **959,079.9 req/s** | 8.51 ms | 6.60 ms | 35.23 ms | 0 |
+| HTTP/2 `mTLS` (`praeco-client`) | **`GET /` (zero-copy)** | **887,828.0 req/s** | 9.21 ms | 4.57 ms | 87.92 ms | 0 |
+| HTTP/2 `mTLS` (`praeco-client`) | **`POST /` (body echo)** | **620,316.0 req/s** | 13.18 ms | 8.92 ms | 77.06 ms | 0 |
+| HTTP/3 `QUIC mTLS` (`praeco-client`) | **`GET /` (zero-copy)** | **212,356.0 req/s** | 4.82 ms | 4.68 ms | 7.05 ms | 0 |
+| HTTP/3 `QUIC mTLS` (`praeco-client`) | **`POST /` (body echo)** | **226,867.0 req/s** | 4.51 ms | 4.39 ms | 6.55 ms | 0 |
 
-*(Note: Non-pipelined HTTP/1.1 saturates the macOS loopback syscall rate at ~180k req/s, while multiplexed HTTP/2 `h2c` batches HPACK-compressed frames across `64 × 128 = 8,192` in-flight streams—matching Praeco's `max_concurrent_streams(128)` cap—pushing throughput past **1.12M req/s** with average latency matching Little's Law: `8,192 / 1,124,377 ≈ 7.29 ms`.)*
+*(Notes: Non-pipelined HTTP/1.1 saturates macOS loopback syscalls at ~180k req/s. Multiplexed HTTP/2 batches HPACK-compressed frames across `64 × 128 = 8,192` in-flight streams—matching Praeco's `max_concurrent_streams(128)` cap—pushing plaintext `h2c` past **1.12M req/s** (`8,192 / 1,125,820 ≈ 7.28 ms` avg per Little's Law) and full TLS 1.3 + `ClientCert` **mTLS** to **888k req/s**. HTTP/3 QUIC mTLS reaches **212k–227k req/s** across `16 × 64 = 1,024` streams on macOS loopback where Darwin lacks kernel UDP GSO/GRO; on Linux ≥ 5.0, `quinn-udp` automatically enables `UDP_SEGMENT`/`UDP_GRO` batching.)*
 
 **Reproduce locally:**
 ```bash
+# HTTP/1.1 (wrk) + HTTP/2 h2c (oha) + HTTP/2 mTLS & HTTP/3 QUIC mTLS (praeco-client)
+H2_TOOL=oha DURATION=5s CONNECTIONS=64 H2_MAX_STREAMS=128 ./bench/echo/run_bench.sh --all
+
+# Omit H2_TOOL to benchmark h2c, h2 mTLS, and h3 mTLS with the same rustls generator (praeco-client)
 DURATION=5s CONNECTIONS=64 H2_MAX_STREAMS=128 ./bench/echo/run_bench.sh --all
 ```
 
-**Effective `wrk` and `oha` commands executed:**
+**Effective `wrk`, `oha`, and `praeco-client` commands executed:**
 ```bash
 # HTTP/1.1 GET / (zero-copy Echo response)
 wrk -t 4 -c 64 -d 5s --latency http://127.0.0.1:18180/
@@ -118,12 +126,24 @@ wrk -t 4 -c 64 -d 5s --latency http://127.0.0.1:18180/
 # HTTP/1.1 POST / (JSON body echo)
 wrk -t 4 -c 64 -d 5s --latency -s bench/echo/wrk_post.lua http://127.0.0.1:18180/
 
-# HTTP/2 h2c GET / (64 connections × 128 multiplexed streams)
+# HTTP/2 h2c GET / & POST / (64 connections × 128 multiplexed streams)
 oha --http2 --no-tui -z 5s -c 64 -p 128 http://127.0.0.1:18180/
-
-# HTTP/2 h2c POST / (64 connections × 128 multiplexed streams)
 oha --http2 --no-tui -z 5s -c 64 -p 128 -m POST -H "Content-Type: application/json" \
   -d '{"ping":"praeco","mode":"echo"}' http://127.0.0.1:18180/
+
+# HTTP/2 mTLS GET / & POST / (TLS 1.3 + ClientCert, 64 connections × 128 streams)
+target/release/client -s mtls --ca "$CA" --cert "$CERT" --key "$KEY" \
+  -u 127.0.0.1:18443 -v h2 -p / -m GET --connections 64 --streams 128 -d 5s
+target/release/client -s mtls --ca "$CA" --cert "$CERT" --key "$KEY" \
+  -u 127.0.0.1:18443 -v h2 -p / -m POST --connections 64 --streams 128 -d 5s \
+  --body '{"ping":"praeco","mode":"echo"}' --content-type "application/json"
+
+# HTTP/3 QUIC mTLS GET / & POST / (TLS 1.3 + ClientCert, 16 connections × 64 streams)
+target/release/client -s mtls --ca "$CA" --cert "$CERT" --key "$KEY" \
+  -u 127.0.0.1:18443 -v h3 -p / -m GET --connections 16 --streams 64 -d 5s
+target/release/client -s mtls --ca "$CA" --cert "$CERT" --key "$KEY" \
+  -u 127.0.0.1:18443 -v h3 -p / -m POST --connections 16 --streams 64 -d 5s \
+  --body '{"ping":"praeco","mode":"echo"}' --content-type "application/json"
 ```
 
 ---

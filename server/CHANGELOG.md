@@ -32,6 +32,8 @@ HTTP/2 & HTTP/3 reverse-proxy interoperability fixes and `SecurityHeaders` upstr
   * Updated `prepare_proxy_headers` / `filter_cookie_header` to always coalesce multiple inbound HTTP/2 or HTTP/3 `cookie` header fields into a single `"; "`-delimited `Cookie` header whenever cookie forwarding is enabled—even when `strip_cookie_names` is empty or matches no cookies (retaining the zero-allocation fast path for single-header requests). Prevents HTTP/1.1 backends (e.g. Apache2 + PHP) from comma-folding separate `Cookie` lines and corrupting session/CSRF cookies.
 * **RFC 9110 §9.3.2 / RFC 9113 §8.1 Body-Less `HEAD` Responses (`src/lib.rs`):**
   * Added `strip_body_for_head` in `ConnectionHandler::handle` so all `HEAD` responses (including gateway-generated `4xx`/`5xx` and `421 Misdirected Request` responses) preserve `Content-Length` while returning an `Empty` body (`is_end_stream() == true`), preventing invalid HTTP/2 `DATA` frame protocol errors on `HEAD` streams.
+* **Low-Overhead HTTP/3 Stream Dispatch (`src/lib.rs`, `src/runner.rs`):**
+  * Added `ConnectionHandler::handle_ref(&self, ...)` (skipping `DynamicOidMapping` `ArcSwap` loads when client certificates carry no custom OIDs) and bundled `ConnectionHandler` + the 128-stream `Semaphore` into a single `Arc<H3ConnState>` with panic-safe `H3StreamGuard` and lazy `AbortHandle` sweeping in `handle_h3_connection`. Cuts per-stream reference-count operations from 8 `Arc::clone`s to 1 and removes `JoinSet` completion wakeups on the accept loop while preserving `GOAWAY` graceful draining and hard timeout aborts.
 
 ---
 

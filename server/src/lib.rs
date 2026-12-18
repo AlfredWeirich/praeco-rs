@@ -718,12 +718,28 @@ impl ConnectionHandler {
         client_cert_san: Option<String>,
         oid_mapping: Arc<arc_swap::ArcSwap<std::collections::HashMap<String, UserRole>>>,
     ) -> Self {
-        let cached_map = oid_mapping.load_full();
-        let final_roles = Arc::new(resolve_roles_from_oids(&oids, &cached_map));
-        let state = Arc::new(arc_swap::ArcSwap::from_pointee(DynamicOidState {
-            cached_map,
-            cached_roles: Arc::clone(&final_roles),
-        }));
+        let dynamic_oid_mapping = if oids.is_empty() {
+            None
+        } else {
+            let cached_map = oid_mapping.load_full();
+            let initial_roles = Arc::new(resolve_roles_from_oids(&oids, &cached_map));
+            let state = Arc::new(arc_swap::ArcSwap::from_pointee(DynamicOidState {
+                cached_map,
+                cached_roles: initial_roles,
+            }));
+            Some(DynamicOidMapping {
+                live: oid_mapping,
+                state,
+            })
+        };
+        let final_roles = match dynamic_oid_mapping {
+            Some(ref dyn_oid) => Arc::clone(&dyn_oid.state.load().cached_roles),
+            None => {
+                let mut guest = crate::configuration::RoleVec::new();
+                guest.push(UserRole::guest());
+                Arc::new(guest)
+            }
+        };
         let client_cert_pem = client_cert_pem.map(Arc::<str>::from);
         let encoded_pem_header = precompute_encoded_pem_header(client_cert_pem.as_deref());
 
@@ -731,10 +747,7 @@ impl ConnectionHandler {
             service_source: ServiceSource::Dynamic(dynamic_stack),
             client_addr: addr,
             client_roles: final_roles,
-            dynamic_oid_mapping: Some(DynamicOidMapping {
-                live: oid_mapping,
-                state,
-            }),
+            dynamic_oid_mapping,
             client_cert_pem,
             encoded_pem_header,
             client_cert_san: client_cert_san.map(Arc::<str>::from),
@@ -839,18 +852,18 @@ impl ConnectionHandler {
         self
     }
 
-    /// Processes a single HTTP request through the full middleware pipeline.
+    /// Processes a single HTTP request through the full middleware pipeline by consuming `self`.
     ///
-    /// This method **consumes** `self`, which side-steps `Send` / `Sync`
-    /// issues that would arise if we held a `&mut self` across `.await`
-    /// points. Callers typically clone the handler first.
+    /// Delegates directly to [`ConnectionHandler::handle_ref`]; multiplexed callers that share a
+    /// single [`Arc<ConnectionHandler>`] across streams (such as HTTP/3) can call
+    /// [`ConnectionHandler::handle_ref`] directly to avoid cloning per-connection `Arc` fields.
     ///
     /// # Processing steps
     ///
     /// 1. **Inject client IP** – Inserts the [`SocketAddr`] into the request
     ///    extensions so downstream layers (e.g. the router) can set
     ///    `X-Real-IP`.
-    /// 2. **Inject user roles** – Clones the [`Arc<Vec<UserRole>>`] into the
+    /// 2. **Inject user roles** – Clones the [`Arc<RoleVec<6>>`] into the
     ///    request extensions (zero-cost pointer bump). The router's RBAC
     ///    check reads these roles later.
     /// 3. **Dispatch** – Forwards the enriched request to the inner service
@@ -867,9 +880,25 @@ impl ConnectionHandler {
     /// # Errors
     ///
     /// Returns `Err(SrvError)` if the inner service stack returns an error.
-    #[tracing::instrument(skip(self, req), fields(client_addr = %self.client_addr), err)]
     pub async fn handle(
         self,
+        req: Request<SrvBody>,
+    ) -> Result<Response<ServiceRespBody>, SrvError> {
+        self.handle_ref(req).await
+    }
+
+    /// Processes a single HTTP request through the full middleware pipeline via shared reference.
+    ///
+    /// Because [`ConnectionHandler`] is `Send + Sync`, multiplexed transports (such as HTTP/3)
+    /// can wrap one [`ConnectionHandler`] per connection in an [`Arc`] and invoke `handle_ref`
+    /// from each stream task with only a single atomic refcount increment per request.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(SrvError)` if the inner service stack returns an error.
+    #[tracing::instrument(name = "handle", skip(self, req), fields(client_addr = %self.client_addr), err)]
+    pub async fn handle_ref(
+        &self,
         mut req: Request<SrvBody>,
     ) -> Result<Response<ServiceRespBody>, SrvError> {
         let is_head_request = req.method() == hyper::Method::HEAD;
@@ -918,30 +947,31 @@ impl ConnectionHandler {
                 new_roles
             }
         } else {
-            self.client_roles.clone()
+            Arc::clone(&self.client_roles)
         };
         req.extensions_mut().insert(roles_to_inject);
 
-        // 3. Inject cert information if present (zero-copy Arc / HeaderValue move)
-        if let Some(pem) = self.client_cert_pem {
-            req.extensions_mut().insert(PemCertExtension(pem));
+        // 3. Inject cert information if present (only bumps refcounts for populated fields)
+        if let Some(ref pem) = self.client_cert_pem {
+            req.extensions_mut().insert(PemCertExtension(Arc::clone(pem)));
         }
-        if let Some(encoded_pem_hdr) = self.encoded_pem_header {
+        if let Some(ref encoded_pem_hdr) = self.encoded_pem_header {
             req.extensions_mut()
-                .insert(EncodedPemCertHeaderExtension(encoded_pem_hdr));
+                .insert(EncodedPemCertHeaderExtension(encoded_pem_hdr.clone()));
         }
-        if let Some(san) = self.client_cert_san {
-            req.extensions_mut().insert(SanCertExtension(san));
+        if let Some(ref san) = self.client_cert_san {
+            req.extensions_mut().insert(SanCertExtension(Arc::clone(san)));
         }
 
         // 4. Inject raw OIDs for downstream services (e.g. IdP) to embed in JWTs
         if !self.client_oids.is_empty() {
-            req.extensions_mut().insert(OidCertExtension(self.client_oids));
+            req.extensions_mut()
+                .insert(OidCertExtension(Arc::clone(&self.client_oids)));
         }
 
         // === gRPC Client Protocol Negotiation Check ===
         // Native gRPC requests (`content-type: application/grpc*`) cannot parse HTTP plain-text
-        // short-circuit bodies from Tower middlewares (e.g. `403 Forbidden`, `429`, `401`, `413`).
+        // short-circuit bodies from Tower middlewares (e.g. `403 Forbidden`, `401`, `429`, `413`).
         let is_grpc_request = req
             .headers()
             .get(hyper::header::CONTENT_TYPE)
@@ -949,8 +979,8 @@ impl ConnectionHandler {
             .is_some_and(is_grpc_content_type);
 
         let mut inner_service = match self.service_source {
-            ServiceSource::Static(svc) => svc,
-            ServiceSource::Dynamic(stack) => (**stack.load()).clone(),
+            ServiceSource::Static(ref svc) => svc.clone(),
+            ServiceSource::Dynamic(ref stack) => (**stack.load()).clone(),
         };
 
         // Tower service contract: poll_ready() MUST be called before call().
