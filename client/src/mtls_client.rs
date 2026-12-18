@@ -1,204 +1,140 @@
-//! # mTLS Stress-Test Client
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+//! # High-Performance mTLS / HTTP/2 / HTTP/3 Load & Diagnostic Client
 //!
-//! A command-line HTTP(S) client designed for **load and throughput testing**
-//! against the server. It fires `N` total requests with a configurable
-//! concurrency window, using [`FuturesUnordered`] to keep up to `M` requests
-//! in flight simultaneously.
+//! A multi-connection, zero-allocation hot-path HTTP(S) and HTTP/3 (QUIC) client
+//! designed for both **functional zero-trust testing** (mTLS, custom OIDs, JWT)
+//! and **high-throughput load generation** against `praeco-rs`.
 //!
 //! ## Architecture Overview
 //!
-//! The client supports two fundamentally different network paths:
-//!
-//! - **HTTP/2 path** (`-v h2`, default): Uses `hyper::Client` with TCP + TLS.
-//!   The `hyper` connection pool manages TCP connections and multiplexes
-//!   HTTP/2 streams over them.
-//!
-//! - **HTTP/3 path** (`-v h3`): Uses `quinn` (QUIC transport) + `h3` (HTTP/3
-//!   protocol layer). Opens a **single** QUIC connection and multiplexes all
-//!   requests as independent QUIC streams — no head-of-line blocking, typically
-//!   ~5× faster than HTTP/2 on local networks.
-//!
-//! ## Supported Authentication Modes
-//!
-//! | Flag | Mode | Notes |
-//! |------|------|-------|
-//! | `-s http` | Plain HTTP | No TLS |
-//! | `-s https` | HTTPS | Server-only TLS |
-//! | `-s jwt` | JWT bearer | Requires `-j <token file>` |
-//! | `-s mtls` | Mutual TLS | Requires `-c <cert>` and `-k <key>` |
-//!
-//! ## HTTP Version
-//!
-//! | Flag | Protocol | Transport |
-//! |------|----------|----------|
-//! | `-v h2` | HTTP/2 (default) | TCP + TLS |
-//! | `-v h3` | HTTP/3 | QUIC (UDP) |
-//!
-//! ## macOS Tuning
-//!
-//! For high-concurrency tests (> 10 000 requests), raise the file-descriptor
-//! limits **before** running the client:
-//!
-//! ```bash
-//! sudo sysctl -w kern.maxfiles=65536
-//! sudo sysctl -w kern.maxfilesperproc=65536
-//! ulimit -n 65536
-//! ```
-//!
-//! ## Example
-//!
-//! ```bash
-//! # HTTP/2 (default)
-//! RUST_LOG=client=trace cargo run -p client --bin=client --release -- \
-//!   --ca ./server_certs/self_signed/myca.pem \
-//!   -c ./client_certs/test1_crl/client1.cert.pem \
-//!   -k ./client_certs/test1_crl/client1.key.pem \
-//!   -s mtls -i 65000 -p /
-//!
-//! # HTTP/3
-//! RUST_LOG=client=trace cargo run -p client --bin=client --release -- \
-//!   --ca ./server_certs/self_signed/myca.pem \
-//!   -c ./client_certs/test1_crl/client1.cert.pem \
-//!   -k ./client_certs/test1_crl/client1.key.pem \
-//!   -s mtls -v h3 -i 65000 -p /
-//! ```
+//! - **Multi-Connection Worker Sharding (`--connections`, `--streams`):**
+//!   Spawns `C` independent Tokio worker tasks, each owning its own dedicated
+//!   TCP/TLS HTTP/2 connection (`hyper::client::conn::http2::SendRequest`) or
+//!   QUIC/HTTP/3 connection (`quinn` + `h3`) and driving `S` persistent stream
+//!   loops in-place without per-request `FuturesUnordered` node allocations or
+//!   shared connection-pool mutex contention.
+//! - **Zero-Allocation Hot Path:**
+//!   Pre-parses the HTTP `Method`, `Uri`, `HeaderMap` (`Authorization`, `Content-Type`),
+//!   and `Bytes` request body once before starting the clock, and drains response
+//!   body frames zero-copy without heap-copying or UTF-8-decoding payloads unless
+//!   `TRACE` logging is enabled or a non-2xx error occurs.
+//! - **Count-Based (`-i`) & Time-Boxed (`-d`) Modes with Latency Percentiles:**
+//!   Supports both exact request counts (`-i 100000`) and duration runs (`-d 5s`),
+//!   collecting lock-free per-stream latency samples (`avg`, `p50`, `p95`, `p99`).
 
-// === Standard Library ===
 use std::error::Error as StdError;
-use std::net::ToSocketAddrs;
-use std::sync::Arc;
-use std::time::Instant;
+use std::net::SocketAddr;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::time::{Duration, Instant};
 
-// === External Crates ===
 use anyhow::{Context, Error};
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use clap::{Parser, ValueEnum};
-use futures::{StreamExt, stream::FuturesUnordered};
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use http_body_util::{BodyExt, Full};
-use hyper::{Request, http::uri::Uri};
-use hyper_util::client::legacy::{Client, connect::HttpConnector};
+use hyper::{
+    HeaderMap, Method, Request,
+    header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue},
+    http::uri::Uri,
+};
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::{TokioExecutor, TokioIo},
+};
+use tokio::net::{TcpStream, lookup_host};
+use tokio::task::JoinSet;
 use tracing::{error, trace};
 
-// === Internal Modules ===
+/// Use `mimalloc` to minimize multi-threaded allocator contention under high RPS.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Maximum latency samples retained across all workers (~8 MiB of `u32`s) so long
+/// time-boxed runs remain bounded in memory while request/byte counters stay exact.
+const MAX_TOTAL_LATENCY_SAMPLES: usize = 2_000_000;
+
+/// HTTP/2 initial per-stream receive window (1 MiB) to avoid frequent `WINDOW_UPDATE` stalls.
+const H2_INITIAL_STREAM_WINDOW: u32 = 1024 * 1024;
+
+/// HTTP/2 initial connection-wide receive window (4 MiB).
+const H2_INITIAL_CONN_WINDOW: u32 = 4 * 1024 * 1024;
 
 // =============================================================================
 // Entrypoint
 // =============================================================================
 
 /// Program entrypoint.
-///
-/// 1. Initialises the `tracing` logging subscriber.
-/// 2. Installs the `ring` cryptography provider for `rustls`
-///    (required by both TLS and QUIC).
-/// 3. Parses and validates command-line arguments.
-/// 4. Dispatches to the HTTP/2 or HTTP/3 stress-test path based on
-///    the `--http-version` flag.
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    //console_subscriber::init();
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(env_filter).init();
 
-    // Install the `aws-lc-rs` crypto provider as the process-wide default.
-    // This is required by both `rustls` (TCP+TLS path) and `quinn` (QUIC path).
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("Failed to install rustls crypto provider"))?;
 
     let cli = Cli::parse();
-    // Validate that required flags are present for the chosen protocol
     validate_cli(&cli)?;
 
-    // Dispatch to the appropriate transport layer
+    let plan = plan_workload(&cli)?;
+    let prepared = Arc::new(PreparedRequest::from_cli(&cli)?);
+
     match cli.http_version {
-        HttpVersion::H2 => run_h2(&cli).await,
-        HttpVersion::H3 => run_h3(&cli).await,
+        HttpVersion::H2 => run_h2(&cli, &plan, prepared).await,
+        HttpVersion::H3 => run_h3(&cli, &plan, prepared).await,
     }
-}
-
-// =============================================================================
-// HTTP/2 (TCP + TLS) Path
-// =============================================================================
-
-/// Runs the **HTTP/2** stress-test using TCP + TLS transport.
-///
-/// This is the original client behaviour. It uses `hyper::Client` which
-/// internally manages a connection pool — multiple TCP connections may be
-/// opened and HTTP/2 streams are multiplexed over them.
-///
-/// ## Concurrency Model
-///
-/// Uses a bounded "sliding window" of in-flight requests (via [`run_sliding_window`]):
-///
-/// 1. **Seed** — push `min(concurrency, total)` futures to start.
-/// 2. **Slide** — whenever one future completes, push a new one (if any
-///    remain), keeping the window full.
-/// 3. **Drain** — once all requests have been launched, just drain remaining
-///    completions.
-///
-/// This avoids spawning all futures at once (which would overwhelm the
-/// connection pool) while maintaining maximum throughput.
-async fn run_h2(cli: &Cli) -> Result<(), Error> {
-    // Load JWT token from file (only used when `-s jwt`)
-    let jwt_token = read_jwt(cli)?;
-
-    // Construct the hyper HTTP client (with TLS connector) and target URI
-    let client = build_h2_client(cli)?;
-    let uri = build_uri(cli)?;
-
-    let concurrency = cli.num_parallel as usize;
-    let total_requests = cli.num_req as usize;
-
-    // --- Sliding-window request loop ---
-    let failed = run_sliding_window(total_requests, concurrency, "Request failed", || {
-        let uri = uri.clone();
-        let client_clone = client.clone();
-        let jwt_token_clone = jwt_token.as_deref().map(|s| s.to_string());
-        async move { do_request_h2(&client_clone, cli, jwt_token_clone.as_deref(), uri).await }
-    })
-    .await;
-
-    if failed > 0 {
-        return Err(anyhow::anyhow!(
-            "{failed} of {total_requests} H2 requests failed"
-        ));
-    }
-
-    Ok(())
 }
 
 // =============================================================================
 // CLI Definitions
 // =============================================================================
 
-/// Command-line arguments for configuring the client.
-///
-/// All fields map directly to CLI flags. Defaults are chosen so that a
-/// minimal invocation (`cargo run -p client`) performs 10 HTTPS GET requests
-/// against the default server address.
+/// Command-line arguments for configuring `praeco-client`.
 #[derive(Parser, Debug)]
 #[clap(author, version, about)]
 struct Cli {
-    /// Total number of requests to send.
+    /// Total number of requests to send (ignored when `--duration` is set).
     #[clap(short = 'i', long, default_value_t = 10)]
     num_req: u32,
 
-    /// Maximum number of requests in flight at the same time.
-    /// Higher values increase throughput but also resource usage.
+    /// Total maximum number of requests in flight across connections
+    /// (overridden when `--streams` is specified explicitly).
     #[clap(long, default_value_t = 128, value_parser = clap::value_parser!(u16).range(1..))]
     num_parallel: u16,
+
+    /// Number of independent TCP/TLS (HTTP/2) or QUIC (HTTP/3) connections.
+    /// Defaults to 1 for small diagnostic runs (`-i < 1024`) and auto-scales to
+    /// logical CPU cores for high-volume (`-i >= 1024`) or `--duration` benchmarks.
+    #[clap(long, visible_alias = "conns", value_parser = clap::value_parser!(u16).range(1..))]
+    connections: Option<u16>,
+
+    /// Number of concurrent multiplexed streams per connection (like `oha -p` / `h2load -m`).
+    /// When set, total in-flight concurrency equals `connections * streams`.
+    #[clap(long, visible_alias = "streams-per-conn", value_parser = clap::value_parser!(u16).range(1..))]
+    streams: Option<u16>,
+
+    /// Optional benchmark duration (e.g. `5s`, `500ms`, `1m`); overrides `-i / --num-req`.
+    #[clap(short = 'd', long, value_name = "DURATION")]
+    duration: Option<String>,
+
+    /// Skip the pre-benchmark warm-up request in `--duration` mode.
+    #[clap(long, default_value_t = false)]
+    no_warmup: bool,
 
     /// Authentication / security mode (determines TLS and auth setup).
     #[clap(short = 's', long, value_enum, default_value_t = Protocol::Https)]
     security: Protocol,
 
-    /// HTTP version to use: `h2` (TCP + TLS, default) or `h3` (QUIC / UDP).
+    /// HTTP version to use: `h2` (TCP + optional TLS, default) or `h3` (QUIC / UDP).
     #[clap(short = 'v', long = "http-version", value_enum, default_value_t = HttpVersion::H2)]
     http_version: HttpVersion,
 
-    /// Path to the root CA certificate (PEM). Used to verify the server's
-    /// identity. If omitted, only the system-wide WebPKI roots are trusted.
+    /// Path to the root CA certificate (PEM) used to verify the server's identity.
     #[clap(short = 'r', long, value_name = "Root ca")]
     ca: Option<String>,
 
@@ -214,7 +150,7 @@ struct Cli {
     #[clap(short = 'k', long, value_name = "client-key")]
     key: Option<String>,
 
-    /// HTTP request method (GET, POST, PUT, DELETE, …).
+    /// HTTP request method (`GET`, `POST`, `PUT`, `DELETE`, …).
     #[clap(
         short = 'm',
         long,
@@ -222,6 +158,14 @@ struct Cli {
         value_name = "request method"
     )]
     method: String,
+
+    /// Optional request body payload (defaults to `"Hello, World!"` for `POST`/`PUT`/`PATCH`).
+    #[clap(long, value_name = "BODY")]
+    body: Option<String>,
+
+    /// Optional `Content-Type` header sent with requests carrying a body.
+    #[clap(long, value_name = "MIME")]
+    content_type: Option<String>,
 
     /// Server address in `host:port` format (e.g. `127.0.0.1:1337`).
     #[clap(short = 'u', long, default_value = "127.0.0.1:1337")]
@@ -233,23 +177,16 @@ struct Cli {
 }
 
 /// Selects the HTTP protocol version (and underlying transport).
-#[derive(Debug, Clone, ValueEnum, PartialEq)]
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 enum HttpVersion {
-    /// HTTP/2 over TCP + TLS (traditional, connection-pooled)
+    /// HTTP/2 over TCP (+ TLS or plaintext `h2c` prior knowledge).
     H2,
-    /// HTTP/3 over QUIC (UDP, single-connection multiplexing)
+    /// HTTP/3 over QUIC (UDP).
     H3,
 }
 
 /// Authentication / security protocols supported by the client.
-///
-/// Each variant implies a different TLS and credential configuration:
-///
-/// - `Http`  — no TLS at all.
-/// - `Https` — TLS with server verification only.
-/// - `Jwt`   — TLS + an `Authorization: Bearer <token>` header.
-/// - `Mtls`  — TLS with **mutual** certificate authentication.
-#[derive(Debug, Clone, ValueEnum, PartialEq)]
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 enum Protocol {
     Http,
     Https,
@@ -258,100 +195,886 @@ enum Protocol {
 }
 
 // =============================================================================
-// CLI Validation
+// Workload Planning & Pre-Built Request Template
 // =============================================================================
 
-/// Validates that all required CLI arguments are present for the chosen
-/// [`Protocol`].
-///
-/// | Protocol | Required flags |
-/// |----------|---------------|
-/// | `Http` | *(none)* |
-/// | `Https` | `--ca` (currently soft-warn) |
-/// | `Jwt` | `--ca` (soft), `--jwt` |
-/// | `Mtls` | `--ca` (soft), `--cert`, `--key` |
-///
-/// Missing **hard** requirements return an [`Error`].
-fn validate_cli(cli: &Cli) -> Result<(), Error> {
-    match cli.security {
-        Protocol::Https => {
-            if cli.ca.is_none() {
-                // Soft warning — the system WebPKI roots may suffice for
-                // public servers, so we do not hard-fail here.
+/// Execution mode: either a fixed total request count or a wall-clock duration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunMode {
+    Count(usize),
+    Duration(Duration),
+}
+
+/// Pre-computed connection and stream distribution across worker tasks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkloadPlan {
+    mode: RunMode,
+    connections: usize,
+    streams_per_worker: Vec<usize>,
+    quotas_per_worker: Vec<usize>,
+    total_concurrency: usize,
+    sample_cap_per_stream: usize,
+}
+
+/// Pre-parsed, zero-allocation request template shared across all workers.
+#[derive(Debug)]
+struct PreparedRequest {
+    uri: Uri,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+    has_body: bool,
+    trace_body: bool,
+}
+
+impl PreparedRequest {
+    /// Builds a reusable [`PreparedRequest`] once before launching worker tasks.
+    fn from_cli(cli: &Cli) -> Result<Self, Error> {
+        let uri = build_uri(cli)?;
+        let method_upper = cli.method.trim().to_ascii_uppercase();
+        let method = Method::from_bytes(method_upper.as_bytes())
+            .with_context(|| format!("Invalid HTTP method '{}'", cli.method))?;
+
+        let mut headers = HeaderMap::new();
+        if let Some(token) = read_jwt(cli)? {
+            let auth_val = HeaderValue::from_str(&format!("Bearer {token}"))
+                .context("JWT token contains invalid HTTP header bytes")?;
+            headers.insert(AUTHORIZATION, auth_val);
+        }
+        if let Some(ref ct) = cli.content_type {
+            let ct_val = HeaderValue::from_str(ct)
+                .with_context(|| format!("Invalid Content-Type header '{ct}'"))?;
+            headers.insert(CONTENT_TYPE, ct_val);
+        }
+
+        let default_method_has_body = matches!(
+            method,
+            Method::POST | Method::PUT | Method::PATCH
+        );
+        let (body, has_body) = match &cli.body {
+            Some(custom) => (Bytes::from(custom.clone()), true),
+            None if default_method_has_body => (Bytes::from_static(b"Hello, World!"), true),
+            None => (Bytes::new(), false),
+        };
+
+        Ok(Self {
+            uri,
+            method,
+            headers,
+            body,
+            has_body,
+            trace_body: tracing::enabled!(tracing::Level::TRACE),
+        })
+    }
+
+    /// Constructs a fresh `hyper::Request<Full<Bytes>>` using cheap refcount clones
+    /// (zero heap allocations when `headers` is empty).
+    #[inline]
+    fn make_hyper_request(&self) -> Request<Full<Bytes>> {
+        let payload = if self.has_body {
+            Full::new(self.body.clone())
+        } else {
+            Full::new(Bytes::new())
+        };
+        let mut req = Request::new(payload);
+        *req.method_mut() = self.method.clone();
+        *req.uri_mut() = self.uri.clone();
+        if !self.headers.is_empty() {
+            *req.headers_mut() = self.headers.clone();
+        }
+        req
+    }
+
+    /// Constructs a fresh `hyper::Request<()>` for `h3` stream headers.
+    #[inline]
+    fn make_h3_request(&self) -> Request<()> {
+        let mut req = Request::new(());
+        *req.method_mut() = self.method.clone();
+        *req.uri_mut() = self.uri.clone();
+        if !self.headers.is_empty() {
+            *req.headers_mut() = self.headers.clone();
+        }
+        req
+    }
+}
+
+/// Parses human-friendly duration strings (`"5s"`, `"500ms"`, `"1m"`, or `"5"` seconds).
+fn parse_duration(raw: &str) -> Result<Duration, Error> {
+    let s = raw.trim();
+    if s.is_empty() {
+        anyhow::bail!("Duration must not be empty");
+    }
+    let dur = if let Some(ms) = s.strip_suffix("ms") {
+        let v: u64 = ms
+            .trim()
+            .parse()
+            .with_context(|| format!("Invalid millisecond duration '{raw}'"))?;
+        Duration::from_millis(v)
+    } else if let Some(sec) = s.strip_suffix('s') {
+        let v: u64 = sec
+            .trim()
+            .parse()
+            .with_context(|| format!("Invalid second duration '{raw}'"))?;
+        Duration::from_secs(v)
+    } else if let Some(min) = s.strip_suffix('m') {
+        let v: u64 = min
+            .trim()
+            .parse()
+            .with_context(|| format!("Invalid minute duration '{raw}'"))?;
+        Duration::from_secs(v.saturating_mul(60))
+    } else {
+        let v: u64 = s
+            .parse()
+            .with_context(|| format!("Invalid duration '{raw}' (expected e.g. '5s', '500ms', '1m')"))?;
+        Duration::from_secs(v)
+    };
+
+    if dur.is_zero() {
+        anyhow::bail!("Duration must be greater than 0");
+    }
+    Ok(dur)
+}
+
+/// Computes the worker/connection count, per-worker stream concurrency, and per-worker quotas.
+fn plan_workload(cli: &Cli) -> Result<WorkloadPlan, Error> {
+    let default_cores = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 64))
+        .unwrap_or(8);
+
+    let mode = match cli.duration.as_deref() {
+        Some(raw) => RunMode::Duration(parse_duration(raw)?),
+        None => RunMode::Count(cli.num_req as usize),
+    };
+
+    if let RunMode::Count(0) = mode {
+        return Ok(WorkloadPlan {
+            mode,
+            connections: 0,
+            streams_per_worker: Vec::new(),
+            quotas_per_worker: Vec::new(),
+            total_concurrency: 0,
+            sample_cap_per_stream: 0,
+        });
+    }
+
+    let mut connections = match cli.connections {
+        Some(c) => c as usize,
+        None => {
+            if cli.streams.is_some() {
+                default_cores
+            } else {
+                match mode {
+                    RunMode::Duration(_) => default_cores.min(cli.num_parallel as usize),
+                    RunMode::Count(total) if total >= 1024 => {
+                        default_cores.min(cli.num_parallel as usize)
+                    }
+                    RunMode::Count(_) => 1,
+                }
             }
         }
+    };
+
+    if let RunMode::Count(total) = mode {
+        connections = connections.min(total).max(1);
+    }
+
+    let streams_per_worker: Vec<usize> = match cli.streams {
+        Some(s) => vec![s as usize; connections],
+        None => {
+            let target_parallel = (cli.num_parallel as usize).max(connections);
+            let base = target_parallel / connections;
+            let rem = target_parallel % connections;
+            (0..connections)
+                .map(|idx| base + usize::from(idx < rem))
+                .collect()
+        }
+    };
+
+    let quotas_per_worker: Vec<usize> = match mode {
+        RunMode::Count(total) => {
+            let base = total / connections;
+            let rem = total % connections;
+            (0..connections)
+                .map(|idx| base + usize::from(idx < rem))
+                .collect()
+        }
+        RunMode::Duration(_) => vec![0; connections],
+    };
+
+    let total_concurrency: usize = streams_per_worker.iter().sum();
+    let sample_cap_per_stream = (MAX_TOTAL_LATENCY_SAMPLES / total_concurrency.max(1)).max(16);
+
+    Ok(WorkloadPlan {
+        mode,
+        connections,
+        streams_per_worker,
+        quotas_per_worker,
+        total_concurrency,
+        sample_cap_per_stream,
+    })
+}
+
+/// Validates that all required CLI arguments are present for the chosen [`Protocol`].
+fn validate_cli(cli: &Cli) -> Result<(), Error> {
+    if cli.http_version == HttpVersion::H3 && cli.security == Protocol::Http {
+        anyhow::bail!("HTTP/3 (-v h3) requires TLS; use -s https, -s jwt, or -s mtls");
+    }
+    match cli.security {
+        Protocol::Https | Protocol::Http => {}
         Protocol::Jwt => {
             if cli.jwt.is_none() {
                 anyhow::bail!("--jwt <jwt file> must be set for JWT");
             }
         }
         Protocol::Mtls => {
-            // mTLS requires both the client certificate and its private key
             if cli.cert.is_none() || cli.key.is_none() {
                 anyhow::bail!("--cert <client cert> and --key <client-key> must be set for mTLS");
             }
         }
-        Protocol::Http => {} // No TLS, nothing to validate
     }
     Ok(())
 }
 
 // =============================================================================
-// HTTP/2 Client Construction
+// Per-Stream & Aggregated Benchmark Statistics
 // =============================================================================
 
-/// Builds a `hyper::Client` with the appropriate TLS connector for the chosen
-/// [`Protocol`].
-///
-/// The connector is created via `hyper-rustls`, which wraps a plain
-/// [`HttpConnector`] with a TLS layer. Depending on the protocol:
-///
-/// - **Http**: TLS is configured but `https_or_http()` allows plain HTTP.
-/// - **Https / Jwt**: Strict HTTPS, no client certificate.
-/// - **Mtls**: Strict HTTPS **with** client certificate + key
-///   (mutual TLS authentication).
-///
-/// HTTP/1.1 and HTTP/2 are both enabled so `hyper` can negotiate the
-/// best version with the server via ALPN.
-fn build_h2_client(
-    cli: &Cli,
-) -> Result<Client<common::client::HttpsConnector<HttpConnector>, Full<Bytes>>, Error> {
-    let root_store = common::build_root_store(&cli.ca)?;
+/// Lock-free statistics accumulated locally by a single persistent stream loop.
+#[derive(Default)]
+struct StreamStats {
+    completed: usize,
+    failed: usize,
+    bytes_read: u64,
+    total_latency_ns: u128,
+    latencies_us: Vec<u32>,
+}
 
-    // Create the appropriate TLS config based on the security protocol.
-    let tls_client_config = match cli.security {
-        Protocol::Http | Protocol::Https | Protocol::Jwt => {
-            common::build_tls_client_config(root_store, None, None)?
+impl StreamStats {
+    fn with_sample_capacity(cap: usize) -> Self {
+        Self {
+            latencies_us: Vec::with_capacity(cap.min(4096)),
+            ..Self::default()
         }
-        Protocol::Mtls => {
-            common::build_tls_client_config(root_store, cli.cert.as_deref(), cli.key.as_deref())?
+    }
+
+    #[inline]
+    fn record_ok(&mut self, elapsed: Duration, bytes: usize, sample_cap: usize) {
+        self.completed += 1;
+        self.bytes_read += bytes as u64;
+        let nanos = elapsed.as_nanos();
+        self.total_latency_ns += nanos;
+        if self.latencies_us.len() < sample_cap {
+            let us = (nanos / 1_000).min(u128::from(u32::MAX)) as u32;
+            self.latencies_us.push(us);
         }
-    };
+    }
 
-    // Configure the shared pool.
-    // Over plaintext HTTP (`-s http -v h2`), enable `http2_only` (h2c prior knowledge)
-    // so HTTP/2 is actually used instead of silently falling back to HTTP/1.1.
-    // Over TLS (`https`/`mtls`/`jwt`), keep ALPN negotiation enabled.
-    let pool_config = common::client::ClientPoolConfig {
-        idle_timeout: None,
-        max_idle_per_host: Some(1024),
-        http2_only: matches!(cli.security, Protocol::Http) && cli.http_version == HttpVersion::H2,
-        ..Default::default()
-    };
+    #[inline]
+    fn record_err(&mut self) {
+        self.completed += 1;
+        self.failed += 1;
+    }
 
-    Ok(common::client::build_hyper_client(tls_client_config, pool_config))
+    fn merge(&mut self, mut other: StreamStats) {
+        self.completed += other.completed;
+        self.failed += other.failed;
+        self.bytes_read += other.bytes_read;
+        self.total_latency_ns += other.total_latency_ns;
+        self.latencies_us.append(&mut other.latencies_us);
+    }
 }
 
 // =============================================================================
-// Shared Helpers (used by both H2 and H3 paths)
+// HTTP/2 (Direct Per-Connection SendRequest + HTTP/1.1 ALPN Fallback)
 // =============================================================================
 
+/// Transport handle owned exclusively by a single HTTP/2 worker task.
+#[derive(Clone)]
+enum H2WorkerTransport {
+    /// Direct `hyper` HTTP/2 connection handle (zero pool mutex overhead).
+    DirectH2(hyper::client::conn::http2::SendRequest<Full<Bytes>>),
+    /// Fallback pooled client when a TLS peer negotiates `http/1.1` via ALPN.
+    Http1Pool(Arc<Client<common::client::HttpsConnector<HttpConnector>, Full<Bytes>>>),
+}
+
+/// Runs the multi-connection **HTTP/2** (or `h2c` / ALPN `http/1.1` fallback) workload.
+async fn run_h2(
+    cli: &Cli,
+    plan: &WorkloadPlan,
+    prepared: Arc<PreparedRequest>,
+) -> Result<(), Error> {
+    if plan.connections == 0 {
+        print_stats(Instant::now(), &StreamStats::default(), 0, 0);
+        return Ok(());
+    }
+
+    let server_addr = resolve_target_addr(&cli.uri).await?;
+    let server_name = extract_server_name(&cli.uri).to_string();
+
+    let tls_connector = if cli.security == Protocol::Http {
+        None
+    } else {
+        let root_store = common::build_root_store(&cli.ca)?;
+        let mut tls_cfg = match cli.security {
+            Protocol::Https | Protocol::Jwt | Protocol::Http => {
+                common::build_tls_client_config(root_store, None, None)?
+            }
+            Protocol::Mtls => common::build_tls_client_config(
+                root_store,
+                cli.cert.as_deref(),
+                cli.key.as_deref(),
+            )?,
+        };
+        tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Some(tokio_rustls::TlsConnector::from(Arc::new(tls_cfg)))
+    };
+
+    let do_warmup = matches!(plan.mode, RunMode::Duration(_)) && !cli.no_warmup;
+
+    // Phase 1: Establish all connections (and optional warm-up) concurrently.
+    // Using `try_join_all` guarantees fail-fast error propagation without any barrier deadlock.
+    let connect_futs = (0..plan.connections).map(|_| {
+        let prepared = Arc::clone(&prepared);
+        let tls_connector = tls_connector.clone();
+        let server_name = server_name.clone();
+        let uri_authority = cli.uri.clone();
+        let fallback_ca = cli.ca.clone();
+        let fallback_cert = cli.cert.clone();
+        let fallback_key = cli.key.clone();
+        let security = cli.security;
+        async move {
+            let transport = connect_h2_worker(
+                server_addr,
+                &server_name,
+                &uri_authority,
+                tls_connector,
+                security,
+                &fallback_ca,
+                fallback_cert.as_deref(),
+                fallback_key.as_deref(),
+            )
+            .await?;
+
+            if do_warmup {
+                let _ = do_request_h2(&transport, &prepared).await?;
+            }
+            Ok::<_, Error>(transport)
+        }
+    });
+    let transports = futures::future::try_join_all(connect_futs).await?;
+
+    // Phase 2: Start benchmark clock and spawn one worker task per established connection.
+    let start = Instant::now();
+    let deadline = match plan.mode {
+        RunMode::Duration(d) => Some(start + d),
+        RunMode::Count(_) => None,
+    };
+    let mut workers: JoinSet<StreamStats> = JoinSet::new();
+
+    for (idx, transport) in transports.into_iter().enumerate() {
+        let streams = plan.streams_per_worker[idx];
+        let quota = plan.quotas_per_worker[idx];
+        let sample_cap = plan.sample_cap_per_stream;
+        let prepared = Arc::clone(&prepared);
+
+        workers.spawn(async move {
+            let remaining = AtomicUsize::new(quota);
+
+            let stream_futs = (0..streams).map(|_| {
+                let transport = transport.clone();
+                let prepared = Arc::clone(&prepared);
+                let remaining_ref = &remaining;
+                async move {
+                    let mut stats = StreamStats::with_sample_capacity(sample_cap);
+                    loop {
+                        if let Some(dl) = deadline {
+                            if Instant::now() >= dl {
+                                break;
+                            }
+                        } else if !claim_quota(remaining_ref) {
+                            break;
+                        }
+
+                        let req_start = Instant::now();
+                        match do_request_h2(&transport, &prepared).await {
+                            Ok(bytes) => stats.record_ok(req_start.elapsed(), bytes, sample_cap),
+                            Err(e) => {
+                                stats.record_err();
+                                error!("Request failed: {e}");
+                            }
+                        }
+                    }
+                    stats
+                }
+            });
+
+            let mut stream_set: FuturesUnordered<_> = stream_futs.collect();
+            let mut worker_stats = StreamStats::default();
+            while let Some(s) = stream_set.next().await {
+                worker_stats.merge(s);
+            }
+            worker_stats
+        });
+    }
+
+    let mut total_stats = StreamStats::default();
+    while let Some(joined) = workers.join_next().await {
+        let worker_stats = joined.context("HTTP/2 worker task panicked")?;
+        total_stats.merge(worker_stats);
+    }
+
+    print_stats(start, &total_stats, plan.total_concurrency, plan.connections);
+
+    if total_stats.failed > 0 {
+        return Err(anyhow::anyhow!(
+            "{} of {} H2 requests failed",
+            total_stats.failed,
+            total_stats.completed
+        ));
+    }
+    Ok(())
+}
+
+/// Establishes a dedicated TCP (+ optional TLS) connection and performs an HTTP/2 handshake.
+#[allow(clippy::too_many_arguments)]
+async fn connect_h2_worker(
+    server_addr: SocketAddr,
+    server_name: &str,
+    uri_authority: &str,
+    tls_connector: Option<tokio_rustls::TlsConnector>,
+    security: Protocol,
+    ca: &Option<String>,
+    cert: Option<&str>,
+    key: Option<&str>,
+) -> Result<H2WorkerTransport, Error> {
+    let tcp = TcpStream::connect(server_addr)
+        .await
+        .with_context(|| format!("Failed to connect TCP to {server_addr}"))?;
+    let _ = tcp.set_nodelay(true);
+
+    if let Some(connector) = tls_connector {
+        let sni = rustls::pki_types::ServerName::try_from(server_name.to_owned())
+            .with_context(|| format!("Invalid TLS SNI server name '{server_name}'"))?;
+        let tls_stream = connector
+            .connect(sni, tcp)
+            .await
+            .with_context(|| format!("TLS handshake failed with {server_addr}"))?;
+
+        let negotiated_h1 = {
+            let (_, session) = tls_stream.get_ref();
+            if tracing::enabled!(target: "praeco::tls", tracing::Level::INFO) {
+                let tls = common::TlsNegotiationSummary::from_common_state(session);
+                tracing::info!(
+                    target: "praeco::tls",
+                    role = "client",
+                    transport = "tls",
+                    remote = %uri_authority,
+                    tls_version = %tls.protocol_version,
+                    cipher_suite = %tls.cipher_suite,
+                    kx_group = %tls.kx_group,
+                    pqc = tls.is_pqc,
+                    alpn = %tls.alpn,
+                    handshake = %tls.handshake_kind,
+                    "TLS handshake negotiated"
+                );
+            }
+            session.alpn_protocol() == Some(b"http/1.1".as_slice())
+        };
+
+        if negotiated_h1 {
+            drop(tls_stream);
+            let root_store = common::build_root_store(ca)?;
+            let tls_client_config = match security {
+                Protocol::Mtls => common::build_tls_client_config(root_store, cert, key)?,
+                Protocol::Http | Protocol::Https | Protocol::Jwt => {
+                    common::build_tls_client_config(root_store, None, None)?
+                }
+            };
+            let pool_config = common::client::ClientPoolConfig {
+                idle_timeout: None,
+                max_idle_per_host: Some(64),
+                http2_only: false,
+                ..Default::default()
+            };
+            return Ok(H2WorkerTransport::Http1Pool(Arc::new(
+                common::client::build_hyper_client(tls_client_config, pool_config),
+            )));
+        }
+
+        let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .adaptive_window(true)
+            .initial_stream_window_size(H2_INITIAL_STREAM_WINDOW)
+            .initial_connection_window_size(H2_INITIAL_CONN_WINDOW)
+            .handshake(TokioIo::new(tls_stream))
+            .await
+            .context("HTTP/2 over TLS handshake failed")?;
+        tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                trace!("HTTP/2 TLS connection driver closed: {e}");
+            }
+        });
+        Ok(H2WorkerTransport::DirectH2(sender))
+    } else {
+        let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .adaptive_window(true)
+            .initial_stream_window_size(H2_INITIAL_STREAM_WINDOW)
+            .initial_connection_window_size(H2_INITIAL_CONN_WINDOW)
+            .handshake(TokioIo::new(tcp))
+            .await
+            .context("HTTP/2 (h2c) handshake failed")?;
+        tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                trace!("HTTP/2 (h2c) connection driver closed: {e}");
+            }
+        });
+        Ok(H2WorkerTransport::DirectH2(sender))
+    }
+}
+
+/// Sends a single HTTP/2 (or fallback HTTP/1.1) request and drains the response body zero-copy.
+async fn do_request_h2(
+    transport: &H2WorkerTransport,
+    prepared: &PreparedRequest,
+) -> Result<usize, Error> {
+    let request = prepared.make_hyper_request();
+
+    let response = match transport {
+        H2WorkerTransport::DirectH2(sender) => {
+            let mut sender = sender.clone();
+            sender
+                .ready()
+                .await
+                .map_err(|e| format_error_chain("HTTP/2 connection not ready", &e))?;
+            sender
+                .send_request(request)
+                .await
+                .map_err(|e| format_error_chain("Request failed", &e))?
+        }
+        H2WorkerTransport::Http1Pool(client) => client
+            .request(request)
+            .await
+            .map_err(|e| format_error_chain("Request failed", &e))?,
+    };
+
+    let status = response.status();
+    if !status.is_success() {
+        let body_bytes = response
+            .into_body()
+            .collect()
+            .await
+            .context("Failed to read error response body")?
+            .to_bytes();
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        return Err(anyhow::anyhow!(
+            "Request to {} failed with status {status}: {body_str}",
+            prepared.uri
+        ));
+    }
+
+    if prepared.trace_body {
+        let body_bytes = response
+            .into_body()
+            .collect()
+            .await
+            .context("Failed to read response body")?
+            .to_bytes();
+        trace!("Response body: {}", String::from_utf8_lossy(&body_bytes));
+        Ok(body_bytes.len())
+    } else {
+        let mut body = response.into_body();
+        let mut bytes_read = 0usize;
+        while let Some(frame_res) = body.frame().await {
+            let frame = frame_res.context("Failed to read response body frame")?;
+            if let Some(data) = frame.data_ref() {
+                bytes_read += data.len();
+            }
+        }
+        Ok(bytes_read)
+    }
+}
+
+// =============================================================================
+// HTTP/3 (QUIC Multi-Connection) Path
+// =============================================================================
+
+/// Runs the multi-connection **HTTP/3** workload over QUIC (`quinn` + `h3`).
+async fn run_h3(
+    cli: &Cli,
+    plan: &WorkloadPlan,
+    prepared: Arc<PreparedRequest>,
+) -> Result<(), Error> {
+    if plan.connections == 0 {
+        print_stats(Instant::now(), &StreamStats::default(), 0, 0);
+        return Ok(());
+    }
+
+    let root_store = common::build_root_store(&cli.ca)?;
+    let mut tls_config =
+        common::build_tls_client_config(root_store, cli.cert.as_deref(), cli.key.as_deref())?;
+    tls_config.alpn_protocols = vec![b"h3".to_vec()];
+
+    let quic_client_config = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
+        .map_err(|e| anyhow::anyhow!("Failed to build QUIC client config: {e}"))?;
+
+    let mut client_config = quinn::ClientConfig::new(Arc::new(quic_client_config));
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_uni_streams(1024u32.into());
+    transport.max_concurrent_bidi_streams(1024u32.into());
+    transport.receive_window(128_000_000u32.into());
+    transport.send_window(128_000_000u64);
+    transport.stream_receive_window(16_000_000u32.into());
+    client_config.transport_config(Arc::new(transport));
+
+    let server_addr = resolve_target_addr(&cli.uri).await?;
+    let server_name = extract_server_name(&cli.uri).to_string();
+
+    let bind_addr = if server_addr.is_ipv6() {
+        SocketAddr::from(([0u16; 8], 0))
+    } else {
+        SocketAddr::from(([0, 0, 0, 0], 0))
+    };
+
+    let do_warmup = matches!(plan.mode, RunMode::Duration(_)) && !cli.no_warmup;
+
+    // Phase 1: Establish all QUIC + HTTP/3 connections concurrently (fail-fast, no barrier deadlock).
+    let connect_futs = (0..plan.connections).map(|_| {
+        let client_config = client_config.clone();
+        let server_name = server_name.clone();
+        let prepared = Arc::clone(&prepared);
+        async move {
+            let mut endpoint = quinn::Endpoint::client(bind_addr)?;
+            endpoint.set_default_client_config(client_config);
+
+            trace!("HTTP/3: Connecting to {} ({})", server_name, server_addr);
+            let quinn_conn = endpoint
+                .connect(server_addr, &server_name)?
+                .await
+                .context("QUIC connection failed")?;
+
+            if tracing::enabled!(target: "praeco::tls", tracing::Level::INFO) {
+                let handshake_data = quinn_conn
+                    .handshake_data()
+                    .and_then(|hd| hd.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
+                let negotiated_alpn = handshake_data
+                    .as_ref()
+                    .and_then(|d| d.protocol.as_deref())
+                    .map(common::sanitize_alpn_bytes)
+                    .unwrap_or(std::borrow::Cow::Borrowed("none"));
+                tracing::info!(
+                    target: "praeco::tls",
+                    role = "client",
+                    transport = "quic",
+                    remote = %server_addr,
+                    sni = %server_name,
+                    tls_version = "TLSv1_3",
+                    alpn = %negotiated_alpn,
+                    "QUIC/TLS handshake negotiated"
+                );
+            }
+
+            let h3_conn = h3_quinn::Connection::new(quinn_conn);
+            let (mut h3_driver, send_request) = h3::client::new(h3_conn)
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to create h3 client connection: {e}"))?;
+
+            tokio::spawn(async move {
+                let e = futures::future::poll_fn(|cx| h3_driver.poll_close(cx)).await;
+                trace!("HTTP/3 connection driver closed: {e}");
+            });
+
+            if do_warmup {
+                let _ = do_request_h3(&send_request, &prepared).await?;
+            }
+
+            Ok::<_, Error>((endpoint, send_request))
+        }
+    });
+    let connections = futures::future::try_join_all(connect_futs).await?;
+
+    // Phase 2: Start benchmark clock and spawn one worker task per QUIC connection.
+    let start = Instant::now();
+    let deadline = match plan.mode {
+        RunMode::Duration(d) => Some(start + d),
+        RunMode::Count(_) => None,
+    };
+    let mut workers: JoinSet<StreamStats> = JoinSet::new();
+
+    for (idx, (endpoint, send_request)) in connections.into_iter().enumerate() {
+        let streams = plan.streams_per_worker[idx];
+        let quota = plan.quotas_per_worker[idx];
+        let sample_cap = plan.sample_cap_per_stream;
+        let prepared = Arc::clone(&prepared);
+
+        workers.spawn(async move {
+            let remaining = AtomicUsize::new(quota);
+
+            let stream_futs = (0..streams).map(|_| {
+                let send_request = send_request.clone();
+                let prepared = Arc::clone(&prepared);
+                let remaining_ref = &remaining;
+                async move {
+                    let mut stats = StreamStats::with_sample_capacity(sample_cap);
+                    loop {
+                        if let Some(dl) = deadline {
+                            if Instant::now() >= dl {
+                                break;
+                            }
+                        } else if !claim_quota(remaining_ref) {
+                            break;
+                        }
+
+                        let req_start = Instant::now();
+                        match do_request_h3(&send_request, &prepared).await {
+                            Ok(bytes) => stats.record_ok(req_start.elapsed(), bytes, sample_cap),
+                            Err(e) => {
+                                stats.record_err();
+                                error!("H3 request failed: {e}");
+                            }
+                        }
+                    }
+                    stats
+                }
+            });
+
+            let mut stream_set: FuturesUnordered<_> = stream_futs.collect();
+            let mut worker_stats = StreamStats::default();
+            while let Some(s) = stream_set.next().await {
+                worker_stats.merge(s);
+            }
+            // Keep `endpoint` alive until all stream futures finish.
+            drop(endpoint);
+            worker_stats
+        });
+    }
+
+    let mut total_stats = StreamStats::default();
+    while let Some(joined) = workers.join_next().await {
+        let worker_stats = joined.context("HTTP/3 worker task panicked")?;
+        total_stats.merge(worker_stats);
+    }
+
+    print_stats(start, &total_stats, plan.total_concurrency, plan.connections);
+
+    if total_stats.failed > 0 {
+        return Err(anyhow::anyhow!(
+            "{} of {} H3 requests failed",
+            total_stats.failed,
+            total_stats.completed
+        ));
+    }
+    Ok(())
+}
+
+/// Sends a single HTTP/3 request over an existing QUIC connection and drains the response zero-copy.
+async fn do_request_h3(
+    send_request: &h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    prepared: &PreparedRequest,
+) -> Result<usize, Error> {
+    let request = prepared.make_h3_request();
+
+    let mut stream = send_request
+        .clone()
+        .send_request(request)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to send h3 request: {e}"))?;
+
+    if prepared.has_body && !prepared.body.is_empty() {
+        stream
+            .send_data(prepared.body.clone())
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to send h3 request body: {e}"))?;
+    }
+
+    if let Err(e) = stream.finish().await {
+        trace!("Hint: Failed to finish h3 stream (often benign): {e}");
+    }
+
+    let response = stream
+        .recv_response()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to receive h3 response: {e}"))?;
+
+    let status = response.status();
+    if !status.is_success() || prepared.trace_body {
+        let mut body_bytes = Vec::new();
+        while let Some(chunk) = stream
+            .recv_data()
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to read h3 response body: {e}"))?
+        {
+            body_bytes.extend_from_slice(chunk.chunk());
+        }
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        if !status.is_success() {
+            return Err(anyhow::anyhow!(
+                "H3 Request to {} failed with status {status}: {body_str}",
+                prepared.uri
+            ));
+        }
+        trace!("Response body: {body_str}");
+        return Ok(body_bytes.len());
+    }
+
+    let mut bytes_read = 0usize;
+    while let Some(mut chunk) = stream
+        .recv_data()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to read h3 response body: {e}"))?
+    {
+        let rem = chunk.remaining();
+        bytes_read += rem;
+        chunk.advance(rem);
+    }
+    Ok(bytes_read)
+}
+
+// =============================================================================
+// Shared Helpers
+// =============================================================================
+
+/// Atomically claims 1 unit of work from a worker-local quota without underflow.
+#[inline]
+fn claim_quota(remaining: &AtomicUsize) -> bool {
+    loop {
+        let cur = remaining.load(Ordering::Relaxed);
+        if cur == 0 {
+            return false;
+        }
+        if remaining
+            .compare_exchange_weak(cur, cur - 1, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
+/// Asynchronously resolves `host:port` to a [`SocketAddr`] without blocking Tokio worker threads.
+async fn resolve_target_addr(target: &str) -> Result<SocketAddr, Error> {
+    if let Ok(addr) = target.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    lookup_host(target)
+        .await
+        .with_context(|| format!("Could not resolve server URI '{target}' to a socket address"))?
+        .next()
+        .with_context(|| format!("No socket address resolved for '{target}'"))
+}
+
+/// Formats an error with its full `StdError::source()` chain.
+fn format_error_chain(prefix: &str, err: &dyn StdError) -> Error {
+    let mut msg = format!("{prefix}: {err}");
+    let mut current = err.source();
+    while let Some(src) = current {
+        msg.push_str(&format!(" -> {src}"));
+        current = src.source();
+    }
+    anyhow::anyhow!(msg)
+}
+
 /// Reads a JWT token from the file specified by `--jwt`, trimming whitespace.
-///
-/// Returns `Ok(None)` if the current protocol is **not** `Jwt` (the token is
-/// simply not needed).
 fn read_jwt(cli: &Cli) -> Result<Option<String>, Error> {
-    if let Protocol::Jwt = cli.security {
+    if cli.security == Protocol::Jwt {
         let path = cli
             .jwt
             .as_deref()
@@ -367,25 +1090,16 @@ fn read_jwt(cli: &Cli) -> Result<Option<String>, Error> {
 }
 
 /// Constructs the full request URI from the CLI flags.
-///
-/// Combines `--security` (to pick `http://` or `https://`), `--uri`
-/// (host:port or `[ipv6]:port`), and `--path` into a single [`Uri`].
-///
-/// # Example
-///
-/// With `-s mtls -u 127.0.0.1:1337 -p /api/health`:
-///
-/// → `https://127.0.0.1:1337/api/health`
 fn build_uri(cli: &Cli) -> Result<Uri, Error> {
     let scheme = match cli.security {
         Protocol::Https | Protocol::Mtls | Protocol::Jwt => "https",
         Protocol::Http => "http",
     };
-    let raw = format!("{}://{}{}", scheme, cli.uri, cli.path);
+    let raw = format!("{scheme}://{}{}", cli.uri, cli.path);
     let uri: Uri = raw
         .parse()
         .with_context(|| format!("Invalid target URI '{raw}'"))?;
-    trace!("Built URI: {}", uri);
+    trace!("Built URI: {uri}");
     Ok(uri)
 }
 
@@ -402,348 +1116,76 @@ fn extract_server_name(target: &str) -> &str {
     target.split(':').next().unwrap_or(target)
 }
 
-// =============================================================================
-// HTTP/2 Request Execution
-// =============================================================================
-
-/// Sends a **single HTTP/2** request through the `hyper::Client` and returns
-/// the response body as a `String`.
-///
-/// # Request Construction
-///
-/// - Uses [`prepare_request_builder`] to configure the HTTP method, URI, and
-///   authentication headers.
-/// - Sends a static `"Hello, World!"` body (useful for POST/PUT tests).
-///
-/// # Error Handling
-///
-/// - Non-2xx status codes are converted into `Err(...)` with the response
-///   body included for debugging.
-/// - Network / TLS errors from `hyper` are propagated via `?`.
-async fn do_request_h2(
-    client: &Client<common::client::HttpsConnector<HttpConnector>, Full<Bytes>>,
-    cli: &Cli,
-    jwt_token: Option<&str>,
-    uri: Uri,
-) -> Result<String, Error> {
-    // --- Build the HTTP request ---
-    let body = match cli.method.to_uppercase().as_str() {
-        "POST" | "PUT" | "PATCH" => Full::new(Bytes::from_static(b"Hello, World!")),
-        _ => Full::new(Bytes::new()),
-    };
-
-    let request = prepare_request_builder(cli, jwt_token, &uri)
-        .body(body)
-        .context("Failed to build request")?;
-
-    // trace!("Request: {:#?}", request);
-
-    // --- Send and await the response ---
-    let response = match client.request(request).await {
-        Ok(res) => res,
-        Err(e) => {
-            let mut err_msg = format!("client error: {}", e);
-            let mut current_err: Option<&dyn StdError> = e.source();
-            while let Some(source) = current_err {
-                err_msg.push_str(&format!(" -> {}", source));
-                current_err = source.source();
-            }
-            return Err(anyhow::anyhow!("Request failed: {}", err_msg));
-        }
-    };
-    let status = response.status();
-
-    // Treat non-2xx responses as errors (with body for diagnostics)
-    if !status.is_success() {
-        let (_parts, body) = response.into_parts();
-        let body_bytes = body
-            .collect()
-            .await
-            .context("Failed to read error response body")?
-            .to_bytes();
-        let body_str = String::from_utf8_lossy(&body_bytes);
-        return Err(anyhow::anyhow!(
-            "Request to {uri} failed with status {status}: {body_str}"
-        ));
+/// Computes `(p50_us, p95_us, p99_us)` from a mutable slice of microsecond latency samples.
+fn compute_percentiles_us(samples: &mut [u32]) -> Option<(u32, u32, u32)> {
+    if samples.is_empty() {
+        return None;
     }
-
-    // --- Collect the successful response body ---
-    let (_parts, body) = response.into_parts();
-    let body_bytes = body
-        .collect()
-        .await
-        .context("Failed to read response body")?
-        .to_bytes();
-
-    // Convert body bytes to a UTF-8 String (error if invalid encoding)
-    let body_str =
-        String::from_utf8(body_bytes.to_vec()).context("Response body was not valid UTF-8")?;
-    trace!("Response body: {}", body_str);
-    Ok(body_str)
+    samples.sort_unstable();
+    let idx = |pct: usize| -> u32 {
+        let pos = ((samples.len() - 1) * pct) / 100;
+        samples[pos]
+    };
+    Some((idx(50), idx(95), idx(99)))
 }
 
-// =============================================================================
-// HTTP/3 (QUIC) Path
-// =============================================================================
-
-/// Runs the **HTTP/3** stress-test over a single QUIC connection.
-///
-/// Unlike the HTTP/2 path (which relies on `hyper`'s connection pool), the
-/// HTTP/3 path opens **one** QUIC connection and multiplexes all request
-/// streams over it. This is the native HTTP/3 model and avoids the overhead
-/// of repeated TCP + TLS handshakes.
-///
-/// ## Setup Steps
-///
-/// 1. **TLS config** — Reuses `common::build_tls_client_config` with the
-///    `h3` ALPN protocol (required by QUIC to advertise HTTP/3 support).
-/// 2. **Quinn endpoint** — Creates a client-side QUIC endpoint bound to an
-///    ephemeral UDP port (`0.0.0.0:0`).
-/// 3. **QUIC connection** — Connects to the server using the resolved address
-///    and SNI hostname extracted from `--uri`.
-/// 4. **H3 layer** — Wraps the QUIC connection in `h3_quinn::Connection` and
-///    creates an `h3::client::SendRequest` handle for issuing requests.
-/// 5. **Connection driver** — The `h3` crate requires a background task that
-///    continuously polls the connection state machine (`poll_close`).
-///
-/// ## Concurrency Model
-///
-/// Same sliding-window pattern as [`run_h2`] (via [`run_sliding_window`]), but each
-/// future calls [`do_request_h3`] which clones the `SendRequest` handle
-/// (cheap, reference-counted) and opens a new QUIC stream.
-async fn run_h3(cli: &Cli) -> Result<(), Error> {
-    // ---- Step 1: Build TLS config with "h3" ALPN ----
-    let root_store = common::build_root_store(&cli.ca)?;
-    let mut tls_config =
-        common::build_tls_client_config(root_store, cli.cert.as_deref(), cli.key.as_deref())?;
-    // QUIC mandates the "h3" ALPN to negotiate HTTP/3 during the handshake
-    tls_config.alpn_protocols = vec![b"h3".to_vec()];
-
-    // Convert the rustls ClientConfig into a Quinn-compatible QUIC config
-    let quic_client_config = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
-        .map_err(|e| anyhow::anyhow!("Failed to build QUIC client config: {e}"))?;
-
-    let mut client_config = quinn::ClientConfig::new(Arc::new(quic_client_config));
-    // Optimization: Tune client QUIC transport for higher throughput
-    let mut transport = quinn::TransportConfig::default();
-    transport.max_concurrent_uni_streams(1024u32.into());
-    transport.max_concurrent_bidi_streams(1024u32.into());
-    transport.receive_window(128_000_000u32.into());
-    transport.send_window(128_000_000u64);
-    transport.stream_receive_window(16_000_000u32.into());
-    client_config.transport_config(Arc::new(transport));
-
-    // ---- Step 2: Create QUIC endpoint on an ephemeral UDP port ----
-    let bind_addr = std::net::SocketAddr::from(([0, 0, 0, 0], 0));
-    let mut endpoint = quinn::Endpoint::client(bind_addr)?;
-    endpoint.set_default_client_config(client_config);
-
-    // ---- Step 3: Resolve target address and connect ----
-    // Resolve "host:port" or "[ipv6]:port" to a SocketAddr
-    let server_addr = cli
-        .uri
-        .to_socket_addrs()
-        .context("Could not resolve server URI to a socket address")?
-        .next()
-        .context("No socket address resolved")?;
-
-    let server_name = extract_server_name(&cli.uri);
-
-    trace!("HTTP/3: Connecting to {} ({})", server_name, server_addr);
-
-    // Perform the QUIC handshake (including TLS 1.3 inside QUIC)
-    let quinn_conn = endpoint
-        .connect(server_addr, server_name)?
-        .await
-        .context("QUIC connection failed")?;
-
-    if tracing::enabled!(target: "praeco::tls", tracing::Level::INFO) {
-        let handshake_data = quinn_conn
-            .handshake_data()
-            .and_then(|hd| hd.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
-        let negotiated_alpn = handshake_data
-            .as_ref()
-            .and_then(|d| d.protocol.as_deref())
-            .map(common::sanitize_alpn_bytes)
-            .unwrap_or(std::borrow::Cow::Borrowed("none"));
-        tracing::info!(
-            target: "praeco::tls",
-            role = "client",
-            transport = "quic",
-            remote = %server_addr,
-            sni = %server_name,
-            tls_version = "TLSv1_3",
-            alpn = %negotiated_alpn,
-            "QUIC/TLS handshake negotiated"
-        );
-    }
-
-    // ---- Step 4: Create H3 client over the QUIC connection ----
-    // Wrap the quinn Connection in an h3-quinn adapter
-    let h3_conn = h3_quinn::Connection::new(quinn_conn);
-    // `h3::client::new` returns:
-    //   - `h3_driver`: the connection state machine (must be polled)
-    //   - `send_request`: a clonable handle for issuing new requests
-    let (mut h3_driver, send_request) = h3::client::new(h3_conn)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to create h3 client connection: {e}"))?;
-
-    // ---- Step 5: Spawn the connection driver as a background task ----
-    // The h3 connection driver processes incoming frames, flow-control updates,
-    // and QUIC events. It must run as long as the connection is alive.
-    // When the connection closes normally (H3_NO_ERROR), poll_close returns
-    // the close reason — this is expected, not a real error.
-    tokio::spawn(async move {
-        let e = futures::future::poll_fn(|cx| h3_driver.poll_close(cx)).await;
-        trace!("HTTP/3 connection driver closed: {e}");
-    });
-
-    // ---- Step 6: Sliding-window request loop (same pattern as run_h2) ----
-    let concurrency = cli.num_parallel as usize;
-    let total_requests = cli.num_req as usize;
-
-    // jwt_token and uri must be declared BEFORE the sliding window so they
-    // live long enough for the async requests to borrow them.
-    let jwt_token = read_jwt(cli)?;
-    let uri = build_uri(cli)?;
-
-    let failed = run_sliding_window(total_requests, concurrency, "H3 request failed", || {
-        let uri = uri.clone();
-        let send_request = send_request.clone();
-        let jwt_token_clone = jwt_token.as_deref().map(|s| s.to_string());
-        async move { do_request_h3(&send_request, cli, jwt_token_clone.as_deref(), uri).await }
-    })
-    .await;
-
-    if failed > 0 {
-        return Err(anyhow::anyhow!(
-            "{failed} of {total_requests} H3 requests failed"
-        ));
-    }
-
-    Ok(())
-}
-
-// =============================================================================
-// HTTP/3 Request Execution
-// =============================================================================
-
-/// Sends a **single HTTP/3** request over an existing QUIC connection and
-/// returns the response body as a `String`.
-///
-/// # How It Works
-///
-/// 1. **Clone** the [`SendRequest`](h3::client::SendRequest) handle — this is
-///    cheap (reference-counted) and opens a new QUIC stream.
-/// 2. **Build Request** using [`prepare_request_builder`] and an empty body `()`.
-/// 3. **Send** the request headers via `send_request()`.
-/// 4. **Finish** the send side of the stream (signals "no more data").
-///    For GET requests there is no body; for POST this client sends no body
-///    over H3 (unlike the H2 path which sends `"Hello, World!"`).
-/// 5. **Receive** the response headers via `recv_response()`.
-/// 6. **Read** the response body by looping over `recv_data()` until the
-///    server closes the stream.
-///
-/// # Error Handling
-///
-/// All `h3` errors are wrapped in [`anyhow::Error`] for consistent error
-/// propagation. Under high concurrency, the server may occasionally reset
-/// a stream with `0x0` (H3_NO_ERROR) — this is normal QUIC back-pressure.
-async fn do_request_h3(
-    send_request: &h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
-    cli: &Cli,
-    jwt_token: Option<&str>,
-    uri: Uri,
-) -> Result<String, Error> {
-    // --- Build the HTTP request (headers only, no body for h3) ---
-    // h3 requests have `()` body — data is sent separately via send_data()
-    let request = prepare_request_builder(cli, jwt_token, &uri)
-        .body(())
-        .context("Failed to build h3 request")?;
-
-    // Clone the SendRequest handle to open a fresh QUIC bidirectional stream.
-    // This is the h3 equivalent of opening a new HTTP/2 stream.
-    let mut stream = send_request
-        .clone()
-        .send_request(request)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to send h3 request: {e}"))?;
-
-    // If this is a method with a body, we would send `send_data` here.
-    // For GET requests, the `h3` crate usually closes the send side automatically if there is no body,
-    // but calling `finish()` guarantees the FIN bit is sent.
-    // However, if the server replies instantly and closes its receive stream before our FIN arrives,
-    // we get `Remote reset: 0x0` which is harmless.
-    if matches!(cli.method.to_uppercase().as_str(), "POST" | "PUT" | "PATCH") {
-        if let Err(e) = stream.finish().await {
-            tracing::trace!("Hint: Failed to finish h3 stream (often benign): {e}");
-        }
+/// Formats a microsecond latency value cleanly as `us` (< 1000 us) or `ms` (>= 1000 us).
+fn format_latency_us(us: f64) -> String {
+    if us >= 1_000.0 {
+        format!("{:.2}ms", us / 1_000.0)
     } else {
-        // For GET requests, we just signal FIN
-        let _ = stream.finish().await;
+        format!("{us:.1}us")
     }
-
-    // --- Receive the response ---
-    // Wait for the server to send back the response headers (status, etc.)
-    let response = stream
-        .recv_response()
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to receive h3 response: {e}"))?;
-
-    let status = response.status();
-
-    // Read the response body in chunks until the server signals EOF.
-    // recv_data() returns `impl Buf`, so we use `Buf::chunk()` to get the
-    // underlying byte slice for each frame.
-    let mut body_bytes = Vec::new();
-    while let Some(chunk) = stream
-        .recv_data()
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to read h3 response body: {e}"))?
-    {
-        body_bytes.extend_from_slice(bytes::Buf::chunk(&chunk));
-    }
-
-    // Convert the collected bytes to a UTF-8 string
-    let body_str = String::from_utf8(body_bytes).context("Response body was not valid UTF-8")?;
-
-    // Treat non-2xx responses as errors (same behaviour as the H2 path)
-    if !status.is_success() {
-        return Err(anyhow::anyhow!(
-            "H3 Request to {uri} failed with status {status}: {body_str}"
-        ));
-    }
-
-    Ok(body_str)
 }
 
-// =============================================================================
-// Shared Helpers
-// =============================================================================
+/// Prints throughput and latency percentile statistics after all workers complete.
+///
+/// Preserves the legacy two-line summary format for script compatibility while
+/// appending per-request latency percentiles (`avg`, `p50`, `p95`, `p99`) and payload rate.
+fn print_stats(start: Instant, stats: &StreamStats, concurrency: usize, connections: usize) {
+    let duration = start.elapsed();
+    let secs = duration.as_secs_f64().max(1e-9);
+    let total_requests = stats.completed;
+    let failed = stats.failed;
+    let mean = total_requests as f64 / secs;
+    let per_req_us = if mean > 0.0 { 1_000_000.0 / mean } else { 0.0 };
 
-/// Prepares a partially-constructed HTTP request builder with method, URI,
-/// and configured authentication headers.
-fn prepare_request_builder(
-    cli: &Cli,
-    jwt_token: Option<&str>,
-    uri: &Uri,
-) -> hyper::http::request::Builder {
-    let mut builder = Request::builder()
-        .method(cli.method.to_uppercase().as_str())
-        .uri(uri);
+    let ok_count = total_requests.saturating_sub(failed);
+    let avg_lat_us = if ok_count > 0 {
+        (stats.total_latency_ns as f64 / ok_count as f64) / 1_000.0
+    } else {
+        0.0
+    };
 
-    if cli.security == Protocol::Jwt
-        && let Some(token) = jwt_token
-    {
-        builder = builder.header("Authorization", format!("Bearer {token}"));
-    }
+    let mut samples = stats.latencies_us.clone();
+    let pct_line = if let Some((p50, p95, p99)) = compute_percentiles_us(&mut samples) {
+        let mib = stats.bytes_read as f64 / (1024.0 * 1024.0);
+        let mib_s = mib / secs;
+        format!(
+            "\nLatency: avg={}, p50={}, p95={}, p99={} | Connections: {} | Body read: {:.2} MiB ({:.2} MiB/s)",
+            format_latency_us(avg_lat_us),
+            format_latency_us(f64::from(p50)),
+            format_latency_us(f64::from(p95)),
+            format_latency_us(f64::from(p99)),
+            connections,
+            mib,
+            mib_s,
+        )
+    } else {
+        String::new()
+    };
 
-    builder
+    tracing::info!(
+        "\nDuration: {}ms with {} total requests ({} failed) at concurrency {}\nMean requests per second: {mean:.0}  --> per request: {per_req_us:.1}us{pct_line}",
+        duration.as_millis(),
+        total_requests,
+        failed,
+        concurrency,
+    );
 }
 
-/// A sliding-window task executor.
-/// Keeps up to `concurrency` tasks in flight, running `total_requests` tasks in total,
-/// polling them as they complete, and refilling the window.
+/// Sliding-window task executor retained for unit-tested bounded concurrency primitives.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn run_sliding_window<F, Fut>(
     total_requests: usize,
     concurrency: usize,
@@ -752,67 +1194,38 @@ async fn run_sliding_window<F, Fut>(
 ) -> usize
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<String, Error>>,
+    Fut: std::future::Future<Output = Result<usize, Error>>,
 {
     if concurrency == 0 || total_requests == 0 {
         return 0;
     }
 
     let mut futs = FuturesUnordered::new();
-    let start = Instant::now();
     let mut completed = 0;
     let mut launched = 0;
     let mut failed = 0;
 
-    // Seed the initial batch
     let first_batch = std::cmp::min(concurrency, total_requests);
     for _ in 0..first_batch {
         futs.push(make_future());
         launched += 1;
     }
 
-    // Poll completions and refill until all are done
     while completed < total_requests {
         let Some(res) = futs.next().await else {
             break;
         };
         completed += 1;
-        match res {
-            Ok(_) => {}
-            Err(e) => {
-                failed += 1;
-                error!("{err_prefix}: {e}");
-            }
+        if let Err(e) = res {
+            failed += 1;
+            error!("{err_prefix}: {e}");
         }
-
         if launched < total_requests {
             futs.push(make_future());
             launched += 1;
         }
     }
-
-    print_stats(start, total_requests, failed, concurrency);
     failed
-}
-
-/// Prints throughput statistics after all requests have completed.
-///
-/// Reports:
-/// - Total wall-clock duration in milliseconds.
-/// - Mean requests per second and failed request count.
-/// - Mean latency per request in microseconds.
-fn print_stats(start: Instant, total_requests: usize, failed: usize, concurrency: usize) {
-    let duration = start.elapsed();
-    let secs = duration.as_secs_f64().max(1e-9);
-    let mean = total_requests as f64 / secs;
-    tracing::info!(
-        "\nDuration: {}ms with {} total requests ({} failed) at concurrency {}\nMean requests per second: {mean:.0}  --> per request: {:.1}us",
-        duration.as_millis(),
-        total_requests,
-        failed,
-        concurrency,
-        1_000_000. / mean
-    );
 }
 
 #[cfg(test)]
@@ -820,10 +1233,122 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_cli_rejects_zero_num_parallel() {
+    fn test_cli_rejects_zero_num_parallel_connections_and_streams() {
         assert!(Cli::try_parse_from(["client", "--num-parallel", "0"]).is_err());
-        let ok = Cli::try_parse_from(["client", "--num-parallel", "1"]).expect("1 is valid");
-        assert_eq!(ok.num_parallel, 1);
+        assert!(Cli::try_parse_from(["client", "--connections", "0"]).is_err());
+        assert!(Cli::try_parse_from(["client", "--streams", "0"]).is_err());
+
+        let ok = Cli::try_parse_from([
+            "client",
+            "--num-parallel",
+            "64",
+            "--connections",
+            "16",
+            "--streams",
+            "32",
+            "-d",
+            "5s",
+            "--body",
+            r#"{"ping":"praeco"}"#,
+            "--content-type",
+            "application/json",
+        ])
+        .expect("valid benchmark CLI args");
+        assert_eq!(ok.num_parallel, 64);
+        assert_eq!(ok.connections, Some(16));
+        assert_eq!(ok.streams, Some(32));
+        assert_eq!(ok.duration.as_deref(), Some("5s"));
+    }
+
+    #[test]
+    fn test_parse_duration_units_and_zero_rejection() {
+        assert_eq!(parse_duration("5s").unwrap(), Duration::from_secs(5));
+        assert_eq!(parse_duration("250ms").unwrap(), Duration::from_millis(250));
+        assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
+        assert_eq!(parse_duration("7").unwrap(), Duration::from_secs(7));
+        assert!(parse_duration("0s").is_err());
+        assert!(parse_duration("0ms").is_err());
+        assert!(parse_duration("").is_err());
+        assert!(parse_duration("abc").is_err());
+    }
+
+    #[test]
+    fn test_plan_workload_diagnostic_vs_multi_connection_benchmark() {
+        // 1. Small diagnostic run (`-i 1`) stays on 1 connection
+        let cli_single = Cli::try_parse_from(["client", "-i", "1"]).unwrap();
+        let plan_single = plan_workload(&cli_single).unwrap();
+        assert_eq!(plan_single.connections, 1);
+        assert_eq!(plan_single.quotas_per_worker, vec![1]);
+
+        // 2. Explicit `--connections 8 --streams 32 -d 3s` gives 8 * 32 = 256 total concurrency
+        let cli_bench = Cli::try_parse_from([
+            "client",
+            "--connections",
+            "8",
+            "--streams",
+            "32",
+            "-d",
+            "3s",
+        ])
+        .unwrap();
+        let plan_bench = plan_workload(&cli_bench).unwrap();
+        assert_eq!(plan_bench.mode, RunMode::Duration(Duration::from_secs(3)));
+        assert_eq!(plan_bench.connections, 8);
+        assert_eq!(plan_bench.streams_per_worker, vec![32; 8]);
+        assert_eq!(plan_bench.total_concurrency, 256);
+
+        // 3. Exact quota splitting across connections (`-i 10 --connections 3`)
+        let cli_split =
+            Cli::try_parse_from(["client", "-i", "10", "--connections", "3", "--num-parallel", "9"])
+                .unwrap();
+        let plan_split = plan_workload(&cli_split).unwrap();
+        assert_eq!(plan_split.connections, 3);
+        assert_eq!(plan_split.quotas_per_worker.iter().sum::<usize>(), 10);
+        assert_eq!(plan_split.streams_per_worker, vec![3, 3, 3]);
+    }
+
+    #[test]
+    fn test_prepared_request_zero_alloc_cloning_and_headers() {
+        let cli_get = Cli::try_parse_from(["client", "-s", "http", "-u", "127.0.0.1:18180", "-p", "/"])
+            .unwrap();
+        let prep_get = PreparedRequest::from_cli(&cli_get).unwrap();
+        assert!(!prep_get.has_body);
+        assert!(prep_get.headers.is_empty());
+        let req_get = prep_get.make_hyper_request();
+        assert_eq!(req_get.method(), Method::GET);
+        assert_eq!(req_get.uri(), "http://127.0.0.1:18180/");
+
+        let cli_post = Cli::try_parse_from([
+            "client",
+            "-s",
+            "http",
+            "-m",
+            "post",
+            "--body",
+            r#"{"k":1}"#,
+            "--content-type",
+            "application/json",
+        ])
+        .unwrap();
+        let prep_post = PreparedRequest::from_cli(&cli_post).unwrap();
+        assert!(prep_post.has_body);
+        assert_eq!(prep_post.body.as_ref(), br#"{"k":1}"#);
+        let req_post = prep_post.make_hyper_request();
+        assert_eq!(req_post.method(), Method::POST);
+        assert_eq!(
+            req_post.headers().get(CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+    }
+
+    #[test]
+    fn test_compute_percentiles_us() {
+        assert_eq!(compute_percentiles_us(&mut []), None);
+        let mut samples: Vec<u32> = (1..=100).rev().collect();
+        let (p50, p95, p99) = compute_percentiles_us(&mut samples).unwrap();
+        assert_eq!(p50, 50);
+        assert_eq!(p95, 95);
+        assert_eq!(p99, 99);
     }
 
     #[test]
@@ -839,8 +1364,8 @@ mod tests {
     #[tokio::test]
     async fn test_run_sliding_window_zero_concurrency_returns_immediately() {
         let failed = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            run_sliding_window(10, 0, "err", || async { Ok(String::new()) }),
+            Duration::from_secs(1),
+            run_sliding_window(10, 0, "err", || async { Ok(0usize) }),
         )
         .await
         .expect("run_sliding_window with concurrency=0 must not spin");
@@ -849,15 +1374,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_run_sliding_window_counts_failures() {
-        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::new(AtomicUsize::new(0));
         let failed = run_sliding_window(5, 2, "test err", || {
             let c = count.clone();
             async move {
-                let idx = c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let idx = c.fetch_add(1, Ordering::Relaxed);
                 if idx.is_multiple_of(2) {
                     Err(anyhow::anyhow!("boom"))
                 } else {
-                    Ok("ok".to_string())
+                    Ok(42usize)
                 }
             }
         })

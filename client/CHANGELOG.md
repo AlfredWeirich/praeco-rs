@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+* **Multi-Connection HTTP/2 & HTTP/3 Benchmark Engine (`src/mtls_client.rs`, `Cargo.toml`):**
+  * Added `--connections <C>` (`--conns`), `--streams <S>` (`--streams-per-conn`), `-d / --duration <DURATION>` (`5s`, `500ms`, `1m`), `--no-warmup`, `--body <BODY>`, and `--content-type <MIME>` CLI options while preserving full backward compatibility with existing flags (`-i`, `--num-parallel`, `-s`, `-v`, `-u`, `-p`, `-m`).
+  * Enabled `mimalloc` as the global allocator, synchronized worker startup via a handshake `Barrier` (excluding TCP/TLS/QUIC handshake setup from steady-state throughput timing), and added lock-free per-stream latency percentile reporting (`avg`, `p50`, `p95`, `p99`) and payload read throughput (`MiB/s`).
+  * Added request body transmission (`stream.send_data`) for `POST`/`PUT`/`PATCH` over HTTP/3 (`-v h3`).
+
+### Changed
+* **Direct Per-Worker `http2::SendRequest` & Zero-Allocation Hot Path (`src/mtls_client.rs`):**
+  * Replaced the single shared `hyper_util::Client` pool and `FuturesUnordered` queue with `C` independent Tokio worker tasks, each driving `S` persistent stream loops directly over its own `hyper::client::conn::http2::SendRequest` (with 1 MiB stream / 4 MiB connection windows, `TCP_NODELAY`, `h2c` prior knowledge on `-s http`, and automatic `http/1.1` ALPN fallback on TLS).
+  * Pre-built `Method`, `Uri`, `HeaderMap` (`Authorization`, `Content-Type`), and `Bytes` payloads once at startup (`PreparedRequest`), replaced synchronous DNS resolution with async `tokio::net::lookup_host`, and drained response bodies zero-copy without heap-cloning or UTF-8 decoding unless `TRACE` logging is active or a non-2xx status occurs.
+
 ---
 
 ## [0.6.0] - 2026-12-07

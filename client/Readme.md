@@ -1,31 +1,26 @@
 # praeco-client
 
-**praeco-client** is a high-performance command-line HTTP/gRPC client designed to interact with and test the `praeco-rs` API Gateway.
+**praeco-client** is a high-performance, multi-connection HTTP/2 (`h2` / `h2c`) and HTTP/3 (QUIC) load-testing and diagnostic CLI client designed to interact with and benchmark the `praeco-rs` API Gateway.
 
 *(The name **praeco** comes from Latin, meaning "herald" or "crier" — just as a historical herald controlled the flow of information and announced messages to the public, this gateway acts as the sovereign announcer and gatekeeper for your network traffic).*
 
-> **Note:** This crate is part of the [praeco-rs](https://github.com/AlfredWeirich/praeco-rs) project — an ultra-fast, highly configurable, and secure API Gateway and Reverse Proxy written in Rust. Check out the main repository to see how all the pieces fit together!
+> **Note:** This crate is part of the [praeco-rs](https://github.com/AlfredWeirich/praeco-rs) project — an ultra-fast, highly configurable, and secure API Gateway and Reverse Proxy written in Rust.
 
 ## Features
 
-- **mTLS Support**: Easily perform mutual TLS authentication by providing client certificates and private keys.
-- **Next-Generation Protocols**: Full support for HTTP/2 and HTTP/3 (QUIC) connections.
-- **Validated Concurrency**: Rejects `--num-parallel 0` fail-fast via `clap` validation and guards empty connection pools in sliding-window benchmarks against busy-loops.
-- **Diagnostics**: Built-in integration with OpenTelemetry and `tracing` to log connection metrics and request flows.
+- **Zero-Trust Auth Modes (`-s`)**: Supports plaintext `http` (`h2c` prior knowledge), `https`, `jwt` (`Authorization: Bearer`), and `mtls` (client certificate + custom OIDs).
+- **Multi-Connection HTTP/2 & HTTP/3 Sharding (`--connections`, `--streams`)**: Spawns independent Tokio worker tasks, each owning its own dedicated `hyper::client::conn::http2::SendRequest` or QUIC/HTTP/3 connection without shared connection-pool mutex contention or per-request `FuturesUnordered` allocations.
+- **Zero-Allocation Hot Path & `mimalloc`**: Pre-parses HTTP method, URI, headers, and `Bytes` payload once at startup and drains response frames zero-copy.
+- **Time-Boxed (`-d`) & Count-Based (`-i`) Benchmarks with Percentiles**: Reports throughput (`req/s`) alongside lock-free `avg`, `p50`, `p95`, and `p99` request latencies.
+- **TLS / PQC Handshake Observability (`praeco::tls`)**: Logs negotiated TLS 1.3 / PQC (`X25519MLKEM768`) and QUIC parameters under the dedicated `praeco::tls` tracing target.
 
 ## Usage
-
-You can run the client from the workspace root:
 
 ```bash
 cargo run -p praeco-client --release -- --help
 ```
 
-Use it to securely test your gateway routes that are protected by zero-trust OID-based RBAC policies.
-
 ### TLS / PQC Handshake Log Filtering (`praeco::tls`)
-
-Negotiated TLS and QUIC handshake logs (`tls_version`, `cipher_suite`, `kx_group`, `pqc`, `alpn`, `handshake`) are emitted under the dedicated tracing target `praeco::tls` and can be filtered independently via `RUST_LOG` (defaulting to `info` when `RUST_LOG` is unset):
 
 ```bash
 # Mute TLS/QUIC handshake logs during high-concurrency load tests:
@@ -35,45 +30,49 @@ RUST_LOG="info,praeco::tls=warn" cargo run -p praeco-client --release -- ...
 RUST_LOG="warn,praeco::tls=info" cargo run -p praeco-client --release -- ...
 ```
 
-## Example (CLI)
+## Examples
 
-Below is an example of issuing an HTTP/3 (QUIC) POST request with mutual TLS (mTLS) certificates attached:
-
+### 1. High-Throughput HTTP/2 (`h2c`) Benchmark (64 Connections × 128 Streams for 5s)
 ```bash
-# Send an HTTP/3 request to the gateway
-$ cargo run -p praeco-client --release -- \
-    --http3 \
-    --cert client_certs/client.cert.pem \
-    --key client_certs/client.key.pem \
-    --cacert server_certs/self_signed/myca.pem \
-    -X POST \
-    -d '{"status": "testing"}' \
-    https://127.0.0.1:1337/api/update
+cargo run -p praeco-client --release -- \
+  -s http -v h2 \
+  -u 127.0.0.1:18180 -p / \
+  --connections 64 --streams 128 -d 5s
 ```
 
-## Example (Rust Integration)
+### 2. Mutual TLS (mTLS) HTTP/3 (QUIC) `POST` Request with JSON Body
+```bash
+cargo run -p praeco-client --release -- \
+  -s mtls -v h3 \
+  --ca ../certs/relay/public_ca.pem \
+  -c ../certs/relay/praeco_client.pem \
+  -k ../certs/relay/praeco_client.key \
+  -m POST \
+  --content-type "application/json" \
+  --body '{"status":"testing"}' \
+  -u 127.0.0.1:8443 -p /api/update -i 100
+```
 
-You can script the client within Rust tests to verify the gateway:
+## Rust Integration Example
 
-```rust
+```rust,no_run
 use std::process::Command;
 
 fn main() {
-    // Execute the client CLI programmatically
     let output = Command::new("cargo")
         .args([
             "run", "-p", "praeco-client", "--release", "--",
-            "--http3",
-            "--cert", "client_certs/client.cert.pem",
-            "--key", "client_certs/client.key.pem",
-            "--cacert", "server_certs/self_signed/myca.pem",
-            "-X", "GET",
-            "https://127.0.0.1:1337/help"
+            "-s", "https",
+            "-v", "h3",
+            "--ca", "../certs/relay/public_ca.pem",
+            "-u", "127.0.0.1:8443",
+            "-p", "/healthz",
+            "-i", "1",
         ])
         .output()
         .expect("Failed to execute praeco-client");
 
     println!("Client Exit Status: {}", output.status);
-    println!("Response:\n{}", String::from_utf8_lossy(&output.stdout));
+    println!("Output:\n{}", String::from_utf8_lossy(&output.stdout));
 }
 ```

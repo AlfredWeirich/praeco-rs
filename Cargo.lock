@@ -2068,10 +2068,12 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "mimalloc",
  "praeco-common",
  "quinn",
  "rustls",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
 ]
