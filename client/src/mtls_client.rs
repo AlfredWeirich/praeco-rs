@@ -329,10 +329,13 @@ fn build_h2_client(
     };
 
     // Configure the shared pool.
+    // Over plaintext HTTP (`-s http -v h2`), enable `http2_only` (h2c prior knowledge)
+    // so HTTP/2 is actually used instead of silently falling back to HTTP/1.1.
+    // Over TLS (`https`/`mtls`/`jwt`), keep ALPN negotiation enabled.
     let pool_config = common::client::ClientPoolConfig {
         idle_timeout: None,
         max_idle_per_host: Some(1024),
-        http2_only: false,
+        http2_only: matches!(cli.security, Protocol::Http) && cli.http_version == HttpVersion::H2,
         ..Default::default()
     };
 

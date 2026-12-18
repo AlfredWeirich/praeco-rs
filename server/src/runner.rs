@@ -628,6 +628,7 @@ async fn serve_listeners(
                                     continue;
                                 }
                             };
+                            let _ = stream.set_nodelay(true);
                             let dynamic_stack = dynamic_stack.clone();
                             let conn_token = server_token.clone();
                             let oid_mapping = live_oid_mapping.clone();

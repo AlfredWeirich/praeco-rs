@@ -1,0 +1,26 @@
+# Pure-performance Praeco baseline:
+# - Echo service (in-memory zero-copy GET / & body echo POST /)
+# - Zero optional middleware layers (`enabled = []`)
+# - Zero logging & tracing overhead (`log_stdout = false`, no `log_dir`, `enable_opentelemetry = false` -> `NoSubscriber`)
+enable_opentelemetry = false
+log_stdout = false
+
+[cache]
+enabled = false
+
+[[Server]]
+name = "bench_echo"
+ip = "127.0.0.1"
+port = 18180
+protocol = "http"
+authentication = "None"
+service = "Echo"
+enabled = true
+graceful_shutdown_timeout_seconds = 1
+
+[Server.connection_limits]
+max_connections = 10000
+max_connections_per_ip = 2048
+
+[Server.Layers]
+enabled = []
