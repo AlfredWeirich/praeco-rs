@@ -68,6 +68,9 @@ Designed for zero-trust enterprise environments, it combines deep mTLS/JWT/OID R
 > **Where it falls short**: `praeco-rs` is a feature-rich Zero-Trust API Gateway, but has a few current limitations to keep in mind.
 
 - **No Per-Client Audience Authorization in the IdP**: The JWT `aud` claim only marks the target application (`?aud=...` is mandatory since `v0.8.3` and validated against `allowed_audiences`). The IdP does not restrict *which* client certificate may obtain *which* audience: every holder of a valid, non-revoked client certificate can request any listed audience. Effective permissions are still governed by roles (`oids`) and the target service's RBAC. See section [6.1](#61-per-client-audience-restriction-via-claims-webhook-idp) on the roadmap.
+
+- **No Automatic Guard Against System CA Bundles in `ssl_client_ca`**: Although `praeco-rs` never loads the OS trust store or public `webpki-roots` into its mTLS verifier (always starting from an empty `RootCertStore`), it trusts every CA certificate inside the PEM file(s) configured via `[[Server.client_certs]].ssl_client_ca`. Accidentally pointing `ssl_client_ca` to a system CA bundle (e.g. `/etc/ssl/certs/ca-certificates.crt`) would allow any certificate issued by a public CA to complete the TLS handshake (even though OID-based RBAC would still reject unauthorized roles). Always ensure `ssl_client_ca` references exclusively your private CA certificate(s).
+
 - **Community & Maturity**: Pingora is backed by Cloudflare processing trillions of requests. `praeco-rs` is currently a bespoke, highly specialized enterprise solution. While its core leverages production-ready crates (`hyper`, `tower`), the proxy itself lacks the widespread community testing of older proxies.
 
 ---
