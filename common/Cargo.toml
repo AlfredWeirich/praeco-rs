@@ -1,9 +1,9 @@
 [package]
 name = "praeco-common"
-version = "0.8.0"   
+version = "0.8.0"
 edition.workspace = true
 rust-version.workspace = true
-description = "Standalone Zero-Trust networking, strict TLS/mTLS & PQC inspection, X.509/CRL validation, Ed25519 JWT, and HAProxy PROXY Protocol v2 toolkit for Rust (shared across the Praeco workspace)"
+description = "Standalone Zero-Trust networking, strict TLS/mTLS & PQC inspection, X.509/CRL validation, Ed25519 JWT, and HAProxy PROXY Protocol v2 toolkit for Rust"
 readme = "Readme.md"
 license.workspace = true
 authors.workspace = true

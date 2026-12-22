@@ -410,12 +410,15 @@ async fn read_proxy_v2_from_fixed_header<R: AsyncRead + Unpin>(
                 raw_tlvs,
             })
         }
-        _ => Ok(ProxyV2Header {
-            command,
-            transport,
-            addresses: None,
-            raw_tlvs: payload,
-        }),
+        _ => {
+            validate_tlv_framing(&payload)?;
+            Ok(ProxyV2Header {
+                command,
+                transport,
+                addresses: None,
+                raw_tlvs: payload,
+            })
+        }
     }
 }
 
@@ -772,6 +775,18 @@ mod tests {
         assert_eq!(parsed.command, ProxyV2Command::Proxy);
         assert_eq!(parsed.transport, ProxyV2Transport::Unspecified);
         assert_eq!(parsed.addresses, None);
+
+        // PROXY + UNSPEC (0x00) with truncated trailing TLV must fail closed
+        let mut unspec_bad_tlv = unspec.to_vec();
+        unspec_bad_tlv[14..16].copy_from_slice(&(2u16).to_be_bytes());
+        unspec_bad_tlv.extend_from_slice(&[PP2_TYPE_ALPN, 0x00]); // < 3-byte TLV header
+        let err = read_proxy_v2_header(&mut Cursor::new(unspec_bad_tlv))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ProxyProtocolError::TruncatedPayload { expected: 3, got: 2 }
+        ));
     }
 
     #[tokio::test]

@@ -2,12 +2,31 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 //! # `praeco-common` — Zero-Trust Networking, TLS/PQC, X.509, JWT & PROXYv2 Toolkit
 //!
-//! Standalone, fail-closed infrastructure primitives shared across the `praeco-rs`
-//! ecosystem and designed for general-purpose Rust services, reverse proxies, and
-//! gRPC backends. Uses typed `thiserror` domain errors throughout (zero `anyhow`
-//! dependency).
+//! Standalone, fail-closed networking, PKI, and authentication primitives extracted
+//! from `praeco-rs` for reverse proxies, API gateways, L4/L7 relays, internal
+//! microservices, and gRPC backends.
+//!
+//! ## Core Capabilities
+//!
+//! - **Strict TLS / mTLS & Post-Quantum (`ML-KEM`) Visibility (`tls`, `tls-inspect`, `client`):**
+//!   Isolated private-PKI root stores, file and in-memory PEM loaders, zero-copy handshake &
+//!   `X25519MLKEM768` inspection, SHA-256 cert fingerprints, and a TLS-instrumented `hyper`
+//!   HTTP/1.1 + HTTP/2 (gRPC) client pool.
+//! - **X.509 Identity, Custom OIDs & Fail-Closed CRLs (`x509`, `crl`):** Single-pass leaf
+//!   inspection (CN, DNS/IP SANs, validity, normalized serials, custom & 128-bit UUID OIDs
+//!   `2.25.*`), strict CRL parsing, expiry enforcement, and revocation checks.
+//! - **Hardened Ed25519 (`EdDSA`) JWTs (`jwt`):** 4 KiB pre-crypto caps, O(1) `kid` rotation,
+//!   mandatory `jti`, RFC 7235 `Bearer` extraction, and built-in or generic custom claims.
+//! - **Edge & Reverse-Proxy Networking (`net`, `proxy-protocol`):** Right-to-left
+//!   `X-Forwarded-For` & RFC 7239 `Forwarded`, IPv6 subnet canonicalization, control-char
+//!   sanitization, and HAProxy PROXY-Protocol v2 (`PROXY`, `LOCAL`, TLVs, `PrefixedStream`).
+//! - **Ephemeral Runtime Test PKI (`test-pki`):** On-the-fly CAs, dynamic server/client certs
+//!   with DER `UTF8String` OIDs, dynamic CRLs, and Ed25519 keypairs without `openssl`.
 //!
 //! ## Modules & Feature Flags
+//!
+//! Use `default-features = false` for the pure synchronous core (`net`, `config_path`) with
+//! zero Tokio/async dependencies (MSRV: Rust 1.88+, Edition 2024).
 //!
 //! | Module | Cargo Feature | Dependencies Added | Purpose |
 //! |--------|---------------|--------------------|---------|
@@ -19,7 +38,7 @@
 //! | `tls` | `tls-inspect` / `tls` *(default)* | `rustls` (+ `webpki-roots` for `tls`) | Strict PKI vs. WebPKI root stores, file & in-memory PEM loaders, `CertifiedKey`, SHA-256 fingerprint, and zero-copy PQC handshake inspection. |
 //! | `client` | `client` *(default, implies `tls`)* | `hyper`, `hyper-rustls`, `hyper-util`, `tower`, `tracing` | TLS-instrumented `HttpsConnector` and pre-configured Hyper HTTP/1.1 + HTTP/2 client pool. |
 //! | `jwt` | `jwt` *(default)* | `jsonwebtoken`, `serde` | Hardened Ed25519 (`EdDSA`) JWT signing/verification, O(1) `kid` rotation, RFC 7235 `Bearer` parsing, and generic custom claims. |
-//! | `test_pki` | `test-pki` | `rcgen`, `tempfile`, `time` | Ephemeral runtime PKI (CAs, dynamic server/client certs with SANs/OIDs, CRLs, Ed25519 JWT keys) without `openssl`. |
+//! | `test_pki` | `test-pki` | `rcgen`, `tempfile`, `time` | Ephemeral runtime PKI (CAs, dynamic server/client certs with DER `UTF8String` OIDs, dynamic CRLs, Ed25519 JWT keys) without `openssl`. |
 
 #[cfg(feature = "client")]
 pub mod client;

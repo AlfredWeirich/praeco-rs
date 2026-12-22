@@ -18,9 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   * Added optional `RelayConfig.log_stdout: Option<bool>` (default `true`, helper `RelayConfig::log_stdout_enabled()`) to disable ANSI stdout logging in file-only (`log_dir`), OTLP-only (`enable_opentelemetry = true`), or completely silent deployments.
   * Installed `tracing::subscriber::NoSubscriber` when all three sinks (`stdout`, `log_dir`, OTLP) are disabled so callsites cache `Interest::never()` with zero span-slab allocations.
 
+* **Single-Pass mTLS + CRL Startup (`src/tls.rs`, `src/lib.rs`, `src/main.rs`):**
+  * Added `setup_mtls_acceptor_and_crl_watcher` to build the initial mTLS `TlsAcceptor` and seed the periodic/`SIGHUP` CRL reload watcher from a single CRL file read, eliminating duplicate startup disk I/O and the startup TOCTOU window between the TLS acceptor and serial denylist.
+
 ### Changed
-* **Upgraded to `praeco-common 0.8.0` & Deduplicated X.509/CRL/Fingerprint Helpers (`src/tls.rs`):**
-  * Delegated `cert_sha256_fingerprint`, `extract_cert_expiry_and_serial`, `extract_allowed_snis`, and PEM CRL loading (`load_crls_file`) directly to `praeco-common` while preserving all existing public function signatures.
+* **Upgraded to `praeco-common 0.8.0` & Deduplicated X.509/CRL/Fingerprint Helpers (`src/tls.rs`, `Cargo.toml`):**
+  * Delegated `cert_sha256_fingerprint`, `extract_cert_expiry_and_serial`, `extract_allowed_snis`, and PEM CRL loading (`load_crls_file`) directly to `praeco-common` while preserving all existing public function signatures, and pruned unused direct dependencies (`rustls-pki-types`, `tonic`, `x509-parser`).
 * Migrated `rustls` `ServerConfig` and `WebPkiClientVerifier` builders to `builder_with_provider()` for `rustls 0.23.49+` compatibility without deprecation warnings.
 
 ---

@@ -9,24 +9,24 @@ Originally extracted from the [praeco-rs](https://github.com/AlfredWeirich/praec
 
 ### Core Capabilities
 
-- **Strict TLS / mTLS & Post-Quantum (`ML-KEM`) Visibility (`tls`, `tls-inspect`, `client`):** Build `rustls` client/mTLS configs with strict private-PKI isolation (a custom CA never silently merges public WebPKI roots), inspect negotiated TLS versions, ALPN, peer certs, and hybrid PQC key exchanges (`X25519MLKEM768` / `ML-KEM`), and run a TLS-instrumented `hyper` HTTP/1.1 + HTTP/2 (gRPC) client pool.
-- **X.509 Identity, Custom OIDs & Fail-Closed CRLs (`x509`, `crl`):** Single-pass leaf-certificate inspection (CN, DNS SANs, validity/expiry checks, SHA-256 fingerprints, normalized serials), custom X.509 OID extraction (including 128-bit UUID OIDs `2.25.*` for certificate-bound roles/attributes), and strict CRL parsing, expiry enforcement, and revocation checks.
+- **Strict TLS / mTLS & Post-Quantum (`ML-KEM`) Visibility (`tls`, `tls-inspect`, `client`):** Build `rustls` client/mTLS configs with strict private-PKI isolation (a custom CA never silently merges public WebPKI roots), inspect negotiated TLS versions, cipher suites, ALPN, handshake kind (`Full`/`Resumed`), SHA-256 certificate fingerprints, and hybrid PQC key exchanges (`X25519MLKEM768` / `ML-KEM`), and run a TLS-instrumented `hyper` HTTP/1.1 + HTTP/2 (gRPC) client pool.
+- **X.509 Identity, Custom OIDs & Fail-Closed CRLs (`x509`, `crl`):** Single-pass leaf-certificate inspection (CN, DNS & IP SANs, validity/expiry checks, normalized serials), custom X.509 OID extraction (including 128-bit UUID OIDs `2.25.*` for certificate-bound roles/attributes), and strict CRL parsing, expiry enforcement, and revocation checks.
 - **Hardened Ed25519 (`EdDSA`) JWTs (`jwt`):** Sign and verify Ed25519 JWTs with 4 KiB pre-crypto size caps, O(1) `kid` key-slot routing for zero-downtime key rotation, mandatory `jti` support, and both built-in claims and generic custom claim structs.
 - **Edge & Reverse-Proxy Networking (`net`, `proxy-protocol`):** Spoofing-resistant right-to-left `X-Forwarded-For` and RFC 7239 `Forwarded` parsing, IPv6 `/64` (or custom-prefix) canonicalization and IPv4-mapped unwrapping for rate limiting, log/header control-char sanitization, and full HAProxy PROXY-Protocol v2 (`PROXY`, `LOCAL`, TLVs, and `PrefixedStream` auto-fallback).
-- **Ephemeral Runtime Test PKI (`test-pki`):** Mint throwaway CAs, server/client certificates with custom OIDs, CRLs, and Ed25519 keypairs in memory during tests — no checked-in `.pem` fixtures and no `openssl` CLI required.
+- **Ephemeral Runtime Test PKI (`test-pki`):** Mint throwaway CAs, server/client certificates with DER `UTF8String` custom OIDs, dynamic CRLs, and Ed25519 keypairs on the fly during tests (auto-cleaned `TempDir` + in-memory PEM keys) — no checked-in `.pem` fixtures and no `openssl` CLI required.
 
 ### Who Is This For?
 
 - **Reverse proxies, API gateways, L4/L7 relays & ingress controllers** that need PROXY-Protocol v2, spoofing-safe client IP extraction, strict mTLS, and TLS/PQC handshake telemetry.
 - **Internal microservices & gRPC backends (`hyper`, `tonic`, `axum`, `tower`)** operating in a private PKI or zero-trust mesh that need mTLS client pools, X.509 OID-based authorization, CRL revocation checks, or Ed25519 JWT validation with key rotation.
 - **Cloud-native & Kubernetes services** that load certificates, keys, and CRLs from memory (Kubernetes Secrets, Vault, env vars) as well as disk files.
-- **Any Rust project testing TLS, mTLS, CRLs, or Ed25519 JWTs** that wants `praeco-common` with `features = ["test-pki"]` as a lightweight `[dev-dependencies]` fixture generator.
+- **Any Rust project testing TLS, mTLS, CRLs, or Ed25519 JWTs** that wants `praeco-common` with `default-features = false, features = ["test-pki"]` as a lightweight `[dev-dependencies]` fixture generator.
 
 ### Design Principles
 
 - **Fail-closed by default:** Strict private-PKI isolation, malformed header/TLV/DER rejection, pre-crypto JWT size caps, and explicit opt-in for public WebPKI roots.
 - **File & in-memory PEM parity:** Every cert, key, CRL, and Ed25519 loader accepts both filesystem paths and `&[u8]` PEM slices.
-- **Pay only for what you use:** Granular Cargo features (`default-features = false` has zero Tokio/async dependencies) and typed `thiserror` domain errors throughout (no `anyhow`).
+- **Pay only for what you use:** Granular Cargo features (`default-features = false` has zero Tokio/async dependencies), typed `thiserror` domain errors throughout (no `anyhow`), and **MSRV: Rust 1.88+** (Edition 2024).
 
 ---
 
@@ -44,7 +44,7 @@ Originally extracted from the [praeco-rs](https://github.com/AlfredWeirich/praec
 | **`tls`** *(default)* | `tls-inspect` | `rustls-pki-types`, `webpki-roots` | `tls`: `TlsError`, `load_certs*`, `load_single_key*`, `load_certified_key*`, `build_root_store*`, `build_root_store_with_webpki*`, `build_tls_client_config*` |
 | **`jwt`** *(default)* | — | `jsonwebtoken`, `serde` | `jwt`: `JwtError`, `Claims` (+ builders), `JwtVerifyOptions`, `extract_bearer_token*`, `load_*_key*`, `*_key_from_pem`, `sign_jwt*`, `verify_jwt*`, generic `sign_jwt_claims` / `verify_jwt_claims<T>` |
 | **`client`** *(default)* | `tls` | `hyper`, `hyper-rustls`, `hyper-util`, `tower`, `tracing` | `client`: TLS-instrumented `HttpsConnector` (`praeco::tls`), `ClientPoolConfig` (`http2_grpc()`, `low_latency()`, `.with_*`), `build_hyper_client` |
-| **`test-pki`** | — | `rcgen`, `tempfile`, `time` | `test_pki::TestPki`: ephemeral runtime CAs, dynamic `issue_server_cert`, `issue_client_cert_with_oids`, CRLs, and `generate_ed25519_keypair_pem` (no `openssl` CLI needed) |
+| **`test-pki`** | — | `rcgen`, `tempfile`, `time` | `test_pki::TestPki`: ephemeral runtime CAs, dynamic `issue_server_cert`, `issue_client_cert_with_oids`, `encode_der_utf8_string`, `issue_crl`, and `generate_ed25519_keypair_pem` (no `openssl` CLI needed) |
 
 ### Installation Examples
 
@@ -65,19 +65,19 @@ praeco-common = { version = "0.8", default-features = false, features = ["crl", 
 [dependencies]
 praeco-common = { version = "0.8", default-features = false, features = ["jwt"] }
 
-# 5. Ephemeral runtime PKI & Ed25519 keys for integration tests (no checked-in certs or openssl)
+# 5. Lightweight ephemeral runtime PKI & Ed25519 fixture generator for integration tests (zero Tokio/hyper/openssl)
 [dev-dependencies]
-praeco-common = { version = "0.8", features = ["test-pki"] }
+praeco-common = { version = "0.8", default-features = false, features = ["test-pki"] }
 ```
 
 ---
 
 ## Examples
 
-Every example below is also provided as a standalone runnable file under [`examples/`](examples/) (`cargo run -p praeco-common --all-features --example <name>`).
+Every example below is also provided as a standalone runnable file under [`common/examples/`](https://github.com/AlfredWeirich/praeco-rs/tree/main/common/examples) (`cargo run -p praeco-common --all-features --example <name>`).
 
 ### 1. Client IP Canonicalization, XFF / RFC 7239 `Forwarded` & Control-Char Sanitizing
-*Always available (`default-features = false`) — full example: [`examples/ip_and_forwarding.rs`](examples/ip_and_forwarding.rs)*
+*Always available (`default-features = false`) — full example: [`examples/ip_and_forwarding.rs`](https://github.com/AlfredWeirich/praeco-rs/blob/main/common/examples/ip_and_forwarding.rs)*
 
 ```rust
 use std::net::IpAddr;
@@ -104,7 +104,7 @@ let safe_log = sanitize_control_chars("role\x1b[31m_admin\r\n");
 ```
 
 ### 2. HAProxy PROXY-Protocol v2 (`PROXY`, `LOCAL`, TLVs & `PrefixedStream` Fallback)
-*Requires feature `proxy-protocol` (default) — full example: [`examples/proxy_protocol_v2.rs`](examples/proxy_protocol_v2.rs)*
+*Requires feature `proxy-protocol` (default) — full example: [`examples/proxy_protocol_v2.rs`](https://github.com/AlfredWeirich/praeco-rs/blob/main/common/examples/proxy_protocol_v2.rs)*
 
 ```rust
 use std::io::Cursor;
@@ -129,7 +129,7 @@ let local_hdr = read_proxy_v2_header(&mut Cursor::new(encode_proxy_v2_local().to
 ```
 
 ### 3. Strict Private-PKI mTLS & Hyper HTTP/1.1 + HTTP/2 (gRPC) Client Pool
-*Requires feature `client` — full example: [`examples/mtls_hyper_client.rs`](examples/mtls_hyper_client.rs)*
+*Requires feature `client` — full example: [`examples/mtls_hyper_client.rs`](https://github.com/AlfredWeirich/praeco-rs/blob/main/common/examples/mtls_hyper_client.rs)*
 
 ```rust
 use std::time::Duration;
@@ -163,7 +163,7 @@ let _grpc_client = build_hyper_client::<Full<Bytes>>(
 ```
 
 ### 4. Zero-Copy TLS 1.3 & Post-Quantum (`X25519MLKEM768`) Handshake Inspection
-*Requires feature `tls-inspect` (or `tls`) — full example: [`examples/tls_pqc_inspect.rs`](examples/tls_pqc_inspect.rs)*
+*Requires feature `tls-inspect` (or `tls`) — full example: [`examples/tls_pqc_inspect.rs`](https://github.com/AlfredWeirich/praeco-rs/blob/main/common/examples/tls_pqc_inspect.rs)*
 
 ```rust
 use praeco_common::tls::{TlsNegotiationSummary, cert_sha256_fingerprint};
@@ -179,7 +179,7 @@ let fingerprint: Option<[u8; 32]> = cert_sha256_fingerprint(leaf_cert_der);
 ```
 
 ### 5. Single-Pass X.509 Leaf Inspection & Fail-Closed CRL Validation
-*Requires feature `x509` / `crl` — full example: [`examples/x509_and_crl.rs`](examples/x509_and_crl.rs)*
+*Requires feature `x509` / `crl` — full example: [`examples/x509_and_crl.rs`](https://github.com/AlfredWeirich/praeco-rs/blob/main/common/examples/x509_and_crl.rs)*
 
 ```rust
 use std::time::Duration;
@@ -204,7 +204,7 @@ let is_revoked = is_cert_serial_revoked(certs[0].as_ref(), &revoked_serials)?;
 ```
 
 ### 6. Hardened Ed25519 (`EdDSA`) JWTs, Key Rotation, `Bearer` Parsing & Custom Claims
-*Requires feature `jwt` — full example: [`examples/eddsa_jwt_rotation.rs`](examples/eddsa_jwt_rotation.rs)*
+*Requires feature `jwt` — full example: [`examples/eddsa_jwt_rotation.rs`](https://github.com/AlfredWeirich/praeco-rs/blob/main/common/examples/eddsa_jwt_rotation.rs)*
 
 ```rust
 use praeco_common::jwt::{
@@ -223,7 +223,8 @@ let claims = Claims::new("alice", "praeco-idp", now + 3600)
     .with_jti("jti-session-42");
 
 let token = sign_jwt_with_kid(&claims, &enc_key, Some("praeco-key-2"))?;
-let raw_token = extract_bearer_token(&format!("bearer {token}")).unwrap();
+let raw_token =
+    extract_bearer_token(&format!("bearer {token}")).ok_or(JwtError::MalformedJws)?;
 match verify_jwt(raw_token, &decoding_keys, "praeco-idp", "billing-api") {
     Ok(verified) => println!("Authenticated {}", verified.sub),
     Err(JwtError::UnknownKeyId(kid)) => eprintln!("Unknown key ID: {kid}"),
@@ -242,7 +243,7 @@ let verified: MyServiceClaims =
 ```
 
 ### 7. Deterministic CLI / Env / System Config Path Cascade
-*Always available (`default-features = false`) — full example: [`examples/config_cascade.rs`](examples/config_cascade.rs)*
+*Always available (`default-features = false`) — full example: [`examples/config_cascade.rs`](https://github.com/AlfredWeirich/praeco-rs/blob/main/common/examples/config_cascade.rs)*
 
 ```rust
 use std::path::Path;
@@ -258,18 +259,20 @@ let path = resolve_config_path(&ConfigPathSpec {
 ```
 
 ### 8. Ephemeral Runtime Test PKI (`TestPki`, Zero `openssl`)
-*Requires feature `test-pki` — full example: [`examples/ephemeral_test_pki.rs`](examples/ephemeral_test_pki.rs)*
+*Requires feature `test-pki` — full example: [`examples/ephemeral_test_pki.rs`](https://github.com/AlfredWeirich/praeco-rs/blob/main/common/examples/ephemeral_test_pki.rs)*
 
 ```rust
 use praeco_common::test_pki::TestPki;
 
 let pki = TestPki::new();
 let (srv_pem, srv_key) = pki.issue_server_cert("orders-api", &["orders.internal", "127.0.0.1"]);
+let role_der = TestPki::encode_der_utf8_string("Orders-Read");
 let (cli_pem, cli_key) = pki.issue_client_cert_with_oids(
     "alice-operator",
     &["alice.internal"],
-    &[(&[1, 3, 6, 1, 4, 1, 32473, 10], b"Orders-Read")],
+    &[(&[1, 3, 6, 1, 4, 1, 32473, 10], &role_der)],
 );
+let crl_pem = pki.issue_crl("revoke-alice", &[&2001u64.to_be_bytes()]);
 let (jwt_priv_pem, jwt_pub_pem) = TestPki::generate_ed25519_keypair_pem();
 ```
 

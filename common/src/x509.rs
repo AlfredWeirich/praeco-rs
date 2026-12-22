@@ -49,7 +49,8 @@ pub struct LeafCertMetadata {
     pub dns_sans: Vec<String>,
     /// All IP Subject Alternative Names (`IPAddress`, IPv4 and IPv6) in certificate order.
     pub ip_sans: Vec<IpAddr>,
-    /// Raw DER integer bytes of the certificate serial number.
+    /// Normalized big-endian certificate serial number bytes (leading `0x00` ASN.1
+    /// sign-padding stripped; `[0x00]` preserved for serial `0`).
     pub serial_raw: Vec<u8>,
     /// Certificate `notBefore` validity timestamp (UNIX seconds).
     pub not_before_unix: i64,
@@ -404,7 +405,9 @@ pub fn extract_custom_oid_utf8_values(
     Ok(out)
 }
 
-/// Extracts a certificate's `notAfter` UNIX timestamp (seconds) and raw DER serial bytes.
+/// Extracts a certificate's `notAfter` UNIX timestamp (seconds) and normalized big-endian
+/// serial number bytes (leading `0x00` ASN.1 sign-padding stripped; `[0x00]` preserved for
+/// serial `0`).
 ///
 /// # Errors
 ///

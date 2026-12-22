@@ -14,13 +14,13 @@ Standalone Zero-Trust networking, TLS/PQC, X.509/CRL, Ed25519 JWT, and PROXY Pro
 ### Added
 * **Pure Synchronous Networking Core (`src/net.rs`, always enabled with zero Tokio/async dependencies & re-exported at crate root):**
   * Added `canonical_client_ip_with_prefix(ip, ipv6_prefix_len)` for configurable IPv6 subnet masking (`/48`, `/56`, `/64`, `/128`).
-  * Added `client_ip_from_xff_with_port` (right-to-left `X-Forwarded-For` supporting optional port suffixes and bracketed IPv6 literals) and RFC 7239 `client_ip_from_forwarded(header, trusted_hops)`, rejecting unspecified addresses including IPv4-mapped `::ffff:0.0.0.0`.
+  * Added `client_ip_from_xff_with_port` (right-to-left `X-Forwarded-For` supporting optional port suffixes and bracketed IPv6 literals) and RFC 7239 `client_ip_from_forwarded(header, trusted_hops)`, validating all `trusted_hops` rightmost entries and rejecting unspecified addresses including IPv4-mapped `::ffff:0.0.0.0`.
   * Added zero-copy `sanitize_control_chars(input) -> Cow<'_, str>` to neutralize control/ANSI escape sequences in untrusted strings.
 * **Extended HAProxy PROXY Protocol v2 (`proxy-protocol` default feature, `src/proxy_protocol.rs`):**
   * Gated `proxy_protocol` behind the new default-enabled `proxy-protocol` Cargo feature (`tokio` with `io-util` only) so `default-features = false`, `x509`, and `jwt` builds carry zero Tokio dependencies.
-  * Added `MAX_PROXY_V2_PAYLOAD_LEN`, `PP2_TYPE_*` TLV constants, `ProxyV2Header`, `ProxyV2Command`, `ProxyV2Transport`, `ProxyV2Addresses`, `ProxyV2Tlv`, `ProxyV2TlvIter`, `read_proxy_v2_header`, `encode_proxy_v2_local`, strict HAProxy §2.2 family/transport validation (`UnsupportedAddressFamilyOrTransport`), and incremental `accept_optional_proxy_v2` with lossless `PrefixedStream` fallback (`Debug`, `get_ref`, `get_mut`, `remaining_prefix`).
+  * Added `MAX_PROXY_V2_PAYLOAD_LEN`, `PP2_TYPE_*` TLV constants, `ProxyV2Header`, `ProxyV2Command`, `ProxyV2Transport`, `ProxyV2Addresses`, `ProxyV2Tlv`, `ProxyV2TlvIter`, `read_proxy_v2_header`, `encode_proxy_v2_local`, strict HAProxy §2.2 family/transport and TLV framing validation (`UnsupportedAddressFamilyOrTransport`), and incremental `accept_optional_proxy_v2` with lossless `PrefixedStream` fallback (`Debug`, `get_ref`, `get_mut`, `remaining_prefix`).
 * **X.509 Leaf Inspection (`x509` feature, `src/x509.rs`):**
-  * Added the standalone `x509` Cargo feature (implied by `crl`) with `X509Error`, `LeafCertMetadata`, single-pass `inspect_leaf_cert`, `parse_oid_components`, `load_cert_ders_from_pem`, `load_cert_ders_file`, `extract_dns_sans`, `extract_custom_oids`, `extract_custom_oid_utf8_values` (supporting both standard enterprise OIDs and full 128-bit UUID OIDs `2.25.<UUID>` without `asn1-rs/bigint`), `extract_cert_validity_and_serial`, and `cert_expires_within`.
+  * Added the standalone `x509` Cargo feature (implied by `crl`) with `X509Error`, `LeafCertMetadata`, single-pass `inspect_leaf_cert`, `parse_oid_components`, `load_cert_ders_from_pem`, `load_cert_ders_file`, `extract_dns_sans`, `extract_custom_oids`, `extract_custom_oid_utf8_values` (supporting both standard enterprise OIDs and full 128-bit UUID OIDs `2.25.<UUID>` without `asn1-rs/bigint`), `extract_cert_validity_and_serial`, `cert_expires_within`, and canonical leading-`0x00` serial normalization across X.509 and CRL APIs.
 * **CRL Loaders & Summary Inspection (`crl` feature, `src/crl.rs`):**
   * Added fail-closed `load_crls_from_pem`, `load_crls_file`, `CrlSummary`, `inspect_crls`, and `is_cert_serial_revoked`.
 * **Typed TLS Module & In-Memory PEM APIs (`tls-inspect` / `tls` features, `src/tls.rs`):**
@@ -30,7 +30,7 @@ Standalone Zero-Trust networking, TLS/PQC, X.509/CRL, Ed25519 JWT, and PROXY Pro
 * **Standalone Ed25519 JWT Module (`jwt` feature, `src/jwt.rs`):**
   * Added `JwtError` (`thiserror`), in-memory PEM loaders (`encoding_key_from_pem`, `decoding_key_from_pem`, `decoding_keys_from_pems`), RFC 7235 `extract_bearer_token` & `extract_bearer_token_with_max_len`, `JWT_EXP_LEEWAY_SECS`, `DEFAULT_KID_PREFIX`, `Claims` builders (`Claims::new`, `.with_*`, `is_expired_at`), and single-verify generic `sign_jwt_claims` / `verify_jwt_claims<T>` supporting arbitrary custom claims structs and configurable `kid_prefix`.
 * **Dynamic Ephemeral `TestPki` (`test-pki` feature, `src/test_pki.rs`):**
-  * Added `TestPki::root_dir`, `TestPki::issue_server_cert`, `TestPki::issue_client_cert_with_oids`, and `TestPki::generate_ed25519_keypair_pem`.
+  * Added `TestPki::root_dir`, `TestPki::issue_server_cert`, `TestPki::issue_client_cert_with_oids`, `TestPki::encode_der_utf8_string`, `TestPki::issue_crl`, and `TestPki::generate_ed25519_keypair_pem`.
 * **Standalone Documentation & Runnable Examples (`Readme.md`, `examples/*.rs`, `Cargo.toml`):**
   * Enabled `[package.metadata.docs.rs]` with `all-features = true` and `doc_cfg` feature badges.
   * Rewrote `Readme.md` with a complete feature-flag dependency matrix and added 8 standalone runnable Cargo examples under `examples/`.

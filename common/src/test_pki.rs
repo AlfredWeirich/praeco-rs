@@ -135,7 +135,7 @@ impl TestPki {
         client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         let mut oid_ext = CustomExtension::from_oid_content(
             &[1, 3, 6, 1, 4, 1, 32473, 1],
-            b"Proxy-RBAC-Role".to_vec(),
+            Self::encode_der_utf8_string("Proxy-RBAC-Role"),
         );
         oid_ext.set_criticality(false);
         client_params.custom_extensions.push(oid_ext);
@@ -283,6 +283,10 @@ impl TestPki {
     /// with arbitrary DNS/IP SANs and custom X.509 OID extensions, writing `<name>.pem` and
     /// `<name>.key` into [`Self::root_dir`].
     ///
+    /// Each `(oid, content)` entry passes raw DER extension content into the X.509 extension's
+    /// `extnValue` `OCTET STRING`. For string values compatible with OpenSSL's `ASN1:UTF8String:...`
+    /// and `x509::extract_custom_oid_utf8_values`, wrap strings with [`Self::encode_der_utf8_string`].
+    ///
     /// # Panics
     ///
     /// Panics if certificate generation or writing to disk fails.
@@ -320,6 +324,67 @@ impl TestPki {
         std::fs::write(&cert_path, cert.pem()).expect("write issued client cert");
         std::fs::write(&key_path, key.serialize_pem()).expect("write issued client key");
         (cert_path, key_path)
+    }
+
+    /// Encodes a UTF-8 string as an ASN.1 DER `UTF8String` (`0x0C <len> <bytes>`),
+    /// matching OpenSSL's `ASN1:UTF8String:...` extension format for use with
+    /// [`Self::issue_client_cert_with_oids`] and `x509::extract_custom_oid_utf8_values`.
+    pub fn encode_der_utf8_string(value: &str) -> Vec<u8> {
+        let bytes = value.as_bytes();
+        let len = bytes.len();
+        let mut out = Vec::with_capacity(2 + std::mem::size_of::<usize>() + len);
+        out.push(0x0C); // ASN.1 UNIVERSAL UTF8String
+        if len < 0x80 {
+            out.push(len as u8);
+        } else {
+            let be = len.to_be_bytes();
+            let first_non_zero = be.iter().position(|&b| b != 0).unwrap_or(be.len() - 1);
+            let len_octets = &be[first_non_zero..];
+            out.push(0x80 | (len_octets.len() as u8));
+            out.extend_from_slice(len_octets);
+        }
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    /// Issues a CRL signed by the relay CA revoking all provided big-endian serial numbers
+    /// (for example `&meta.serial_raw` from `x509::inspect_leaf_cert`), writing
+    /// `<name>.crl.pem` into [`Self::root_dir`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if CRL generation or writing to disk fails.
+    pub fn issue_crl(&self, name: &str, revoked_serials: &[&[u8]]) -> PathBuf {
+        let now = time::OffsetDateTime::now_utc();
+        let this_update = now - time::Duration::hours(1);
+        let next_update = now + time::Duration::days(3650);
+        let crl_number = SerialNumber::from(self.next_serial.fetch_add(1, Ordering::Relaxed));
+
+        let revoked_certs = revoked_serials
+            .iter()
+            .map(|serial| RevokedCertParams {
+                serial_number: SerialNumber::from_slice(serial),
+                revocation_time: this_update,
+                reason_code: Some(RevocationReason::KeyCompromise),
+                invalidity_date: None,
+            })
+            .collect();
+
+        let crl = CertificateRevocationListParams {
+            this_update,
+            next_update,
+            crl_number,
+            issuing_distribution_point: None,
+            revoked_certs,
+            key_identifier_method: KeyIdMethod::Sha256,
+        }
+        .signed_by(&self.relay_ca_cert, &self.relay_ca_key)
+        .expect("sign dynamic CRL");
+
+        let crl_path = self.root_dir().join(format!("{name}.crl.pem"));
+        std::fs::write(&crl_path, crl.pem().expect("encode dynamic CRL PEM"))
+            .expect("write issued CRL");
+        crl_path
     }
 
     /// Generates an ephemeral Ed25519 keypair encoded as `(private_key_pkcs8_pem, public_key_spki_pem)`,
@@ -379,13 +444,49 @@ mod tests {
         assert!(srv_pem.is_file());
         assert!(srv_key.is_file());
 
+        let role_der = TestPki::encode_der_utf8_string("Billing-Admin");
+        assert_eq!(&role_der[..2], &[0x0C, b"Billing-Admin".len() as u8]);
+        let long_str = "a".repeat(200);
+        let long_der = TestPki::encode_der_utf8_string(&long_str);
+        assert_eq!(&long_der[..3], &[0x0C, 0x81, 200]);
+
         let (cli_pem, cli_key) = pki.issue_client_cert_with_oids(
             "alice-client",
             &["alice.internal"],
-            &[(&[1, 3, 6, 1, 4, 1, 32473, 42], b"Billing-Admin")],
+            &[(&[1, 3, 6, 1, 4, 1, 32473, 42], &role_der)],
         );
         assert!(cli_pem.is_file());
         assert!(cli_key.is_file());
+
+        let crl_path = pki.issue_crl("dynamic", &[&2001u64.to_be_bytes()]);
+        assert!(crl_path.is_file());
+
+        #[cfg(feature = "crl")]
+        {
+            let ders = crate::x509::load_cert_ders_file(&cli_pem).unwrap();
+            let leaf = ders[0].as_ref();
+            let meta =
+                crate::x509::inspect_leaf_cert(leaf, Some(&[1, 3, 6, 1, 4, 1, 32473])).unwrap();
+            assert_eq!(meta.custom_oid_suffixes, vec!["42"]);
+
+            let utf8_oids = crate::x509::extract_custom_oid_utf8_values(
+                leaf,
+                Some(&[1, 3, 6, 1, 4, 1, 32473]),
+            )
+            .unwrap();
+            assert_eq!(
+                utf8_oids,
+                vec![(
+                    "1.3.6.1.4.1.32473.42".to_string(),
+                    Some("Billing-Admin".to_string())
+                )]
+            );
+
+            let rev_crl_path = pki.issue_crl("revoke-alice", &[&meta.serial_raw]);
+            let crls = crate::crl::load_crls_file(&rev_crl_path).unwrap();
+            let serials = crate::crl::extract_revoked_serials_from_crls(&crls).unwrap();
+            assert!(crate::crl::is_cert_serial_revoked(leaf, &serials).unwrap());
+        }
 
         let (priv_pem, pub_pem) = TestPki::generate_ed25519_keypair_pem();
         assert!(priv_pem.contains("BEGIN PRIVATE KEY"));

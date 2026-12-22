@@ -584,6 +584,10 @@ pub fn verify_jwt_with_options(
 /// (length cap, compact JWS structure, EdDSA-only, O(1) `kid` routing, `iss`/`aud`/`exp`/`nbf`,
 /// non-empty `sub`, optional mandatory `jti`, and maximum remaining lifetime).
 ///
+/// The JWT JSON payload must carry standard registered claims (`sub` as string, `iss`,
+/// `aud`, `exp` as `u64`, and `jti` as string when `options.require_jti` is `true`),
+/// independent of which fields `T` itself deserializes.
+///
 /// # Errors
 ///
 /// Returns a typed [`JwtError`] describing the exact verification failure.
