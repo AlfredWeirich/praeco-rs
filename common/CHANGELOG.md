@@ -7,7 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [0.8.0] - Unreleased
+
+Standalone Zero-Trust networking, TLS/PQC, X.509/CRL, and PROXY Protocol v2 release with typed `thiserror` APIs, in-memory PEM support, and clean domain modules.
+
+### Added
+* **Zero-Dependency Networking Core (`src/net.rs`, always enabled & re-exported at crate root):**
+  * Added `canonical_client_ip_with_prefix(ip, ipv6_prefix_len)` for configurable IPv6 subnet masking (`/48`, `/56`, `/64`, `/128`).
+  * Added `client_ip_from_xff_with_port` (right-to-left `X-Forwarded-For` supporting optional port suffixes and bracketed IPv6 literals) and RFC 7239 `client_ip_from_forwarded(header, trusted_hops)`.
+  * Added zero-copy `sanitize_control_chars(input) -> Cow<'_, str>` to neutralize control/ANSI escape sequences in untrusted strings.
+* **Extended HAProxy PROXY Protocol v2 (`src/proxy_protocol.rs`, always enabled):**
+  * Added `MAX_PROXY_V2_PAYLOAD_LEN`, `PP2_TYPE_*` TLV constants, `ProxyV2Header`, `ProxyV2Command`, `ProxyV2Transport`, `ProxyV2Addresses`, `ProxyV2Tlv`, `ProxyV2TlvIter`, `read_proxy_v2_header`, `encode_proxy_v2_local`, and incremental `accept_optional_proxy_v2` with lossless `PrefixedStream` fallback.
+* **X.509 Leaf Inspection (`x509` feature, `src/x509.rs`):**
+  * Added the standalone `x509` Cargo feature (implied by `crl`) with `X509Error`, `LeafCertMetadata`, single-pass `inspect_leaf_cert`, `parse_oid_components`, `load_cert_ders_from_pem`, `load_cert_ders_file`, `extract_dns_sans`, `extract_custom_oids`, `extract_custom_oid_utf8_values`, `extract_cert_validity_and_serial`, and `cert_expires_within`.
+* **CRL Loaders & Summary Inspection (`crl` feature, `src/crl.rs`):**
+  * Added fail-closed `load_crls_from_pem`, `load_crls_file`, `CrlSummary`, `inspect_crls`, and `is_cert_serial_revoked`.
+* **Typed TLS Module & In-Memory PEM APIs (`tls-inspect` / `tls` features, `src/tls.rs`):**
+  * Added `TlsError` (`thiserror`), `cert_sha256_fingerprint`, `Display` for `TlsNegotiationSummary`, `load_certified_key`, `load_certified_key_from_pem`, and in-memory PEM variants (`load_certs_from_pem`, `load_single_key_from_pem`, `build_root_store_from_pem`, `build_root_store_with_webpki_from_pem`, `build_tls_client_config_from_pem`).
+* **Hyper Client Pool Presets & Builders (`client` feature, `src/client.rs`):**
+  * Added `ClientPoolConfig::http2_grpc()`, `ClientPoolConfig::low_latency()`, and chainable `.with_*` builder methods.
+* **Standalone Ed25519 JWT Module (`jwt` feature, `src/jwt.rs`):**
+  * Added `JwtError` (`thiserror`), in-memory PEM loaders (`encoding_key_from_pem`, `decoding_key_from_pem`, `decoding_keys_from_pems`), RFC 7235 `extract_bearer_token`, `JWT_EXP_LEEWAY_SECS`, `DEFAULT_KID_PREFIX`, `Claims` builders (`Claims::new`, `.with_*`, `is_expired_at`), and generic `sign_jwt_claims` / `verify_jwt_claims<T>` supporting arbitrary custom claims structs and configurable `kid_prefix`.
+* **Dynamic Ephemeral `TestPki` (`test-pki` feature, `src/test_pki.rs`):**
+  * Added `TestPki::root_dir`, `TestPki::issue_server_cert`, `TestPki::issue_client_cert_with_oids`, and `TestPki::generate_ed25519_keypair_pem`.
+* **Docs.rs Metadata (`Cargo.toml`):**
+  * Enabled `[package.metadata.docs.rs]` with `all-features = true` and `doc_auto_cfg` feature badges.
+
+### Changed (Breaking Changes for `0.8.0`)
+* **`proxy_protocol::ProxyProtocolError`:** Marked `#[non_exhaustive]`, changed `InvalidMagic(Vec<u8>)` to zero-allocation `InvalidMagic([u8; 16])`, and added `UnsupportedCommand(u8)`.
+* **`config_path::ConfigPathError`:** Marked `#[non_exhaustive]`.
+* **`crl::CrlValidationError`:** Marked `#[non_exhaustive]` and added `Io(String)` and `InvalidPem(String)`.
+* **`tls` APIs (`load_certs`, `load_single_key`, `build_root_store`, `build_root_store_with_webpki`, `build_tls_client_config`):** Replaced `anyhow::Error` with typed `TlsError`, removed `anyhow` from the `tls` feature, and migrated path parameters to `impl AsRef<Path>` / `Option<&Path>` (replacing `&Option<String>` and `Option<&str>`).
+* **`client::ClientPoolConfig`:** Marked `#[non_exhaustive]` (construct via `Default`, `http2_grpc()`, or `low_latency()` plus `.with_*` builders).
+* **`jwt` APIs & `anyhow` Removal:** Removed `anyhow` completely from `praeco-common`; migrated `load_encoding_key`, `load_decoding_keys`, `sign_jwt*`, and `verify_jwt*` to typed `JwtError` and `impl AsRef<Path>` / `&JwtVerifyOptions`.
+* **`jwt::Claims`:** Changed `exp` from `usize` to `u64` and added optional `iat: Option<u64>` and `nbf: Option<u64>` fields (construct via `Claims::new(...)` + builders).
+* **`jwt::JwtVerifyOptions`:** Marked `#[non_exhaustive]`, replaced `Copy` with `Clone`, and added `leeway_secs`, `kid_prefix` (defaulting to `"praeco-key-"`), and `max_token_len` with chainable `.with_*` builders.
 
 ---
 

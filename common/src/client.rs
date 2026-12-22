@@ -69,7 +69,12 @@ where
 }
 
 /// Configuration options for the hyper connection pool and transport.
+///
+/// Construct via [`Default::default`], [`ClientPoolConfig::http2_grpc`], or
+/// [`ClientPoolConfig::low_latency`] and customize using the chainable `.with_*`
+/// builder methods.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ClientPoolConfig {
     /// Closes idle connections in the pool after this duration.
     pub idle_timeout: Option<Duration>,
@@ -107,6 +112,91 @@ impl Default for ClientPoolConfig {
             http2_keep_alive_while_idle: true,
             http2_adaptive_window: true,
         }
+    }
+}
+
+impl ClientPoolConfig {
+    /// Preset tuned for HTTP/2-only and gRPC upstreams (`http2_only = true`,
+    /// active HTTP/2 keep-alive pings, adaptive flow-control window).
+    pub fn http2_grpc() -> Self {
+        Self {
+            http2_only: true,
+            idle_timeout: Some(Duration::from_secs(120)),
+            http2_keep_alive_interval: Some(Duration::from_secs(20)),
+            http2_keep_alive_timeout: Some(Duration::from_secs(10)),
+            http2_keep_alive_while_idle: true,
+            http2_adaptive_window: true,
+            ..Self::default()
+        }
+    }
+
+    /// Preset tuned for low-latency internal microservices (short 2s connect timeout,
+    /// `TCP_NODELAY`, and frequent keep-alive probes).
+    pub fn low_latency() -> Self {
+        Self {
+            connect_timeout: Some(Duration::from_secs(2)),
+            tcp_keepalive: Some(Duration::from_secs(30)),
+            tcp_nodelay: true,
+            http2_keep_alive_interval: Some(Duration::from_secs(15)),
+            http2_keep_alive_timeout: Some(Duration::from_secs(5)),
+            http2_adaptive_window: true,
+            ..Self::default()
+        }
+    }
+
+    /// Sets the pool idle connection timeout.
+    pub fn with_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.idle_timeout = timeout;
+        self
+    }
+
+    /// Sets the maximum number of idle connections retained per host.
+    pub fn with_max_idle_per_host(mut self, max_idle: Option<usize>) -> Self {
+        self.max_idle_per_host = max_idle;
+        self
+    }
+
+    /// Enables or disables HTTP/2-only mode (omitting HTTP/1.1 from ALPN).
+    pub fn with_http2_only(mut self, http2_only: bool) -> Self {
+        self.http2_only = http2_only;
+        self
+    }
+
+    /// Sets the TCP connection establishment timeout.
+    pub fn with_connect_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    /// Sets the TCP keep-alive probe interval.
+    pub fn with_tcp_keepalive(mut self, keepalive: Option<Duration>) -> Self {
+        self.tcp_keepalive = keepalive;
+        self
+    }
+
+    /// Enables or disables `TCP_NODELAY`.
+    pub fn with_tcp_nodelay(mut self, nodelay: bool) -> Self {
+        self.tcp_nodelay = nodelay;
+        self
+    }
+
+    /// Configures HTTP/2 PING keep-alive probing.
+    pub fn with_http2_keep_alive(
+        mut self,
+        interval: Option<Duration>,
+        timeout: Option<Duration>,
+        while_idle: bool,
+    ) -> Self {
+        self.http2_keep_alive_interval = interval;
+        self.http2_keep_alive_timeout = timeout;
+        self.http2_keep_alive_while_idle = while_idle;
+        self
+    }
+
+    /// Enables or disables HTTP/2 adaptive flow-control window sizing.
+    pub fn with_http2_adaptive_window(mut self, enabled: bool) -> Self {
+        self.http2_adaptive_window = enabled;
+        self
     }
 }
 
@@ -242,5 +332,34 @@ mod tests {
 
         let _client: Client<HttpsConnector<HttpConnector>, hyper::body::Incoming> =
             build_hyper_client(tls_config, cfg);
+    }
+
+    #[test]
+    fn test_client_pool_config_presets_and_builders() {
+        let grpc = ClientPoolConfig::http2_grpc();
+        assert!(grpc.http2_only);
+        assert_eq!(grpc.idle_timeout, Some(Duration::from_secs(120)));
+        assert_eq!(grpc.http2_keep_alive_interval, Some(Duration::from_secs(20)));
+
+        let low_lat = ClientPoolConfig::low_latency()
+            .with_max_idle_per_host(Some(64))
+            .with_connect_timeout(Some(Duration::from_millis(750)))
+            .with_http2_only(true)
+            .with_tcp_keepalive(Some(Duration::from_secs(10)))
+            .with_tcp_nodelay(false)
+            .with_idle_timeout(Some(Duration::from_secs(30)))
+            .with_http2_keep_alive(Some(Duration::from_secs(8)), Some(Duration::from_secs(3)), false)
+            .with_http2_adaptive_window(false);
+
+        assert_eq!(low_lat.max_idle_per_host, Some(64));
+        assert_eq!(low_lat.connect_timeout, Some(Duration::from_millis(750)));
+        assert!(low_lat.http2_only);
+        assert_eq!(low_lat.tcp_keepalive, Some(Duration::from_secs(10)));
+        assert!(!low_lat.tcp_nodelay);
+        assert_eq!(low_lat.idle_timeout, Some(Duration::from_secs(30)));
+        assert_eq!(low_lat.http2_keep_alive_interval, Some(Duration::from_secs(8)));
+        assert_eq!(low_lat.http2_keep_alive_timeout, Some(Duration::from_secs(3)));
+        assert!(!low_lat.http2_keep_alive_while_idle);
+        assert!(!low_lat.http2_adaptive_window);
     }
 }

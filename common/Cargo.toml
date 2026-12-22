@@ -1,23 +1,26 @@
 [package]
 name = "praeco-common"
-version = "0.7.2"   
+version = "0.8.0"   
 edition.workspace = true
 rust-version.workspace = true
-description = "Shared TLS/mTLS root-store builders, Hyper HTTP/1.1+HTTP/2 client pools, EdDSA JWT verification, HAProxy PROXY Protocol v2 codecs, and IPv6/IPv4 canonicalization helpers for the Praeco workspace"
+description = "Standalone Zero-Trust networking, strict TLS/mTLS & PQC inspection, X.509/CRL validation, Ed25519 JWT, and HAProxy PROXY Protocol v2 toolkit for Rust (shared across the Praeco workspace)"
 readme = "Readme.md"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
 
-keywords = ["praeco", "tls", "jwt", "crypto", "utilities"]
+keywords = ["tls", "mtls", "jwt", "x509", "proxy-protocol"]
 categories = ["cryptography", "authentication", "network-programming"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true
 
 [dependencies]
-anyhow = { workspace = true, optional = true }
 hyper = { workspace = true, features = ["http1", "http2", "client"], optional = true }
 hyper-rustls = { workspace = true, optional = true }
 hyper-util = { workspace = true, features = ["tokio", "service", "client-legacy", "http1", "http2"], optional = true }
@@ -38,12 +41,29 @@ tempfile = { workspace = true, optional = true }
 time = { workspace = true, optional = true }
 
 [features]
+# Default feature set for full-featured HTTP/TLS/mTLS/CRL/JWT usage.
+# Use `default-features = false` for the zero-dependency networking core (`net`, `proxy_protocol`, `config_path`).
 default = ["client", "crl", "jwt", "tls"]
-crl = ["dep:rustls-pki-types", "dep:x509-parser"]
+
+# X.509 single-pass certificate inspection (SANs, custom OIDs, serial, validity) without `rustls`.
+x509 = ["dep:rustls-pki-types", "dep:x509-parser"]
+
+# Fail-closed X.509 CRL loading, expiration checks, and revocation lookups (implies `x509`).
+crl = ["x509"]
+
+# Lightweight zero-copy TLS/PQC handshake inspection & SHA-256 cert fingerprinting (`rustls` only).
 tls-inspect = ["dep:rustls"]
-tls = ["dep:anyhow", "dep:webpki-roots", "tls-inspect"]
-jwt = ["dep:anyhow", "dep:jsonwebtoken", "dep:serde"]
+
+# File & in-memory PEM TLS/mTLS builders, strict private PKI vs. WebPKI root stores (implies `tls-inspect`).
+tls = ["dep:rustls-pki-types", "dep:webpki-roots", "tls-inspect"]
+
+# Hardened Ed25519 (EdDSA) JWT signing & verification with key rotation.
+jwt = ["dep:jsonwebtoken", "dep:serde"]
+
+# Pre-configured Hyper 1.x HTTP/1.1 + HTTP/2 client pool with TLS handshake tracing (implies `tls`).
 client = ["tls", "dep:hyper", "dep:hyper-rustls", "dep:hyper-util", "dep:tower", "dep:tracing"]
+
+# Ephemeral runtime PKI (`TestPki` via `rcgen`) for self-contained integration tests without `openssl`.
 test-pki = ["dep:rcgen", "dep:tempfile", "dep:time"]
 
 [dev-dependencies]

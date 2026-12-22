@@ -2080,9 +2080,8 @@ dependencies = [
 
 [[package]]
 name = "praeco-common"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
- "anyhow",
  "hyper",
  "hyper-rustls",
  "hyper-util",
