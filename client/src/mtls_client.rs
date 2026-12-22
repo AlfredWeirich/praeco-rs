@@ -514,15 +514,15 @@ async fn run_h2(
     let tls_connector = if cli.security == Protocol::Http {
         None
     } else {
-        let root_store = common::build_root_store(&cli.ca)?;
+        let root_store = common::build_root_store(cli.ca.as_deref().map(std::path::Path::new))?;
         let mut tls_cfg = match cli.security {
             Protocol::Https | Protocol::Jwt | Protocol::Http => {
                 common::build_tls_client_config(root_store, None, None)?
             }
             Protocol::Mtls => common::build_tls_client_config(
                 root_store,
-                cli.cert.as_deref(),
-                cli.key.as_deref(),
+                cli.cert.as_deref().map(std::path::Path::new),
+                cli.key.as_deref().map(std::path::Path::new),
             )?,
         };
         tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -683,19 +683,21 @@ async fn connect_h2_worker(
 
         if negotiated_h1 {
             drop(tls_stream);
-            let root_store = common::build_root_store(ca)?;
+            let root_store = common::build_root_store(ca.as_deref().map(std::path::Path::new))?;
             let tls_client_config = match security {
-                Protocol::Mtls => common::build_tls_client_config(root_store, cert, key)?,
+                Protocol::Mtls => common::build_tls_client_config(
+                    root_store,
+                    cert.map(std::path::Path::new),
+                    key.map(std::path::Path::new),
+                )?,
                 Protocol::Http | Protocol::Https | Protocol::Jwt => {
                     common::build_tls_client_config(root_store, None, None)?
                 }
             };
-            let pool_config = common::client::ClientPoolConfig {
-                idle_timeout: None,
-                max_idle_per_host: Some(64),
-                http2_only: false,
-                ..Default::default()
-            };
+            let pool_config = common::client::ClientPoolConfig::default()
+                .with_idle_timeout(None)
+                .with_max_idle_per_host(Some(64))
+                .with_http2_only(false);
             return Ok(H2WorkerTransport::Http1Pool(Arc::new(
                 common::client::build_hyper_client(tls_client_config, pool_config),
             )));
@@ -808,9 +810,12 @@ async fn run_h3(
         return Ok(());
     }
 
-    let root_store = common::build_root_store(&cli.ca)?;
-    let mut tls_config =
-        common::build_tls_client_config(root_store, cli.cert.as_deref(), cli.key.as_deref())?;
+    let root_store = common::build_root_store(cli.ca.as_deref().map(std::path::Path::new))?;
+    let mut tls_config = common::build_tls_client_config(
+        root_store,
+        cli.cert.as_deref().map(std::path::Path::new),
+        cli.key.as_deref().map(std::path::Path::new),
+    )?;
     tls_config.alpn_protocols = vec![b"h3".to_vec()];
 
     let quic_client_config = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)

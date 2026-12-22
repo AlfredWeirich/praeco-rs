@@ -5109,14 +5109,7 @@ mod tests {
 
         let make_claims_req = |iss: &str, sub: &str| {
             let mut r = empty_req("/me/data");
-            r.extensions_mut().insert(Claims {
-                sub: sub.to_string(),
-                iss: iss.to_string(),
-                aud: None,
-                exp: 9_999_999_999,
-                oids: vec![],
-                jti: None,
-            });
+            r.extensions_mut().insert(Claims::new(sub, iss, 9_999_999_999));
             r
         };
 
@@ -6284,14 +6277,8 @@ mod tests {
 
             let sub_req = |uri: &str| {
                 let mut req = empty_req(uri);
-                req.extensions_mut().insert(Claims {
-                    sub: "user-1".to_string(),
-                    iss: "https://idp.local".to_string(),
-                    aud: None,
-                    exp: 4_000_000_000,
-                    jti: None,
-                    oids: vec![],
-                });
+                req.extensions_mut()
+                    .insert(Claims::new("user-1", "https://idp.local", 4_000_000_000));
                 req
             };
 

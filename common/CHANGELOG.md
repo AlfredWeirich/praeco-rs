@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [0.8.0] - Unreleased
+## [0.8.0] - 2026-12-22
 
-Standalone Zero-Trust networking, TLS/PQC, X.509/CRL, and PROXY Protocol v2 release with typed `thiserror` APIs, in-memory PEM support, and clean domain modules.
+Standalone Zero-Trust networking, TLS/PQC, X.509/CRL, Ed25519 JWT, and PROXY Protocol v2 release with typed `thiserror` APIs (zero `anyhow` dependency), in-memory PEM support, clean domain modules, and runnable examples.
 
 ### Added
 * **Zero-Dependency Networking Core (`src/net.rs`, always enabled & re-exported at crate root):**
@@ -30,18 +30,25 @@ Standalone Zero-Trust networking, TLS/PQC, X.509/CRL, and PROXY Protocol v2 rele
   * Added `JwtError` (`thiserror`), in-memory PEM loaders (`encoding_key_from_pem`, `decoding_key_from_pem`, `decoding_keys_from_pems`), RFC 7235 `extract_bearer_token`, `JWT_EXP_LEEWAY_SECS`, `DEFAULT_KID_PREFIX`, `Claims` builders (`Claims::new`, `.with_*`, `is_expired_at`), and generic `sign_jwt_claims` / `verify_jwt_claims<T>` supporting arbitrary custom claims structs and configurable `kid_prefix`.
 * **Dynamic Ephemeral `TestPki` (`test-pki` feature, `src/test_pki.rs`):**
   * Added `TestPki::root_dir`, `TestPki::issue_server_cert`, `TestPki::issue_client_cert_with_oids`, and `TestPki::generate_ed25519_keypair_pem`.
-* **Docs.rs Metadata (`Cargo.toml`):**
+* **Standalone Documentation & Runnable Examples (`Readme.md`, `examples/*.rs`, `Cargo.toml`):**
   * Enabled `[package.metadata.docs.rs]` with `all-features = true` and `doc_auto_cfg` feature badges.
+  * Rewrote `Readme.md` with a complete feature-flag dependency matrix and added 8 standalone runnable Cargo examples under `examples/`.
 
 ### Changed (Breaking Changes for `0.8.0`)
+* **`anyhow` Removal:** Removed `anyhow` completely from `praeco-common`; all `tls` and `jwt` APIs now return typed `TlsError` / `JwtError` enums (`thiserror`).
 * **`proxy_protocol::ProxyProtocolError`:** Marked `#[non_exhaustive]`, changed `InvalidMagic(Vec<u8>)` to zero-allocation `InvalidMagic([u8; 16])`, and added `UnsupportedCommand(u8)`.
-* **`config_path::ConfigPathError`:** Marked `#[non_exhaustive]`.
-* **`crl::CrlValidationError`:** Marked `#[non_exhaustive]` and added `Io(String)` and `InvalidPem(String)`.
-* **`tls` APIs (`load_certs`, `load_single_key`, `build_root_store`, `build_root_store_with_webpki`, `build_tls_client_config`):** Replaced `anyhow::Error` with typed `TlsError`, removed `anyhow` from the `tls` feature, and migrated path parameters to `impl AsRef<Path>` / `Option<&Path>` (replacing `&Option<String>` and `Option<&str>`).
-* **`client::ClientPoolConfig`:** Marked `#[non_exhaustive]` (construct via `Default`, `http2_grpc()`, or `low_latency()` plus `.with_*` builders).
-* **`jwt` APIs & `anyhow` Removal:** Removed `anyhow` completely from `praeco-common`; migrated `load_encoding_key`, `load_decoding_keys`, `sign_jwt*`, and `verify_jwt*` to typed `JwtError` and `impl AsRef<Path>` / `&JwtVerifyOptions`.
+* **`config_path::ConfigPathError` & `crl::CrlValidationError`:** Marked `#[non_exhaustive]`; added `CrlValidationError::Io(String)` and `CrlValidationError::InvalidPem(String)`.
+* **`tls` Path Signatures:** `load_certs` / `load_single_key` accept `impl AsRef<Path>`; `build_root_store`, `build_root_store_with_webpki`, and `build_tls_client_config` accept `Option<&Path>` (replacing `&Option<String>` and `Option<&str>`).
+* **`client::ClientPoolConfig`:** Marked `#[non_exhaustive]` — construct via `ClientPoolConfig::default()`, `ClientPoolConfig::http2_grpc()`, or `ClientPoolConfig::low_latency()` plus `.with_*` builders.
 * **`jwt::Claims`:** Changed `exp` from `usize` to `u64` and added optional `iat: Option<u64>` and `nbf: Option<u64>` fields (construct via `Claims::new(...)` + builders).
-* **`jwt::JwtVerifyOptions`:** Marked `#[non_exhaustive]`, replaced `Copy` with `Clone`, and added `leeway_secs`, `kid_prefix` (defaulting to `"praeco-key-"`), and `max_token_len` with chainable `.with_*` builders.
+* **`jwt::JwtVerifyOptions`:** Marked `#[non_exhaustive]`, replaced `Copy` with `Clone`, added `leeway_secs`, `kid_prefix` (defaulting to `"praeco-key-"`), and `max_token_len`, and updated `verify_jwt_with_options` to borrow `&JwtVerifyOptions`.
+
+### Migration Guide (`0.7` → `0.8`)
+* `build_root_store(&opt_ca)` → `build_root_store(opt_ca.as_deref().map(Path::new))` (or `build_root_store(None)` for WebPKI).
+* `build_tls_client_config(roots, cert.as_deref(), key.as_deref())` → `build_tls_client_config(roots, cert.as_deref().map(Path::new), key.as_deref().map(Path::new))`.
+* `ClientPoolConfig { http2_only: true, ..Default::default() }` → `ClientPoolConfig::http2_grpc()` or `ClientPoolConfig::default().with_http2_only(true)`.
+* `Claims { sub, iss, aud, exp, oids, jti }` → `Claims::new(sub, iss, exp_u64).with_audience(...).with_oids(...).with_jti(...)`.
+* `verify_jwt_with_options(tok, keys, iss, aud, opts)` → `verify_jwt_with_options(tok, keys, iss, aud, &opts)` (build `opts` via `JwtVerifyOptions::default().with_*`).
 
 ---
 

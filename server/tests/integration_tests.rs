@@ -2018,14 +2018,10 @@ async fn test_dynamic_stack_hot_reload_updates_jwt_oid_mapping_and_inspection()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
     let enc_key = jsonwebtoken::EncodingKey::from_ed_pem(TEST_PRIV_KEY.as_bytes())?;
-    let claims = common::Claims {
-        sub: "alice".to_string(),
-        iss: "hot-reload-idp".to_string(),
-        aud: Some("hot-reload-api".to_string()),
-        exp: now as usize + 3600,
-        oids: vec!["9".to_string()],
-        jti: Some("hot-reload-jti-1".to_string()),
-    };
+    let claims = common::Claims::new("alice", "hot-reload-idp", now + 3600)
+        .with_audience("hot-reload-api")
+        .with_oids(["9"])
+        .with_jti("hot-reload-jti-1");
     let token = common::sign_jwt(&claims, &enc_key)?;
 
     // Before reload: /v1/items succeeds with role "Viewer"; /v2/items blocked by InspectionLayer.
@@ -3450,14 +3446,11 @@ async fn test_router_strangler_fig_web_backend_longest_prefix_strip_prefix_and_e
         req.extensions_mut().insert(Arc::clone(&roles));
         req.extensions_mut()
             .insert(SanCertExtension::from("svc-client.example"));
-        req.extensions_mut().insert(Claims {
-            sub: "user-42".to_string(),
-            iss: "praeco-idp".to_string(),
-            aud: Some("portal".to_string()),
-            exp: usize::MAX,
-            oids: vec!["1".to_string()],
-            jti: None,
-        });
+        req.extensions_mut().insert(
+            Claims::new("user-42", "praeco-idp", u64::MAX)
+                .with_audience("portal")
+                .with_oids(["1"]),
+        );
     };
 
     // 1a. `/api/orders/77` -> "new_orders" (0 legacy hits)

@@ -748,7 +748,9 @@ pub fn spawn_router_health_checks_in(
     }
 
     // --- 1. TLS Context Initialization for Upstreams ---
-    let root_store = match common::build_root_store(&router_params.ssl_root_certificate) {
+    let root_store = match common::build_root_store(
+        router_params.ssl_root_certificate.as_deref().map(std::path::Path::new),
+    ) {
         Ok(store) => store,
         Err(e) => {
             error!(
@@ -764,8 +766,8 @@ pub fn spawn_router_health_checks_in(
     let tls_client_config = match if is_mtls {
         common::build_tls_client_config(
             root_store,
-            router_params.ssl_client_certificate.as_deref(),
-            router_params.ssl_client_key.as_deref(),
+            router_params.ssl_client_certificate.as_deref().map(std::path::Path::new),
+            router_params.ssl_client_key.as_deref().map(std::path::Path::new),
         )
     } else {
         common::build_tls_client_config(root_store, None, None)
@@ -781,24 +783,22 @@ pub fn spawn_router_health_checks_in(
     };
 
     // --- 2. Connection Pool Setup ---
-    let grpc_pool_config = common::client::ClientPoolConfig {
-        idle_timeout: Some(Duration::from_secs(router_params.idle_timeout_seconds)),
-        max_idle_per_host: Some(16),
-        http2_only: true,
-        connect_timeout: (router_params.connect_timeout_seconds > 0)
-            .then(|| Duration::from_secs(router_params.connect_timeout_seconds)),
-        ..Default::default()
-    };
+    let connect_timeout = (router_params.connect_timeout_seconds > 0)
+        .then(|| Duration::from_secs(router_params.connect_timeout_seconds));
+    let idle_timeout = Some(Duration::from_secs(router_params.idle_timeout_seconds));
+
+    let grpc_pool_config = common::client::ClientPoolConfig::default()
+        .with_idle_timeout(idle_timeout)
+        .with_max_idle_per_host(Some(16))
+        .with_http2_only(true)
+        .with_connect_timeout(connect_timeout);
     let grpc_client = common::client::build_hyper_client(tls_client_config.clone(), grpc_pool_config);
 
-    let pool_config = common::client::ClientPoolConfig {
-        idle_timeout: Some(Duration::from_secs(router_params.idle_timeout_seconds)),
-        max_idle_per_host: Some(16),
-        http2_only: false,
-        connect_timeout: (router_params.connect_timeout_seconds > 0)
-            .then(|| Duration::from_secs(router_params.connect_timeout_seconds)),
-        ..Default::default()
-    };
+    let pool_config = common::client::ClientPoolConfig::default()
+        .with_idle_timeout(idle_timeout)
+        .with_max_idle_per_host(Some(16))
+        .with_http2_only(false)
+        .with_connect_timeout(connect_timeout);
     let client = common::client::build_hyper_client(tls_client_config, pool_config);
 
     let jwt_token = router_params

@@ -1302,14 +1302,9 @@ mod tests {
 
     #[test]
     fn test_reexported_claims_matches_common_claims() {
-        let claims: super::Claims = common::Claims {
-            sub: "embedder".to_string(),
-            iss: "praeco-idp".to_string(),
-            aud: Some("api".to_string()),
-            exp: 1_900_000_000,
-            oids: vec!["1".to_string()],
-            jti: None,
-        };
+        let claims: super::Claims = common::Claims::new("embedder", "praeco-idp", 1_900_000_000)
+            .with_audience("api")
+            .with_oids(["1"]);
         assert_eq!(claims.sub, "embedder");
     }
 

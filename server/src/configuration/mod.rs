@@ -3249,17 +3249,8 @@ pub(crate) fn intern_static_server_name(name: &str) -> &'static str {
 ///
 /// Returns an error if the string is empty or any dot-separated component is not a valid `u64`.
 pub fn parse_pki_base_oid(oid_str: &str) -> Result<Vec<u64>, Error> {
-    let trimmed = oid_str.trim();
-    if trimmed.is_empty() {
-        return Err(Error::msg("Invalid OID in config: must not be empty"));
-    }
-    trimmed
-        .split('.')
-        .map(|s| {
-            s.parse::<u64>()
-                .with_context(|| format!("Invalid OID component in config: '{}'", s))
-        })
-        .collect()
+    common::x509::parse_oid_components(oid_str)
+        .map_err(|e| Error::msg(format!("Invalid OID in config: {e}")))
 }
 
 impl ServerConfig {
@@ -3334,11 +3325,10 @@ impl ServerConfig {
                 if self.enabled {
                     let loaded_key = crate::tls_conf::load_certified_key(static_name, cert_config)?;
                     if let Some(leaf_der) = loaded_key.cert.first()
-                        && let Ok((_, parsed_cert)) =
-                            x509_parser::parse_x509_certificate(leaf_der.as_ref())
+                        && let Ok((not_after_unix, _)) =
+                            common::x509::extract_cert_validity_and_serial(leaf_der.as_ref())
                     {
-                        pki_info.server_cert_valid_until_unix =
-                            Some(parsed_cert.validity().not_after.timestamp());
+                        pki_info.server_cert_valid_until_unix = Some(not_after_unix);
                     }
                     self.certified_key = Some(loaded_key);
                 }
@@ -3353,25 +3343,17 @@ impl ServerConfig {
         // Extract CRL metadata if client_certs are configured
         if let Some(ref client_certs) = self.client_certs {
             ensure_uniform_crl_strictness(&self.name, client_certs)?;
-            use rustls_pki_types::{CertificateRevocationListDer, pem::PemObject};
             for cc in client_certs {
                 if let Some(ref crl_path) = cc.ssl_client_crl
-                    && let Ok(crl_iter) = CertificateRevocationListDer::pem_file_iter(crl_path)
+                    && let Ok(crls) = common::crl::load_crls_file(crl_path)
+                    && let Ok(summary) = common::crl::inspect_crls(&crls, false)
                 {
-                    for crl_res in crl_iter {
-                        if let Ok(crl_der) = crl_res
-                            && let Ok((_, parsed_crl)) = x509_parser::parse_x509_crl(crl_der.as_ref())
-                        {
-                            pki_info.crl_revoked_certs_count +=
-                                parsed_crl.iter_revoked_certificates().count();
-                            if let Some(next_up) = parsed_crl.next_update() {
-                                let ts = next_up.timestamp();
-                                pki_info.crl_next_update_unix = match pki_info.crl_next_update_unix {
-                                    Some(existing) => Some(existing.min(ts)),
-                                    None => Some(ts),
-                                };
-                            }
-                        }
+                    pki_info.crl_revoked_certs_count += summary.revoked_certs_count;
+                    if let Some(ts) = summary.earliest_next_update_unix {
+                        pki_info.crl_next_update_unix = match pki_info.crl_next_update_unix {
+                            Some(existing) => Some(existing.min(ts)),
+                            None => Some(ts),
+                        };
                     }
                 }
             }

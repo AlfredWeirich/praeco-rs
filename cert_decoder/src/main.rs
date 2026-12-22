@@ -15,8 +15,6 @@
 
 use std::env;
 use std::error::Error;
-use std::fs;
-use x509_parser::der_parser::ber::BerObjectContent;
 use x509_parser::prelude::*;
 
 /// Returns `true` if `oid_str` belongs to the UUID-based OID arc (`2.25.*`).
@@ -27,10 +25,7 @@ fn is_uuid_based_oid(oid_str: &str) -> bool {
 /// Replaces control characters (including ANSI/CSI escape sequences) with U+FFFD
 /// so untrusted X.509 strings cannot manipulate the operator's terminal.
 fn sanitize_terminal_text(input: &str) -> String {
-    input
-        .chars()
-        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
-        .collect()
+    common::sanitize_control_chars(input).into_owned()
 }
 
 /// Main entry point for the certificate decoder.
@@ -48,27 +43,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let cert_file_content = fs::read(&args[1])?;
-    let (_, pem) = x509_parser::pem::parse_x509_pem(&cert_file_content)?;
-    let (_, x509) = X509Certificate::from_der(&pem.contents)?;
+    let certs = common::x509::load_cert_ders_file(&args[1])?;
+    let leaf_der = certs[0].as_ref();
+    let (_, x509) = X509Certificate::from_der(leaf_der)?;
 
     let safe_subject = sanitize_terminal_text(&x509.subject().to_string());
     println!("Subject: {}", safe_subject);
     println!("\n--- Extensions Found ---");
 
-    for ext in x509.extensions() {
-        let oid_str = ext.oid.to_string();
+    for (oid_str, utf8_val) in common::x509::extract_custom_oid_utf8_values(leaf_der, Some(&[2, 25]))? {
         if !is_uuid_based_oid(&oid_str) {
             continue;
         }
 
         println!("OID: {} [UUID-based]", sanitize_terminal_text(&oid_str));
 
-        // Attempt to parse the DER-encoded value of the extension.
-        if let Ok((_, ber)) = x509_parser::der_parser::parse_der(ext.value)
-            && let BerObjectContent::UTF8String(s) = ber.content
-        {
-            let safe_value = sanitize_terminal_text(s);
+        if let Some(value) = utf8_val {
+            let safe_value = sanitize_terminal_text(&value);
             println!("  -> Value: \x1b[32m{}\x1b[0m", safe_value);
         }
     }

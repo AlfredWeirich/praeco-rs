@@ -438,27 +438,13 @@ mod tests {
         assert!(matches!(status, SessionStatus::Pending));
 
         // Confirm session with valid user_code
-        let claims = Claims {
-            sub: "alice".to_string(),
-            iss: "praeco-test".to_string(),
-            aud: None,
-            exp: 9999999999,
-            oids: vec![],
-            jti: None,
-        };
+        let claims = Claims::new("alice", "praeco-test", 9_999_999_999);
         store
             .confirm_session(&info.session_id, Some(&info.user_code), claims)
             .unwrap();
 
         // Second confirm should fail (AlreadyConfirmed)
-        let claims2 = Claims {
-            sub: "alice".to_string(),
-            iss: "praeco-test".to_string(),
-            aud: None,
-            exp: 9999999999,
-            oids: vec![],
-            jti: None,
-        };
+        let claims2 = Claims::new("alice", "praeco-test", 9_999_999_999);
         assert_eq!(
             store.confirm_session(&info.session_id, Some(&info.user_code), claims2),
             Err(ConfirmError::AlreadyConfirmed)
@@ -485,14 +471,7 @@ mod tests {
         let store = SessionStore::new(60);
         let info = store.create_session(None, None).unwrap();
 
-        let claims = Claims {
-            sub: "bob".to_string(),
-            iss: "praeco-test".to_string(),
-            aud: None,
-            exp: 9999999999,
-            oids: vec![],
-            jti: None,
-        };
+        let claims = Claims::new("bob", "praeco-test", 9_999_999_999);
 
         // 1. Missing user_code (None) is rejected (fail-closed)
         let res_missing = store.confirm_session(&info.session_id, None, claims.clone());
@@ -513,14 +492,7 @@ mod tests {
         let store = SessionStore::new(60);
         let info = store.create_session(None, None).unwrap();
 
-        let claims = Claims {
-            sub: "attacker".to_string(),
-            iss: "praeco-test".to_string(),
-            aud: None,
-            exp: 9999999999,
-            oids: vec![],
-            jti: None,
-        };
+        let claims = Claims::new("attacker", "praeco-test", 9_999_999_999);
 
         // 3 failed attempts invalidate the session
         for _ in 0..MAX_CONFIRM_ATTEMPTS {
@@ -568,14 +540,7 @@ mod tests {
         let info2 = store.create_session(None, None).unwrap();
         std::thread::sleep(Duration::from_millis(5));
 
-        let claims = Claims {
-            sub: "charlie".to_string(),
-            iss: "praeco-test".to_string(),
-            aud: None,
-            exp: 9999999999,
-            oids: vec![],
-            jti: None,
-        };
+        let claims = Claims::new("charlie", "praeco-test", 9_999_999_999);
         assert_eq!(
             store.confirm_session(&info2.session_id, None, claims),
             Err(ConfirmError::Expired)

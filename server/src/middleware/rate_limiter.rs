@@ -1067,23 +1067,13 @@ mod tests {
             "test_server",
         );
 
-        let claims_user1 = common::Claims {
-            sub: "user-uuid-1".to_string(),
-            iss: "praeco-idp".to_string(),
-            aud: Some("admin-dashboard".to_string()),
-            exp: 9999999999,
-            oids: vec!["1".to_string()],
-            jti: None,
-        };
+        let claims_user1 = common::Claims::new("user-uuid-1", "praeco-idp", 9_999_999_999)
+            .with_audience("admin-dashboard")
+            .with_oids(["1"]);
 
-        let claims_user2 = common::Claims {
-            sub: "user-uuid-2".to_string(),
-            iss: "praeco-idp".to_string(),
-            aud: Some("admin-dashboard".to_string()),
-            exp: 9999999999,
-            oids: vec!["1".to_string()],
-            jti: None,
-        };
+        let claims_user2 = common::Claims::new("user-uuid-2", "praeco-idp", 9_999_999_999)
+            .with_audience("admin-dashboard")
+            .with_oids(["1"]);
 
         // User 1 consumes their single token
         let mut req1 = Request::builder().uri("/").body(Full::new(Bytes::new())).unwrap();

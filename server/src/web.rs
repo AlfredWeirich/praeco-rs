@@ -1297,14 +1297,12 @@ mod tests {
             .insert(OidCertExtension::from(vec!["1".to_string()]));
         req.extensions_mut()
             .insert(SanCertExtension::from("alice.example.com".to_string()));
-        req.extensions_mut().insert(Claims {
-            sub: "alice".to_string(),
-            iss: "idp".to_string(),
-            aud: Some("web".to_string()),
-            exp: 9_999_999_999,
-            oids: vec!["1".to_string()],
-            jti: Some("jti-1".to_string()),
-        });
+        req.extensions_mut().insert(
+            Claims::new("alice", "idp", 9_999_999_999)
+                .with_audience("web")
+                .with_oids(["1"])
+                .with_jti("jti-1"),
+        );
 
         let res = svc.oneshot(req).await?;
         assert_eq!(res.status(), StatusCode::OK);

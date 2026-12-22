@@ -20,41 +20,27 @@ use std::sync::Arc;
 // === External Crates ===
 use anyhow::Error;
 use rustls::ServerConfig as RustlsServerConfig;
-use rustls::crypto::CryptoProvider;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::{CertificateDer, CertificateRevocationListDer, pem::PemObject};
 use std::fmt::Debug;
 use tracing::trace;
-use x509_parser::prelude::*;
 
 // === Internal Modules ===
 use crate::configuration::{ClientCertConfig, ServerCertConfig};
-use common::{load_certs, load_single_key};
+use common::load_certs;
 
 pub fn load_certified_key(
     server_name: &str,
     server_cert_config: &ServerCertConfig,
 ) -> Result<Arc<CertifiedKey>, Error> {
-    let server_certs = load_certs(&server_cert_config.ssl_certificate, server_name)?;
-    trace!("{}: Server certificates loaded successfully.", server_name);
-
-    let server_key = load_single_key(&server_cert_config.ssl_certificate_key, server_name)?;
-    trace!("{}: Server private key loaded successfully.", server_name);
-
-    let provider = CryptoProvider::get_default()
-        .ok_or_else(|| Error::msg("No default crypto provider available"))?;
-    let signing_key = provider
-        .key_provider
-        .load_private_key(server_key)
-        .map_err(|e| {
-            Error::msg(format!(
-                "{}: Invalid or unsupported private key type: {}",
-                server_name, e
-            ))
-        })?;
-
-    Ok(Arc::new(CertifiedKey::new(server_certs, signing_key)))
+    let key = common::load_certified_key(
+        &server_cert_config.ssl_certificate,
+        &server_cert_config.ssl_certificate_key,
+        server_name,
+    )?;
+    trace!("{}: Server certificates and private key loaded successfully.", server_name);
+    Ok(key)
 }
 
 static CERTIFIED_KEY_INDEX: std::sync::OnceLock<
@@ -465,114 +451,11 @@ pub fn extract_oids_from_cert(cert_der: &[u8]) -> Vec<String> {
 /// Extracts custom PKI OIDs from a DER-encoded X.509 certificate using an
 /// explicit `base_oid` prefix.
 ///
-/// Iterates over every extension in the certificate, checks if its OID starts
-/// with `base_oid`, and if so, returns the trailing suffix components as
-/// dot-separated strings.
-///
-/// # Performance Optimized
-///
-/// This function avoids allocating strings for every OID in the certificate.
-/// It compares the raw integer components of the OID against `base_oid`.
-/// Allocations only occur if a valid match is found and we need to return the suffix.
-///
-/// # Example
-///
-/// If `base_oid` is `Some(&[2, 25])` and the certificate contains an extension with
-/// OID `2.25.42.7`, this function returns `vec!["42.7"]`.
-///
-/// # Arguments
-///
-/// * `cert_der` – Raw DER-encoded bytes of the X.509 certificate.
-/// * `base_oid` – Pre-computed integer components of the base OID, or `None` if unconfigured.
-///
-/// # Returns
-///
-/// A `Vec<String>` of OID suffixes (e.g. `["1", "2.3"]`). Empty if no
-/// matching extensions are found or if `base_oid` is `None`/empty.
-/// Extracts matching OID suffixes relative to `base_oid` from an already-parsed [`X509Certificate`].
-fn extract_oids_from_x509(x509: &X509Certificate<'_>, base_oid: Option<&[u64]>) -> Vec<String> {
-    let mut oids = Vec::new();
-    let base_components = match base_oid {
-        Some(v) if !v.is_empty() => v,
-        _ => return oids,
-    };
-
-    for ext in x509.extensions() {
-        // Get an iterator over the OID's integer components.
-        let mut oid_iter = match ext.oid.iter() {
-            Some(iter) => iter, // Correct for x509-parser v0.16+
-            None => continue,   // Parsing failed or empty
-        };
-
-        // CHECK PREFIX — Compare each component of the base OID against
-        // the certificate extension's OID, both in u64 space.
-        let mut is_match = true;
-        for &base_part in base_components {
-            match oid_iter.next() {
-                Some(cert_part) => {
-                    if cert_part != base_part {
-                        is_match = false;
-                        break;
-                    }
-                }
-                None => {
-                    // The extension's OID is shorter than the base — no match.
-                    is_match = false;
-                    break;
-                }
-            }
-        }
-
-        // EXTRACT SUFFIX — Collect the remaining components after the
-        // base prefix into a dot-separated string.
-        if is_match {
-            let suffix_parts: Vec<String> = oid_iter.map(|u| u.to_string()).collect();
-
-            if !suffix_parts.is_empty() {
-                oids.push(suffix_parts.join("."));
-            }
-        }
-    }
-    oids
-}
-
-/// Extracts the first `DNSName` SAN entry from an already-parsed [`X509Certificate`].
-fn extract_san_from_x509(x509: &X509Certificate<'_>) -> Option<String> {
-    tracing::debug!("Successfully parsed X509 cert. Looking for SAN extension...");
-    let mut found_san_ext = false;
-    for ext in x509.extensions() {
-        if let x509_parser::extensions::ParsedExtension::SubjectAlternativeName(san) =
-            ext.parsed_extension()
-        {
-            found_san_ext = true;
-            tracing::debug!(
-                "Found SubjectAlternativeName extension. Iterating GeneralNames..."
-            );
-            for name in &san.general_names {
-                tracing::debug!("Found GeneralName: {:?}", name);
-                if let x509_parser::extensions::GeneralName::DNSName(domain) = name {
-                    tracing::debug!("Extracted DNSName SAN: {}", domain);
-                    return Some(domain.to_string());
-                }
-            }
-        }
-    }
-    if !found_san_ext {
-        tracing::debug!("No SubjectAlternativeName extension found in client cert!");
-    }
-    None
-}
-
+/// Delegates to [`common::x509::extract_custom_oids`].
 pub fn extract_oids_from_cert_with_base(cert_der: &[u8], base_oid: Option<&[u64]>) -> Vec<String> {
     match base_oid {
-        Some(v) if !v.is_empty() => {}
-        _ => return Vec::new(),
-    }
-
-    if let Ok((_, x509)) = X509Certificate::from_der(cert_der) {
-        extract_oids_from_x509(&x509, base_oid)
-    } else {
-        Vec::new()
+        Some(v) if !v.is_empty() => common::x509::extract_custom_oids(cert_der, v).unwrap_or_default(),
+        _ => Vec::new(),
     }
 }
 
@@ -582,11 +465,11 @@ pub fn extract_cert_san_and_pem(cert_der: &[u8]) -> (Option<String>, Option<Stri
     // 1. Encode DER to PEM
     let pem = ::pem::encode(&::pem::Pem::new("CERTIFICATE", cert_der));
 
-    // 2. Extract SAN
-    let san_dns = match X509Certificate::from_der(cert_der) {
-        Ok((_, x509)) => extract_san_from_x509(&x509),
+    // 2. Extract first DNS SAN
+    let san_dns = match common::x509::extract_dns_sans(cert_der) {
+        Ok(sans) => sans.into_iter().next(),
         Err(e) => {
-            tracing::warn!("Failed to parse client cert DER: {:?}", e);
+            tracing::warn!("Failed to parse client cert DER: {e}");
             None
         }
     };
@@ -631,13 +514,10 @@ pub fn extract_client_metadata_with_base(
     if let Some(leaf) = certs.and_then(|c| c.first()) {
         let leaf_der = leaf.as_ref();
         let pem = ::pem::encode(&::pem::Pem::new("CERTIFICATE", leaf_der));
-        let (san, oids) = match X509Certificate::from_der(leaf_der) {
-            Ok((_, x509)) => (
-                extract_san_from_x509(&x509),
-                extract_oids_from_x509(&x509, base_oid),
-            ),
+        let (san, oids) = match common::x509::inspect_leaf_cert(leaf_der, base_oid) {
+            Ok(meta) => (meta.dns_sans.into_iter().next(), meta.custom_oid_suffixes),
             Err(e) => {
-                tracing::warn!("Failed to parse client cert DER: {:?}", e);
+                tracing::warn!("Failed to parse client cert DER: {e}");
                 (None, Vec::new())
             }
         };
@@ -1037,7 +917,7 @@ mod tests {
         )?;
 
         let client_certs = load_certs(common::test_pki::TestPki::s(&pki.nosan_client_pem), "cli")?;
-        let client_key = load_single_key(common::test_pki::TestPki::s(&pki.nosan_client_key), "cli")?;
+        let client_key = common::load_single_key(common::test_pki::TestPki::s(&pki.nosan_client_key), "cli")?;
         let mut mtls_client_cfg = rustls::ClientConfig::builder_with_provider(crypto_provider())
             .with_safe_default_protocol_versions()?
             .with_root_certificates(root_store)

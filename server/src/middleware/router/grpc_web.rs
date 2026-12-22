@@ -1176,10 +1176,7 @@ mod tests {
                 .with_no_client_auth();
         let client = common::client::build_hyper_client(
             tls_config,
-            common::client::ClientPoolConfig {
-                http2_only: true,
-                ..Default::default()
-            },
+            common::client::ClientPoolConfig::http2_grpc(),
         );
         let uri: Uri = "http://localhost/test.Echo/Say".parse().unwrap();
         handle_grpc_web(

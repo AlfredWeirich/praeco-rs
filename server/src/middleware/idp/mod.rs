@@ -191,7 +191,7 @@ impl IdpService {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        claims.exp = now as usize + self.params.token_expiry_seconds as usize;
+        claims.exp = now.saturating_add(self.params.token_expiry_seconds);
         if claims.jti.is_none() {
             claims.jti = Some(uuid::Uuid::new_v4().to_string());
         }
@@ -300,7 +300,7 @@ impl IdpService {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        claims.exp = now as usize + self.params.token_expiry_seconds as usize;
+        claims.exp = now.saturating_add(self.params.token_expiry_seconds);
         if claims.jti.is_none() {
             claims.jti = Some(uuid::Uuid::new_v4().to_string());
         }
@@ -455,14 +455,7 @@ impl Service<Request<crate::SrvBody>> for IdpService {
                 .map(|ext| (*ext.0).clone())
                 .unwrap_or_default();
 
-            Some(Claims {
-                sub,
-                iss: self.params.issuer.clone(),
-                aud: None,
-                exp: 0,
-                oids,
-                jti: None,
-            })
+            Some(Claims::new(sub, self.params.issuer.clone(), 0).with_oids(oids))
         } else {
             None
         };
@@ -800,7 +793,7 @@ impl Service<Request<crate::SrvBody>> for IdpService {
                             verified_token = true;
                             if let Some(jti) = data.claims.jti {
                                 let exp = if data.claims.exp > 0 {
-                                    data.claims.exp as u64
+                                    data.claims.exp
                                 } else {
                                     let now = std::time::SystemTime::now()
                                         .duration_since(std::time::UNIX_EPOCH)
@@ -1138,14 +1131,10 @@ mod tests {
             .as_secs();
         let jti = "revoke-test-jti-123".to_string();
 
-        let claims = Claims {
-            sub: "test-user".to_string(),
-            iss: "praeco-idp".to_string(),
-            aud: Some("praeco-admin".to_string()),
-            exp: now as usize + 3600,
-            oids: vec!["1".to_string()],
-            jti: Some(jti.clone()),
-        };
+        let claims = Claims::new("test-user", "praeco-idp", now + 3600)
+            .with_audience("praeco-admin")
+            .with_oids(["1"])
+            .with_jti(jti.clone());
         let token = common::sign_jwt(&claims, &enc_key).unwrap();
 
         assert!(!crate::middleware::jwt::get_jwt_revocation_store().is_revoked(&jti));
@@ -1418,14 +1407,9 @@ mod tests {
         let mut idp = create_test_idp_service();
         idp.params.redirect_after_login = r#"/admin?q="quoted"&ok=1"#.to_string();
 
-        let claims = Claims {
-            sub: "alice".to_string(),
-            iss: "praeco-idp".to_string(),
-            aud: Some("praeco-admin".to_string()),
-            exp: 0,
-            oids: vec!["1".to_string()],
-            jti: None,
-        };
+        let claims = Claims::new("alice", "praeco-idp", 0)
+            .with_audience("praeco-admin")
+            .with_oids(["1"]);
         let resp = idp.generate_jwt_cookie_response(claims).unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();

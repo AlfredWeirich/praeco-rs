@@ -67,6 +67,37 @@ client = ["tls", "dep:hyper", "dep:hyper-rustls", "dep:hyper-util", "dep:tower",
 test-pki = ["dep:rcgen", "dep:tempfile", "dep:time"]
 
 [dev-dependencies]
+http-body-util = { workspace = true }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
 time = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
+
+[[example]]
+name = "ip_and_forwarding"
+
+[[example]]
+name = "proxy_protocol_v2"
+
+[[example]]
+name = "config_cascade"
+
+[[example]]
+name = "mtls_hyper_client"
+required-features = ["client", "test-pki"]
+
+[[example]]
+name = "tls_pqc_inspect"
+required-features = ["tls", "test-pki"]
+
+[[example]]
+name = "x509_and_crl"
+required-features = ["crl", "test-pki"]
+
+[[example]]
+name = "eddsa_jwt_rotation"
+required-features = ["jwt", "test-pki"]
+
+[[example]]
+name = "ephemeral_test_pki"
+required-features = ["crl", "tls", "jwt", "test-pki"]

@@ -50,7 +50,7 @@ const MAX_JTI_LEN: usize = 256;
 /// Leeway in seconds applied by `jsonwebtoken::Validation::new` by default when
 /// checking `exp`. Revocation entries must outlive `exp + JWT_EXP_LEEWAY_SECS`
 /// so a token revoked near expiration cannot be replayed during the grace window.
-pub const JWT_EXP_LEEWAY_SECS: u64 = 60;
+pub use common::JWT_EXP_LEEWAY_SECS;
 
 /// Min-heap of `(expires_at, jti)` pairs ordered by earliest expiration timestamp.
 type ExpiryMinHeap = BinaryHeap<Reverse<(u64, String)>>;
@@ -378,7 +378,7 @@ impl<S> Layer<S> for JwtAuthLayer {
             expected_issuer: self.expected_issuer.clone(),
             expected_audience: self.expected_audience.clone(),
             revoke_on_paths: Arc::clone(&self.revoke_on_paths),
-            verify_options: self.verify_options,
+            verify_options: self.verify_options.clone(),
             optional: self.optional,
         }
     }
@@ -416,17 +416,6 @@ pub struct JwtAuthService<S> {
     /// When `true`, requests without a token pass through unauthenticated so downstream
     /// layers (e.g. `RbacLayer`) can allow public routes while rejecting protected ones.
     optional: bool,
-}
-
-/// Case-insensitively strips the RFC 7235 `"Bearer "` authorization scheme prefix.
-#[inline]
-fn strip_bearer_prefix(header_val: &str) -> Option<&str> {
-    let prefix = header_val.get(..7)?;
-    if prefix.eq_ignore_ascii_case("bearer ") {
-        header_val.get(7..)
-    } else {
-        None
-    }
 }
 
 #[pin_project(project = JwtAuthFutureProj)]
@@ -504,9 +493,7 @@ where
             .headers()
             .get(hyper::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .and_then(strip_bearer_prefix)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .and_then(common::extract_bearer_token);
 
         // If not found in header, check the cookie fallback (if configured).
         if token.is_none()
@@ -562,7 +549,7 @@ where
             &self.decoding_keys,
             self.expected_issuer.as_str(),
             self.expected_audience.as_str(),
-            self.verify_options,
+            &self.verify_options,
         ) {
             Ok(claims) => claims,
             Err(e) => {
@@ -611,7 +598,7 @@ where
             && let Some(ref jti) = claims.jti
         {
             let exp = if claims.exp > 0 {
-                claims.exp as u64
+                claims.exp
             } else {
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -847,14 +834,10 @@ mod tests {
             .as_secs();
 
         let jti = "test-jti-uuid-999".to_string();
-        let claims = Claims {
-            sub: "admin-user".to_string(),
-            iss: "test-issuer".to_string(),
-            aud: Some("test-aud".to_string()),
-            exp: now as usize + 3600,
-            oids: vec!["1".to_string()],
-            jti: Some(jti.clone()),
-        };
+        let claims = Claims::new("admin-user", "test-issuer", now + 3600)
+            .with_audience("test-aud")
+            .with_oids(["1"])
+            .with_jti(jti.clone());
 
         let token = common::sign_jwt(&claims, &enc_key).unwrap();
 
@@ -914,14 +897,10 @@ mod tests {
             .as_secs();
 
         let jti = "logout-auto-revoke-jti-42".to_string();
-        let claims = Claims {
-            sub: "admin-user".to_string(),
-            iss: "test-issuer".to_string(),
-            aud: Some("test-aud".to_string()),
-            exp: now as usize + 3600,
-            oids: vec!["1".to_string()],
-            jti: Some(jti.clone()),
-        };
+        let claims = Claims::new("admin-user", "test-issuer", now + 3600)
+            .with_audience("test-aud")
+            .with_oids(["1"])
+            .with_jti(jti.clone());
 
         let token = common::sign_jwt(&claims, &enc_key).unwrap();
         assert!(!get_jwt_revocation_store().is_revoked(&jti));
@@ -996,24 +975,16 @@ mod tests {
             .unwrap()
             .as_secs();
 
-        let alice_claims = Claims {
-            sub: "alice-uuid".to_string(),
-            iss: "test-issuer".to_string(),
-            aud: Some("test-aud".to_string()),
-            exp: now as usize + 3600,
-            oids: vec!["1".to_string()],
-            jti: Some("alice-jti".to_string()),
-        };
+        let alice_claims = Claims::new("alice-uuid", "test-issuer", now + 3600)
+            .with_audience("test-aud")
+            .with_oids(["1"])
+            .with_jti("alice-jti");
         let alice_token = common::sign_jwt(&alice_claims, &enc_key).unwrap();
 
-        let bob_claims = Claims {
-            sub: "bob-uuid".to_string(),
-            iss: "test-issuer".to_string(),
-            aud: Some("test-aud".to_string()),
-            exp: now as usize + 3600,
-            oids: vec!["1".to_string()],
-            jti: Some("bob-jti".to_string()),
-        };
+        let bob_claims = Claims::new("bob-uuid", "test-issuer", now + 3600)
+            .with_audience("test-aud")
+            .with_oids(["1"])
+            .with_jti("bob-jti");
         let bob_token = common::sign_jwt(&bob_claims, &enc_key).unwrap();
 
         let inner_svc = service_fn(|_req: Request<Full<Bytes>>| async {
@@ -1121,14 +1092,10 @@ mod tests {
 
         // Token expired 10s ago: still accepted by jsonwebtoken's default 60s leeway.
         let jti = "leeway-window-jti-1".to_string();
-        let claims = Claims {
-            sub: "leeway-user".to_string(),
-            iss: "test-issuer".to_string(),
-            aud: Some("test-aud".to_string()),
-            exp: (now - 10) as usize,
-            oids: vec!["1".to_string()],
-            jti: Some(jti.clone()),
-        };
+        let claims = Claims::new("leeway-user", "test-issuer", now - 10)
+            .with_audience("test-aud")
+            .with_oids(["1"])
+            .with_jti(jti.clone());
         let token = common::sign_jwt(&claims, &enc_key).unwrap();
 
         let inner_svc = service_fn(|_req: Request<Full<Bytes>>| async {
@@ -1182,14 +1149,10 @@ mod tests {
             .unwrap()
             .as_secs();
 
-        let valid_claims = Claims {
-            sub: "policy-user".to_string(),
-            iss: "test-issuer".to_string(),
-            aud: Some("test-aud".to_string()),
-            exp: (now + 300) as usize,
-            oids: vec!["1".to_string()],
-            jti: Some("policy-jti-1".to_string()),
-        };
+        let valid_claims = Claims::new("policy-user", "test-issuer", now + 300)
+            .with_audience("test-aud")
+            .with_oids(["1"])
+            .with_jti("policy-jti-1");
         let valid_token = common::sign_jwt(&valid_claims, &enc_key).unwrap();
 
         let no_jti_claims = Claims {
@@ -1199,7 +1162,7 @@ mod tests {
         let no_jti_token = common::sign_jwt(&no_jti_claims, &enc_key).unwrap();
 
         let long_lived_claims = Claims {
-            exp: (now + 7200) as usize,
+            exp: now + 7200,
             jti: Some("policy-jti-2".to_string()),
             ..valid_claims.clone()
         };
@@ -1220,10 +1183,9 @@ mod tests {
             expected_issuer: "test-issuer".to_string(),
             expected_audience: "test-aud".to_string(),
             revoke_on_paths: Arc::new(Vec::new()),
-            verify_options: JwtVerifyOptions {
-                require_jti: true,
-                max_token_lifetime_secs: Some(600),
-            },
+            verify_options: JwtVerifyOptions::default()
+                .with_require_jti(true)
+                .with_max_token_lifetime_secs(Some(600)),
             optional: false,
         };
 
@@ -1269,14 +1231,10 @@ mod tests {
             .unwrap()
             .as_secs();
 
-        let valid_claims = Claims {
-            sub: "opt-user".to_string(),
-            iss: "test-issuer".to_string(),
-            aud: Some("test-aud".to_string()),
-            exp: (now + 300) as usize,
-            oids: vec!["1".to_string()],
-            jti: Some("opt-jti-1".to_string()),
-        };
+        let valid_claims = Claims::new("opt-user", "test-issuer", now + 300)
+            .with_audience("test-aud")
+            .with_oids(["1"])
+            .with_jti("opt-jti-1");
         let valid_token = common::sign_jwt(&valid_claims, &enc_key).unwrap();
 
         let inner_svc = service_fn(|req: Request<Full<Bytes>>| async move {
@@ -1354,14 +1312,10 @@ mod tests {
             .unwrap()
             .as_secs();
 
-        let valid_claims = Claims {
-            sub: "opt-guest-user".to_string(),
-            iss: "test-issuer".to_string(),
-            aud: Some("test-aud".to_string()),
-            exp: (now + 300) as usize,
-            oids: vec!["1".to_string()],
-            jti: Some("opt-guest-jti-1".to_string()),
-        };
+        let valid_claims = Claims::new("opt-guest-user", "test-issuer", now + 300)
+            .with_audience("test-aud")
+            .with_oids(["1"])
+            .with_jti("opt-guest-jti-1");
         let valid_token = common::sign_jwt(&valid_claims, &enc_key).unwrap();
 
         let inner_svc = service_fn(|req: Request<Full<Bytes>>| async move {

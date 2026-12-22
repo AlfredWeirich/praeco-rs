@@ -181,23 +181,15 @@ fn create_and_verify_pair(
     let decoding_keys = load_decoding_keys(std::slice::from_ref(&cfg.public_key_path))
         .map_err(|e| format!("{e:#}"))?;
 
-    let claims1 = Claims {
-        sub: cfg.subject.clone(),
-        iss: cfg.issuer.clone(),
-        aud: Some(cfg.audience.clone()),
-        exp: now.saturating_add(cfg.ttl1_secs) as usize,
-        oids: cfg.oids.clone(),
-        jti: Some(uuid::Uuid::new_v4().to_string()),
-    };
+    let claims1 = Claims::new(&cfg.subject, &cfg.issuer, now.saturating_add(cfg.ttl1_secs))
+        .with_audience(&cfg.audience)
+        .with_oids(cfg.oids.clone())
+        .with_jti(uuid::Uuid::new_v4().to_string());
 
-    let claims2 = Claims {
-        sub: cfg.subject.clone(),
-        iss: cfg.issuer.clone(),
-        aud: Some(cfg.audience.clone()),
-        exp: now.saturating_add(cfg.ttl2_secs) as usize,
-        oids: cfg.oids.clone(),
-        jti: Some(uuid::Uuid::new_v4().to_string()),
-    };
+    let claims2 = Claims::new(&cfg.subject, &cfg.issuer, now.saturating_add(cfg.ttl2_secs))
+        .with_audience(&cfg.audience)
+        .with_oids(cfg.oids.clone())
+        .with_jti(uuid::Uuid::new_v4().to_string());
 
     let token1 = sign_jwt(&claims1, &encoding_key).map_err(|e| format!("{e:#}"))?;
     let token2 = sign_jwt(&claims2, &encoding_key).map_err(|e| format!("{e:#}"))?;
@@ -289,8 +281,8 @@ mod tests {
         assert_eq!(d1.aud.as_deref(), Some("custom-aud"));
         assert_eq!(d1.sub, "alice");
         assert_eq!(d1.oids, vec!["10", "20"]);
-        assert_eq!(d1.exp, (now + 7200) as usize);
-        assert_eq!(d2.exp, (now + 900) as usize);
+        assert_eq!(d1.exp, now + 7200);
+        assert_eq!(d2.exp, now + 900);
     }
 
     #[test]

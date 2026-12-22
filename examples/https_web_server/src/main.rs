@@ -264,17 +264,13 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
         let make_jwt = |sub: &str, oid: &str, jti: &str| -> anyhow::Result<String> {
-            common::sign_jwt(
-                &common::Claims {
-                    sub: sub.to_string(),
-                    iss: "praeco-idp".to_string(),
-                    aud: Some("https-web-server".to_string()),
-                    exp: (now + 300) as usize,
-                    oids: vec![oid.to_string()],
-                    jti: Some(jti.to_string()),
-                },
+            Ok(common::sign_jwt(
+                &common::Claims::new(sub, "praeco-idp", now + 300)
+                    .with_audience("https-web-server")
+                    .with_oids([oid])
+                    .with_jti(jti),
                 &enc_key,
-            )
+            )?)
         };
 
         let router = build_app_router()?;

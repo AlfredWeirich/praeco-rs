@@ -123,10 +123,7 @@
         );
         let grpc_client = common::client::build_hyper_client(
             tls,
-            common::client::ClientPoolConfig {
-                http2_only: true,
-                ..Default::default()
-            },
+            common::client::ClientPoolConfig::http2_grpc(),
         );
         (http_client, grpc_client)
     }

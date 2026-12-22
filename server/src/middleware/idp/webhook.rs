@@ -123,19 +123,19 @@ impl WebhookClient {
         validate_webhook_url(&url)?;
 
         // If webhook uses HTTPS, load mTLS configs if provided
-        let root_store = common::build_root_store(&params.claims_webhook_ca_cert)?;
+        let root_store = common::build_root_store(
+            params.claims_webhook_ca_cert.as_deref().map(std::path::Path::new),
+        )?;
         let tls_config = common::build_tls_client_config(
             root_store,
-            params.claims_webhook_client_cert.as_deref(),
-            params.claims_webhook_client_key.as_deref(),
+            params.claims_webhook_client_cert.as_deref().map(std::path::Path::new),
+            params.claims_webhook_client_key.as_deref().map(std::path::Path::new),
         )?;
 
-        let pool_config = common::client::ClientPoolConfig {
-            idle_timeout: Some(Duration::from_secs(60)),
-            max_idle_per_host: Some(16),
-            http2_only: false,
-            ..Default::default()
-        };
+        let pool_config = common::client::ClientPoolConfig::default()
+            .with_idle_timeout(Some(Duration::from_secs(60)))
+            .with_max_idle_per_host(Some(16))
+            .with_http2_only(false);
 
         let client = common::client::build_hyper_client(tls_config, pool_config);
 

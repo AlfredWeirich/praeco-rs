@@ -96,10 +96,7 @@ mod tests {
                 .expect("safe default TLS protocol versions")
                 .with_root_certificates(root_store)
                 .with_no_client_auth();
-        let pool_config = common::client::ClientPoolConfig {
-            http2_only: true,
-            ..Default::default()
-        };
+        let pool_config = common::client::ClientPoolConfig::http2_grpc();
         let client = common::client::build_hyper_client(tls_config, pool_config);
 
         let req_uri: Uri = "http://localhost/chat.ChatService/SendMessage".parse().unwrap();
@@ -222,10 +219,7 @@ mod tests {
                 .expect("safe default TLS protocol versions")
                 .with_root_certificates(root_store)
                 .with_no_client_auth();
-        let pool_config = common::client::ClientPoolConfig {
-            http2_only: true,
-            ..Default::default()
-        };
+        let pool_config = common::client::ClientPoolConfig::http2_grpc();
         let client = common::client::build_hyper_client(tls_config, pool_config);
 
         let req_uri: Uri = "http://localhost/chat.ChatService/StreamGlobalEvents".parse().unwrap();
@@ -304,10 +298,7 @@ mod tests {
                 .expect("safe default TLS protocol versions")
                 .with_root_certificates(root_store)
                 .with_no_client_auth();
-        let pool_config = common::client::ClientPoolConfig {
-            http2_only: true,
-            ..Default::default()
-        };
+        let pool_config = common::client::ClientPoolConfig::http2_grpc();
         let client = common::client::build_hyper_client(tls_config, pool_config);
 
         let req_uri: Uri = "http://localhost/chat.ChatService/SendMessage".parse().unwrap();
@@ -406,10 +397,7 @@ mod tests {
                 .expect("safe default TLS protocol versions")
                 .with_root_certificates(root_store)
                 .with_no_client_auth();
-        let pool_config = common::client::ClientPoolConfig {
-            http2_only: true,
-            ..Default::default()
-        };
+        let pool_config = common::client::ClientPoolConfig::http2_grpc();
         let client = common::client::build_hyper_client(tls_config, pool_config);
 
         let req_uri: Uri = "http://localhost/chat.ChatService/CreateOrder".parse().unwrap();

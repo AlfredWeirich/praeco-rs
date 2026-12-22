@@ -2,9 +2,7 @@
 
 use crate::RelayError;
 use rustls::RootCertStore;
-use rustls::pki_types::{
-    CertificateDer, CertificateRevocationListDer, PrivateKeyDer, pem::PemObject,
-};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use rustls::server::WebPkiClientVerifier;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,20 +11,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 /// Computes a 32-byte SHA-256 fingerprint of a DER-encoded X.509 certificate
-/// using `rustls`'s active `aws-lc-rs` hash provider.
+/// using `praeco-common`'s `rustls` `aws-lc-rs` hash provider.
 pub(crate) fn cert_sha256_fingerprint(cert_der: &[u8]) -> Option<[u8; 32]> {
-    let hash_provider = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256
-        .tls13()?
-        .common
-        .hash_provider;
-    let digest = hash_provider.hash(cert_der);
-    let mut out = [0u8; 32];
-    if digest.as_ref().len() == 32 {
-        out.copy_from_slice(digest.as_ref());
-        Some(out)
-    } else {
-        None
-    }
+    common::cert_sha256_fingerprint(cert_der)
 }
 
 
@@ -85,14 +72,12 @@ fn setup_mtls_acceptor_and_serials(
     let mut revoked_serials = std::collections::HashSet::new();
 
     if let Some(path) = crl_path {
-        let crls =
-            CertificateRevocationListDer::pem_file_iter(path)?.collect::<Result<Vec<_>, _>>()?;
-        if crls.is_empty() {
-            return Err(RelayError::Io(std::io::Error::new(
+        let crls = common::crl::load_crls_file(path).map_err(|err| {
+            RelayError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("CRL file '{path}' contains no CRL entries"),
-            )));
-        }
+                format!("Invalid CRL '{path}': {err}"),
+            ))
+        })?;
         for crl_der in &crls {
             if let Err(err) = common::crl::check_crl_not_expired(crl_der.as_ref()) {
                 warn!(crl_path = %path, error = %err, "CRL validation check failed");
@@ -138,8 +123,12 @@ fn setup_mtls_acceptor_and_serials(
 pub fn parse_revoked_serials_from_crl_pem(
     crl_path: &str,
 ) -> Result<std::collections::HashSet<Vec<u8>>, RelayError> {
-    let crls =
-        CertificateRevocationListDer::pem_file_iter(crl_path)?.collect::<Result<Vec<_>, _>>()?;
+    let crls = common::crl::load_crls_file(crl_path).map_err(|err| {
+        RelayError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Invalid CRL '{crl_path}': {err}"),
+        ))
+    })?;
     common::crl::extract_revoked_serials_from_crls(&crls).map_err(|err| {
         RelayError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -150,10 +139,7 @@ pub fn parse_revoked_serials_from_crl_pem(
 
 /// Extracts the leaf certificate's `notAfter` UNIX timestamp (seconds) and raw serial bytes.
 pub fn extract_cert_expiry_and_serial(cert_der: &[u8]) -> Option<(i64, Vec<u8>)> {
-    let (_, cert) = x509_parser::parse_x509_certificate(cert_der).ok()?;
-    let not_after = cert.validity().not_after.timestamp();
-    let serial = cert.raw_serial().to_vec();
-    Some((not_after, serial))
+    common::x509::extract_cert_validity_and_serial(cert_der).ok()
 }
 
 pub(crate) fn current_unix_timestamp() -> i64 {
@@ -316,21 +302,7 @@ pub fn spawn_crl_reload_watcher_with_strict(
 
 /// Extracts all DNS Subject Alternative Names (SANs) from a DER-encoded X.509 certificate.
 pub fn extract_allowed_snis(cert_der: &[u8]) -> Vec<String> {
-    let mut allowed_snis = Vec::new();
-    if let Ok((_, cert)) = x509_parser::parse_x509_certificate(cert_der) {
-        for ext in cert.iter_extensions() {
-            if let x509_parser::extensions::ParsedExtension::SubjectAlternativeName(san) =
-                ext.parsed_extension()
-            {
-                for name in &san.general_names {
-                    if let x509_parser::extensions::GeneralName::DNSName(dns) = name {
-                        allowed_snis.push(dns.to_string());
-                    }
-                }
-            }
-        }
-    }
-    allowed_snis
+    common::x509::extract_dns_sans(cert_der).unwrap_or_default()
 }
 
 #[cfg(test)]

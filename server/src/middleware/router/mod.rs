@@ -322,40 +322,40 @@ impl RouterService {
         }
         let router = Arc::new(router);
 
-        let root_store = build_root_store(&router_params.ssl_root_certificate)?;
+        let root_store = build_root_store(
+            router_params.ssl_root_certificate.as_deref().map(std::path::Path::new),
+        )?;
         let is_mtls = router_params.authentication == AuthenticationMethod::ClientCert;
 
         let tls_client_config = if is_mtls {
             build_tls_client_config(
                 root_store,
-                router_params.ssl_client_certificate.as_deref(),
-                router_params.ssl_client_key.as_deref(),
+                router_params.ssl_client_certificate.as_deref().map(std::path::Path::new),
+                router_params.ssl_client_key.as_deref().map(std::path::Path::new),
             )?
         } else {
             build_tls_client_config(root_store, None, None)?
         };
 
+        let connect_timeout = (router_params.connect_timeout_seconds > 0)
+            .then(|| std::time::Duration::from_secs(router_params.connect_timeout_seconds));
+        let idle_timeout = Some(std::time::Duration::from_secs(router_params.idle_timeout_seconds));
+
         let client = {
-            let pool_config = common::client::ClientPoolConfig {
-                idle_timeout: Some(std::time::Duration::from_secs(router_params.idle_timeout_seconds)),
-                max_idle_per_host: Some(1024),
-                http2_only: false,
-                connect_timeout: (router_params.connect_timeout_seconds > 0)
-                    .then(|| std::time::Duration::from_secs(router_params.connect_timeout_seconds)),
-                ..Default::default()
-            };
+            let pool_config = common::client::ClientPoolConfig::default()
+                .with_idle_timeout(idle_timeout)
+                .with_max_idle_per_host(Some(1024))
+                .with_http2_only(false)
+                .with_connect_timeout(connect_timeout);
             common::client::build_hyper_client(tls_client_config.clone(), pool_config)
         };
 
         let grpc_client = {
-            let pool_config = common::client::ClientPoolConfig {
-                idle_timeout: Some(std::time::Duration::from_secs(router_params.idle_timeout_seconds)),
-                max_idle_per_host: Some(1024),
-                http2_only: true,
-                connect_timeout: (router_params.connect_timeout_seconds > 0)
-                    .then(|| std::time::Duration::from_secs(router_params.connect_timeout_seconds)),
-                ..Default::default()
-            };
+            let pool_config = common::client::ClientPoolConfig::default()
+                .with_idle_timeout(idle_timeout)
+                .with_max_idle_per_host(Some(1024))
+                .with_http2_only(true)
+                .with_connect_timeout(connect_timeout);
             common::client::build_hyper_client(tls_client_config.clone(), pool_config)
         };
 

@@ -2052,6 +2052,7 @@ name = "praeco-cert-decoder"
 version = "0.5.2"
 dependencies = [
  "asn1-rs",
+ "praeco-common",
  "x509-parser",
 ]
 
@@ -2082,6 +2083,7 @@ dependencies = [
 name = "praeco-common"
 version = "0.8.0"
 dependencies = [
+ "http-body-util",
  "hyper",
  "hyper-rustls",
  "hyper-util",
