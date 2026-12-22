@@ -1,9 +1,10 @@
 //! PROXY-Protocol v2 (HAProxy) Encoder, Decoder & Stream Utilities.
 //!
-//! Provides zero-dependency encoding and decoding for HAProxy PROXY-Protocol v2
-//! headers (IPv4 and IPv6 over TCP/UDP, `LOCAL` healthchecks, and TLV extensions),
-//! plus [`PrefixedStream`] and [`accept_optional_proxy_v2`] for transparent
-//! fallback on streams that may or may not carry a PROXY v2 preamble.
+//! Enabled via the default `proxy-protocol` Cargo feature (`tokio/io-util` only).
+//! Provides strict HAProxy PROXY-Protocol v2 encoding and decoding (IPv4 and IPv6
+//! over TCP/UDP, `LOCAL` healthchecks, and TLV extensions), plus [`PrefixedStream`]
+//! and [`accept_optional_proxy_v2`] for transparent fallback on streams that may
+//! or may not carry a PROXY v2 preamble.
 
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -277,6 +278,13 @@ fn decode_ipv6_or_mapped(octets: [u8; 16], port: u16) -> SocketAddr {
     }
 }
 
+fn validate_tlv_framing(raw_tlvs: &[u8]) -> Result<(), ProxyProtocolError> {
+    for entry in (ProxyV2TlvIter { remaining: raw_tlvs }) {
+        let _ = entry?;
+    }
+    Ok(())
+}
+
 async fn read_proxy_v2_from_fixed_header<R: AsyncRead + Unpin>(
     header: [u8; 16],
     reader: &mut R,
@@ -309,6 +317,7 @@ async fn read_proxy_v2_from_fixed_header<R: AsyncRead + Unpin>(
         };
         let mut payload = vec![0u8; payload_len];
         reader.read_exact(&mut payload).await?;
+        validate_tlv_framing(&payload)?;
         return Ok(ProxyV2Header {
             command,
             transport,
@@ -347,6 +356,7 @@ async fn read_proxy_v2_from_fixed_header<R: AsyncRead + Unpin>(
             let src_port = u16::from_be_bytes([payload[8], payload[9]]);
             let dst_port = u16::from_be_bytes([payload[10], payload[11]]);
             let raw_tlvs = payload.split_off(12);
+            validate_tlv_framing(&raw_tlvs)?;
             Ok(ProxyV2Header {
                 command,
                 transport,
@@ -372,6 +382,7 @@ async fn read_proxy_v2_from_fixed_header<R: AsyncRead + Unpin>(
             let src_port = u16::from_be_bytes([payload[32], payload[33]]);
             let dst_port = u16::from_be_bytes([payload[34], payload[35]]);
             let raw_tlvs = payload.split_off(36);
+            validate_tlv_framing(&raw_tlvs)?;
             Ok(ProxyV2Header {
                 command,
                 transport,
@@ -391,6 +402,7 @@ async fn read_proxy_v2_from_fixed_header<R: AsyncRead + Unpin>(
                 });
             }
             let raw_tlvs = payload.split_off(216);
+            validate_tlv_framing(&raw_tlvs)?;
             Ok(ProxyV2Header {
                 command,
                 transport,
@@ -539,13 +551,16 @@ impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        let prefix_len = self.prefix.get_ref().len() as u64;
-        if self.prefix.position() < prefix_len {
-            let before = buf.remaining();
-            let unfilled = buf.initialize_unfilled();
-            let to_read = std::cmp::min(before, unfilled.len());
-            let n = std::io::Read::read(&mut self.prefix, &mut unfilled[..to_read])?;
-            buf.advance(n);
+        let rem = self.remaining_prefix();
+        if !rem.is_empty() {
+            let to_copy = rem.len().min(buf.remaining());
+            buf.put_slice(&rem[..to_copy]);
+            let new_pos = self.prefix.position() + (to_copy as u64);
+            self.prefix.set_position(new_pos);
+            if self.remaining_prefix().is_empty() {
+                // Free the prefix heap buffer once completely drained.
+                self.prefix = Cursor::new(Vec::new());
+            }
             Poll::Ready(Ok(()))
         } else {
             Pin::new(&mut self.stream).poll_read(cx, buf)
@@ -778,6 +793,33 @@ mod tests {
         stream.read_to_end(&mut rest).await.unwrap();
         assert_eq!(rest, b"LO WORLD");
         assert!(stream.remaining_prefix().is_empty());
+        assert_eq!(stream.prefix.get_ref().capacity(), 0);
         assert_eq!(stream.get_mut().position(), 5);
+    }
+
+    #[tokio::test]
+    async fn test_read_proxy_v2_header_rejects_truncated_tlv_block() {
+        let client_addr: SocketAddr = "198.51.100.42:54321".parse().unwrap();
+        let relay_addr: SocketAddr = "203.0.113.1:443".parse().unwrap();
+
+        // Valid AUTHORITY TLV followed by a truncated ALPN TLV claiming 10 bytes with only 2 present
+        let mut buf = encode_proxy_v2(client_addr, relay_addr);
+        let authority = b"api.example.test";
+        let tlv_bytes_len = (3 + authority.len()) + 5; // 5 bytes instead of 3 + 10
+        buf[14..16].copy_from_slice(&((12 + tlv_bytes_len) as u16).to_be_bytes());
+        buf.push(PP2_TYPE_AUTHORITY);
+        buf.extend_from_slice(&(authority.len() as u16).to_be_bytes());
+        buf.extend_from_slice(authority);
+        buf.push(PP2_TYPE_ALPN);
+        buf.extend_from_slice(&(10u16).to_be_bytes());
+        buf.extend_from_slice(b"h2");
+
+        let err = read_proxy_v2_header(&mut Cursor::new(buf))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ProxyProtocolError::TruncatedPayload { expected: 13, got: 5 }
+        ));
     }
 }

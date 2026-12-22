@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 /// Errors returned when parsing CLI configuration path options.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConfigPathError {
     /// A configuration flag (`-c`, `--config`, or `--config=`) was supplied without a path value.

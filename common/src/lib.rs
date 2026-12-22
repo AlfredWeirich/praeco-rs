@@ -66,3 +66,23 @@ pub use jwt::{
     load_decoding_keys, load_encoding_key, sign_jwt, sign_jwt_claims, sign_jwt_with_kid,
     verify_jwt, verify_jwt_claims, verify_jwt_with_options,
 };
+
+#[cfg(test)]
+mod error_trait_tests {
+    fn assert_std_error_send_sync<E: std::error::Error + Send + Sync + 'static>() {}
+
+    #[test]
+    fn all_domain_errors_are_std_error_send_sync_static() {
+        assert_std_error_send_sync::<crate::config_path::ConfigPathError>();
+        #[cfg(feature = "proxy-protocol")]
+        assert_std_error_send_sync::<crate::proxy_protocol::ProxyProtocolError>();
+        #[cfg(feature = "x509")]
+        assert_std_error_send_sync::<crate::x509::X509Error>();
+        #[cfg(feature = "crl")]
+        assert_std_error_send_sync::<crate::crl::CrlValidationError>();
+        #[cfg(feature = "tls")]
+        assert_std_error_send_sync::<crate::tls::TlsError>();
+        #[cfg(feature = "jwt")]
+        assert_std_error_send_sync::<crate::jwt::JwtError>();
+    }
+}

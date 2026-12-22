@@ -2,7 +2,7 @@
 //! parsing, and transparent `PrefixedStream` fallback for mixed traffic.
 //!
 //! Run with:
-//! `cargo run -p praeco-common --no-default-features --example proxy_protocol_v2`
+//! `cargo run -p praeco-common --no-default-features --features "proxy-protocol" --example proxy_protocol_v2`
 
 use std::io::Cursor;
 use std::net::SocketAddr;

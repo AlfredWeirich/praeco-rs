@@ -168,7 +168,7 @@ target/release/client -s mtls --ca "$CA" --cert "$CERT" --key "$KEY" \
 
 ## 5. Newly Added *(Recent Highlights)*
 
-* **Unreleased (`main`)**: Global `log_stdout` toggle (default `true`; supports file-only, OTLP-only, and zero-overhead `NoSubscriber` silent mode in `praeco-rs` & `praeco-relay-server`), global & per-server `log_level`, `SecurityHeaders.preserve_upstream`, and HTTP/2+HTTP/3 upstream interoperability hardening.
+* **`v0.10.0`**: Upgraded to standalone `praeco-common 0.8.0` (typed `thiserror` TLS/JWT/X.509/CRL APIs, zero-Tokio core, 128-bit UUID OID decoding, deduplicated PKI & Bearer helpers), global `log_stdout` toggle (default `true`; supports file-only, OTLP-only, and zero-overhead `NoSubscriber` silent mode in `praeco-rs` & `praeco-relay-server`), global & per-server `log_level`, `SecurityHeaders.preserve_upstream`, and HTTP/2+HTTP/3 upstream interoperability hardening.
 * **`v0.9.0-rc.2`**: TLS & Post-Quantum Cryptography (PQC) handshake observability (`praeco::tls` tracing target + `/status` and Prometheus `/metrics` PQC/classical/resumed counters).
 * **`v0.9.0-rc.1`**: Hybrid app hosting via `ServiceRegistry` (`service = "Web"` / `backend_type = "web"` with `WebRouter<S>`) and declarative local `Router` backends (`static_files`, `redirect`, `mock`). See [ReadmeWeb.md](ReadmeWeb.md) and [`examples/hybrid_web_portal`](examples/hybrid_web_portal).
 * **`v0.8.3`**: Optional distributed Dragonfly/Redis L2 cache (`--features cache-l2-dragonfly`, see [Config.md](Config.md#optional-distributed-l2-cache-cachel2)), `421 Misdirected Request` SNI/authority protection, and mandatory `?aud` on IdP token issuance.
@@ -284,11 +284,11 @@ You can embed Praeco's gateway stack, Tower middlewares, or full dual-stack / tu
 
 ```toml
 [dependencies]
-praeco-rs = { version = "0.9", default-features = false }
+praeco-rs = { version = "0.10", default-features = false }
 # Enable the embedded WebRouter & typed extractors (State, Query, Path, Json, TraceId, UserRoles, JwtClaims, ...):
-# praeco-rs = { version = "0.9", default-features = false, features = ["web"] }
+# praeco-rs = { version = "0.10", default-features = false, features = ["web"] }
 # Enable the otp-actor-supervised Dragonfly/Redis distributed L2 response cache:
-# praeco-rs = { version = "0.9", default-features = false, features = ["cache-l2-dragonfly"] }
+# praeco-rs = { version = "0.10", default-features = false, features = ["cache-l2-dragonfly"] }
 ```
 
 Key library entry points re-exported at the crate root:
@@ -744,7 +744,7 @@ This repository is organized as a Cargo workspace containing `praeco-rs` and com
 
 * [`server/` (`praeco-rs`)](server/Cargo.toml) – Core Zero-Trust API Gateway, library crate (`runner` + `stack` + optional `web` router), and CLI binary.
 * [`relay-server/` (`praeco-relay-server`)](relay-server/README.md) – Standalone Layer-4 SNI Relay Server for outbound zero-trust reverse tunnels (`yamux` + `PROXY v2`).
-* [`common/` (`praeco-common`)](common/Readme.md) – Shared JWT helpers (`jwt`), TLS/PKI builders (`tls`), HTTP client pool (`client`), `PROXY v2` parser/encoder, canonical IP normalization, and feature-gated `test-pki` ephemeral test PKI.
+* [`common/` (`praeco-common`)](common/Readme.md) – Standalone Zero-Trust Rust toolkit with typed `thiserror` errors (zero `anyhow`): pure synchronous networking core (`net`, `config_path`), optional `proxy-protocol` (HAProxy v2), `x509` (single-pass leaf inspection & 128-bit UUID OIDs), `crl`, `tls-inspect` / `tls` (file & in-memory PEM + PQC), `client` (Hyper 1.x pool), `jwt` (Ed25519 + key rotation), and `test-pki` ephemeral runtime PKI.
 * [`client/` (`praeco-client`)](client/Readme.md) – High-performance HTTP/2, HTTP/3 (QUIC), and gRPC load/test client with mTLS support.
 * [`jwt_creator/`](jwt_creator/Readme.md) – CLI utility for generating Ed25519 keys and signing test JWTs.
 * [`cert_decoder/`](cert_decoder/Readme.md) – Helper tool to inspect X.509 certificates and custom PKI OIDs.

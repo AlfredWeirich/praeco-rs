@@ -734,16 +734,30 @@ impl Service<Request<crate::SrvBody>> for IdpService {
                         response: Some(Self::response_err(StatusCode::FORBIDDEN, msg)),
                     };
                 }
-                let token_from_header = req.headers()
-                    .get(hyper::header::AUTHORIZATION)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| {
-                        s.get(..7)
-                            .filter(|p| p.eq_ignore_ascii_case("bearer "))
-                            .and_then(|_| s.get(7..))
-                    })
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
+                let mut auth_headers = req.headers().get_all(hyper::header::AUTHORIZATION).iter();
+                let token_from_header = if let Some(auth_header) = auth_headers.next() {
+                    if auth_headers.next().is_some() {
+                        return IdpFuture::Ready {
+                            response: Some(Self::response_err(
+                                StatusCode::UNAUTHORIZED,
+                                "Unauthorized: multiple Authorization headers are not allowed",
+                            )),
+                        };
+                    }
+                    match auth_header.to_str().ok().and_then(common::extract_bearer_token) {
+                        Some(tok) => Some(tok.to_string()),
+                        None => {
+                            return IdpFuture::Ready {
+                                response: Some(Self::response_err(
+                                    StatusCode::UNAUTHORIZED,
+                                    "Unauthorized: invalid Authorization header for revocation",
+                                )),
+                            };
+                        }
+                    }
+                } else {
+                    None
+                };
 
                 let token_from_cookie = if token_from_header.is_none() {
                     let prefix = format!("{}=", self.params.cookie_name);
@@ -1288,6 +1302,28 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(clear_cookie.contains("; Secure"));
+
+        // 5. Malformed or duplicate Authorization headers fail closed with 401
+        let body5: crate::SrvBody = Full::new(Bytes::new()).map_err(SrvError::from).boxed();
+        let req_malformed = Request::builder()
+            .method(Method::POST)
+            .uri("/auth/revoke")
+            .header(hyper::header::AUTHORIZATION, "Basic dXNlcjpwYXNz")
+            .body(body5)
+            .unwrap();
+        let resp_malformed = idp.ready().await.unwrap().call(req_malformed).await.unwrap();
+        assert_eq!(resp_malformed.status(), StatusCode::UNAUTHORIZED);
+
+        let body6: crate::SrvBody = Full::new(Bytes::new()).map_err(SrvError::from).boxed();
+        let req_dup = Request::builder()
+            .method(Method::POST)
+            .uri("/auth/revoke")
+            .header(hyper::header::AUTHORIZATION, format!("Bearer {}", forged_token))
+            .header(hyper::header::AUTHORIZATION, format!("Bearer {}", forged_token))
+            .body(body6)
+            .unwrap();
+        let resp_dup = idp.ready().await.unwrap().call(req_dup).await.unwrap();
+        assert_eq!(resp_dup.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[test]

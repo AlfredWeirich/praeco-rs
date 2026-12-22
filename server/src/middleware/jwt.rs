@@ -489,12 +489,23 @@ where
         );
 
         // Extract the token from the "Authorization: Bearer <token>" header (borrowed, zero-alloc).
-        // Fail closed immediately if an `Authorization` header is present with an invalid, empty,
-        // non-Bearer, or oversized value — never silently downgrade to Guest on `OptionalJwt`
-        // routes or fall back to a browser cookie when explicit credentials were rejected.
-        let mut token: Option<&str> = if let Some(auth_header) =
-            req.headers().get(hyper::header::AUTHORIZATION)
-        {
+        // Fail closed immediately if multiple `Authorization` headers are sent (preventing
+        // gateway/upstream auth-header smuggling) or if an `Authorization` header is present
+        // with an invalid, empty, non-Bearer, or oversized value — never silently downgrade to
+        // Guest on `OptionalJwt` routes or fall back to a browser cookie when explicit credentials
+        // were rejected.
+        let mut auth_headers = req.headers().get_all(hyper::header::AUTHORIZATION).iter();
+        let mut token: Option<&str> = if let Some(auth_header) = auth_headers.next() {
+            if auth_headers.next().is_some() {
+                crate::configuration::ServerMetrics::inc_blocked_jwt_auth(server_name);
+                tracing::warn!(
+                    "{}: Rejected ambiguous request containing multiple Authorization headers",
+                    server_name
+                );
+                return JwtAuthFuture::Unauthorized {
+                    response: Some(unauthorized_response(self.redirect_on_failure.as_deref())),
+                };
+            }
             match auth_header.to_str().ok().and_then(|v| {
                 common::extract_bearer_token_with_max_len(v, self.verify_options.max_token_len)
             }) {
@@ -1442,6 +1453,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_bad_header.status(), StatusCode::UNAUTHORIZED);
+
+        // 6. Ambiguous duplicate Authorization headers must fail closed with 401 (anti-smuggling)
+        let req_dup_auth = Request::builder()
+            .uri("/whoami")
+            .header("Authorization", format!("Bearer {valid_token}"))
+            .header("Authorization", "Bearer second.smuggled.token")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp_dup_auth = svc.ready().await.unwrap().call(req_dup_auth).await.unwrap();
+        assert_eq!(resp_dup_auth.status(), StatusCode::UNAUTHORIZED);
     }
 }
 

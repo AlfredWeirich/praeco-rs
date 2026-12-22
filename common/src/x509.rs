@@ -75,24 +75,43 @@ impl LeafCertMetadata {
 }
 
 /// Parses a dot-separated OID string (e.g. `"1.3.6.1.4.1.32473"`) into its numeric
-/// arc components.
+/// arc components, validating canonical decimal components and ITU-T X.660 root arc
+/// constraints (`arcs.len() >= 2`, `arcs[0] <= 2`, and `arcs[1] < 40` when `arcs[0] < 2`).
 ///
 /// # Errors
 ///
-/// Returns [`X509Error::InvalidOid`] if `oid_str` is empty/whitespace or any component
-/// fails `u64` parsing.
+/// Returns [`X509Error::InvalidOid`] if `oid_str` is empty/whitespace, contains non-digit
+/// components (such as `"+1"`), fails `u64` parsing, or violates ITU-T X.660 root arc rules.
 pub fn parse_oid_components(oid_str: &str) -> Result<Vec<u64>, X509Error> {
     let trimmed = oid_str.trim();
     if trimmed.is_empty() {
         return Err(X509Error::InvalidOid("OID must not be empty".to_string()));
     }
-    trimmed
+    let arcs: Vec<u64> = trimmed
         .split('.')
         .map(|part| {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(X509Error::InvalidOid(format!(
+                    "invalid OID component '{part}'"
+                )));
+            }
             part.parse::<u64>()
                 .map_err(|_| X509Error::InvalidOid(format!("invalid OID component '{part}'")))
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if arcs.len() < 2 {
+        return Err(X509Error::InvalidOid(
+            "OID must contain at least two numeric arcs".to_string(),
+        ));
+    }
+    if arcs[0] > 2 || (arcs[0] < 2 && arcs[1] >= 40) {
+        return Err(X509Error::InvalidOid(format!(
+            "invalid ITU-T X.660 root arcs '{}.{}'",
+            arcs[0], arcs[1]
+        )));
+    }
+    Ok(arcs)
 }
 
 /// Decodes all `-----BEGIN CERTIFICATE-----` blocks from a PEM byte slice into
@@ -358,9 +377,14 @@ pub fn extract_custom_oid_utf8_values(
         };
         let utf8_val = x509_parser::der_parser::parse_der(ext.value)
             .ok()
-            .and_then(|(_, ber)| match ber.content {
-                BerObjectContent::UTF8String(s) => Some(s.to_string()),
-                _ => None,
+            .and_then(|(rem, ber)| {
+                if !rem.is_empty() {
+                    return None;
+                }
+                match ber.content {
+                    BerObjectContent::UTF8String(s) => Some(s.to_string()),
+                    _ => None,
+                }
             });
         out.push((oid_str, utf8_val));
     }
@@ -409,6 +433,10 @@ mod tests {
         assert!(matches!(parse_oid_components("   "), Err(X509Error::InvalidOid(_))));
         assert!(matches!(parse_oid_components("1.3..4"), Err(X509Error::InvalidOid(_))));
         assert!(matches!(parse_oid_components("1.abc.2"), Err(X509Error::InvalidOid(_))));
+        assert!(matches!(parse_oid_components("+1.3"), Err(X509Error::InvalidOid(_))));
+        assert!(matches!(parse_oid_components("1"), Err(X509Error::InvalidOid(_))));
+        assert!(matches!(parse_oid_components("3.1"), Err(X509Error::InvalidOid(_))));
+        assert!(matches!(parse_oid_components("1.40"), Err(X509Error::InvalidOid(_))));
     }
 
     #[test]
@@ -466,6 +494,10 @@ mod tests {
         let mut der_utf8 = vec![0x0C, b"Admin-Role".len() as u8];
         der_utf8.extend_from_slice(b"Admin-Role");
 
+        // DER UTF8String followed by trailing smuggled garbage must NOT decode as valid UTF8String
+        let mut der_utf8_trailing = der_utf8.clone();
+        der_utf8_trailing.extend_from_slice(b"trailing");
+
         let mut params = CertificateParams::default();
         params
             .custom_extensions
@@ -473,6 +505,9 @@ mod tests {
         params
             .custom_extensions
             .push(CustomExtension::from_oid_content(&[2, 25, 99], vec![0xFF, 0x00]));
+        params
+            .custom_extensions
+            .push(CustomExtension::from_oid_content(&[2, 25, 100], der_utf8_trailing));
         let key = KeyPair::generate().unwrap();
         let cert = params.self_signed(&key).unwrap();
 
@@ -482,6 +517,7 @@ mod tests {
             vec![
                 ("2.25.42".to_string(), Some("Admin-Role".to_string())),
                 ("2.25.99".to_string(), None),
+                ("2.25.100".to_string(), None),
             ]
         );
         assert!(

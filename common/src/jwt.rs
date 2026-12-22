@@ -140,6 +140,9 @@ pub struct Claims {
     /// Expiration time as a UNIX timestamp (seconds since epoch).
     pub exp: u64,
     /// Custom OID suffixes for role mapping (e.g. `["1", "2.3"]`).
+    ///
+    /// Defaults to an empty `Vec` when deserializing standard JWTs that omit `oids`.
+    #[serde(default)]
     pub oids: Vec<String>,
     /// Optional JWT ID (used for revocation / denylisting).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -461,7 +464,15 @@ fn prepare_verification<'k>(
         (Some(kid), Some(prefix)) => {
             let idx = kid
                 .strip_prefix(prefix)
-                .and_then(|idx_str| idx_str.parse::<usize>().ok())
+                .and_then(|idx_str| {
+                    if idx_str.is_empty()
+                        || idx_str.starts_with('0')
+                        || !idx_str.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        return None;
+                    }
+                    idx_str.parse::<usize>().ok()
+                })
                 .filter(|&i| i >= 1 && i <= decoding_keys.len())
                 .ok_or_else(|| JwtError::UnknownKeyId(kid.to_string()))?;
             &decoding_keys[idx - 1..idx]
@@ -810,6 +821,41 @@ mod tests {
             verify_jwt(&token_unknown_prefix, &dec_keys, "praeco-idp", "admin-dashboard"),
             Err(JwtError::UnknownKeyId(_))
         ));
+
+        // Non-canonical kid suffixes ("+2", "02") are rejected fail-closed
+        for non_canonical in ["praeco-key-+2", "praeco-key-02"] {
+            let bad = sign_jwt_with_kid(&valid_claims, &enc_key, Some(non_canonical)).unwrap();
+            assert!(matches!(
+                verify_jwt(&bad, &dec_keys, "praeco-idp", "admin-dashboard"),
+                Err(JwtError::UnknownKeyId(_))
+            ));
+        }
+
+        // Standard external Ed25519 JWT omitting `"oids"` deserializes cleanly into `Claims`
+        #[derive(Serialize)]
+        struct MinimalExternalClaims<'a> {
+            sub: &'a str,
+            iss: &'a str,
+            aud: &'a str,
+            exp: u64,
+            jti: &'a str,
+        }
+        let minimal_token = sign_jwt_claims(
+            &MinimalExternalClaims {
+                sub: "external-user",
+                iss: "praeco-idp",
+                aud: "admin-dashboard",
+                exp: now + 600,
+                jti: "ext-jti-1",
+            },
+            &enc_key,
+            Some("praeco-key-2"),
+        )
+        .unwrap();
+        let verified_min =
+            verify_jwt(&minimal_token, &dec_keys, "praeco-idp", "admin-dashboard").unwrap();
+        assert_eq!(verified_min.sub, "external-user");
+        assert!(verified_min.oids.is_empty());
 
         // Oversized & malformed JWS
         let oversized = format!("a.{}.c", "b".repeat(MAX_JWT_TOKEN_LEN));
