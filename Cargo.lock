@@ -2051,7 +2051,6 @@ dependencies = [
 name = "praeco-cert-decoder"
 version = "0.5.3"
 dependencies = [
- "asn1-rs",
  "praeco-common",
  "x509-parser",
 ]

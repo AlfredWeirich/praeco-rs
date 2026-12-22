@@ -58,6 +58,11 @@ pub enum ProxyProtocolError {
     #[error("Unsupported PROXY-Protocol command: {0} (expected 0=LOCAL or 1=PROXY)")]
     UnsupportedCommand(u8),
 
+    /// The address-family / transport-protocol byte (`header[13]`) was outside the valid
+    /// HAProxy PROXY-Protocol v2 combinations (`0x00`, `0x11`, `0x12`, `0x21`, `0x22`, `0x31`, `0x32`).
+    #[error("Unsupported PROXY-Protocol address family / transport byte: 0x{0:02x}")]
+    UnsupportedAddressFamilyOrTransport(u8),
+
     /// The declared payload length exceeded [`MAX_PROXY_V2_PAYLOAD_LEN`].
     #[error("PROXY-Protocol payload too large: {0} bytes (max {MAX_PROXY_V2_PAYLOAD_LEN})")]
     PayloadTooLarge(usize),
@@ -289,22 +294,21 @@ async fn read_proxy_v2_from_fixed_header<R: AsyncRead + Unpin>(
     };
 
     let fam_proto = header[13];
-    let fam = fam_proto >> 4;
-    let transport = match fam_proto & 0x0F {
-        0x1 => ProxyV2Transport::Stream,
-        0x2 => ProxyV2Transport::Datagram,
-        _ => ProxyV2Transport::Unspecified,
-    };
-
     let payload_len = u16::from_be_bytes([header[14], header[15]]) as usize;
     if payload_len > MAX_PROXY_V2_PAYLOAD_LEN {
         return Err(ProxyProtocolError::PayloadTooLarge(payload_len));
     }
 
-    let mut payload = vec![0u8; payload_len];
-    reader.read_exact(&mut payload).await?;
-
     if command == ProxyV2Command::Local {
+        // Per HAProxy PROXY v2 §2.2, `LOCAL` ignores the address family/protocol byte
+        // and carries optional TLVs in the remaining payload.
+        let transport = match fam_proto & 0x0F {
+            0x1 => ProxyV2Transport::Stream,
+            0x2 => ProxyV2Transport::Datagram,
+            _ => ProxyV2Transport::Unspecified,
+        };
+        let mut payload = vec![0u8; payload_len];
+        reader.read_exact(&mut payload).await?;
         return Ok(ProxyV2Header {
             command,
             transport,
@@ -312,6 +316,22 @@ async fn read_proxy_v2_from_fixed_header<R: AsyncRead + Unpin>(
             raw_tlvs: payload,
         });
     }
+
+    // Per HAProxy PROXY v2 §2.2, only the 7 defined family/transport combinations are valid
+    // for `PROXY` headers; all other values MUST be rejected fail-closed by receivers.
+    let (fam, transport) = match fam_proto {
+        0x00 => (0x0u8, ProxyV2Transport::Unspecified),
+        0x11 => (0x1u8, ProxyV2Transport::Stream),
+        0x12 => (0x1u8, ProxyV2Transport::Datagram),
+        0x21 => (0x2u8, ProxyV2Transport::Stream),
+        0x22 => (0x2u8, ProxyV2Transport::Datagram),
+        0x31 => (0x3u8, ProxyV2Transport::Stream),
+        0x32 => (0x3u8, ProxyV2Transport::Datagram),
+        other => return Err(ProxyProtocolError::UnsupportedAddressFamilyOrTransport(other)),
+    };
+
+    let mut payload = vec![0u8; payload_len];
+    reader.read_exact(&mut payload).await?;
 
     match fam {
         0x1 => {
@@ -378,17 +398,11 @@ async fn read_proxy_v2_from_fixed_header<R: AsyncRead + Unpin>(
                 raw_tlvs,
             })
         }
-        0x0 => Ok(ProxyV2Header {
-            command,
-            transport,
-            addresses: None,
-            raw_tlvs: payload,
-        }),
         _ => Ok(ProxyV2Header {
             command,
             transport,
             addresses: None,
-            raw_tlvs: Vec::new(),
+            raw_tlvs: payload,
         }),
     }
 }
@@ -442,6 +456,13 @@ pub async fn read_proxy_v2<R: AsyncRead + Unpin>(
 /// - If the stream starts with `PROXY_V2_MAGIC`, parses the full PROXY v2 header fail-closed and
 ///   returns `Ok((Some(header), PrefixedStream))` with an empty prefix buffer.
 ///
+/// # Security
+///
+/// Always wrap calls to [`accept_optional_proxy_v2`] (and [`read_proxy_v2_header`])
+/// in a bounded timeout (e.g. `tokio::time::timeout(Duration::from_secs(5), ...)`)
+/// on internet-facing listeners so slowloris peers that trickle partial magic bytes
+/// cannot pin connection tasks indefinitely.
+///
 /// # Errors
 ///
 /// Returns [`ProxyProtocolError`] if the stream started with [`PROXY_V2_MAGIC`] but the
@@ -473,6 +494,7 @@ pub async fn accept_optional_proxy_v2<S: AsyncRead + Unpin>(
 /// A stream wrapper that prepends a buffered byte prefix before reading from the underlying stream.
 ///
 /// Implements both `AsyncRead` and `AsyncWrite` transparently.
+#[derive(Debug)]
 pub struct PrefixedStream<S> {
     prefix: Cursor<Vec<u8>>,
     stream: S,
@@ -485,6 +507,24 @@ impl<S> PrefixedStream<S> {
             prefix: Cursor::new(prefix),
             stream,
         }
+    }
+
+    /// Returns a shared reference to the underlying stream (e.g. to query `TcpStream::peer_addr`).
+    pub fn get_ref(&self) -> &S {
+        &self.stream
+    }
+
+    /// Returns a mutable reference to the underlying stream (e.g. to configure socket options).
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.stream
+    }
+
+    /// Returns the unread slice of the buffered prefix that will be yielded before the
+    /// underlying stream is polled.
+    pub fn remaining_prefix(&self) -> &[u8] {
+        let buf = self.prefix.get_ref();
+        let pos = usize::try_from(self.prefix.position()).unwrap_or(buf.len());
+        buf.get(pos..).unwrap_or(&[])
     }
 
     /// Consumes the wrapper and returns the underlying stream (discarding any unread prefix bytes).
@@ -686,9 +726,37 @@ mod tests {
         bad[12] = 0x31; // Version 3 (invalid)
         let err = accept_optional_proxy_v2(Cursor::new(bad.to_vec()))
             .await
-            .err()
-            .expect("must fail closed on bad version after valid magic");
+            .expect_err("must fail closed on bad version after valid magic");
         assert!(matches!(err, ProxyProtocolError::UnsupportedVersion(3)));
+    }
+
+    #[tokio::test]
+    async fn test_read_proxy_v2_rejects_invalid_family_and_transport() {
+        for invalid in [0x01u8, 0x10, 0x13, 0x20, 0x30, 0x41, 0xFF] {
+            let mut hdr = encode_proxy_v2_local();
+            hdr[12] = 0x21; // Version 2, Command PROXY
+            hdr[13] = invalid;
+            let mut cursor = Cursor::new(hdr.to_vec());
+            let err = read_proxy_v2_header(&mut cursor).await.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ProxyProtocolError::UnsupportedAddressFamilyOrTransport(b) if b == invalid
+                ),
+                "expected UnsupportedAddressFamilyOrTransport(0x{invalid:02x}), got {err:?}"
+            );
+        }
+
+        // Valid PROXY + UNSPEC (0x00) succeeds with addresses = None
+        let mut unspec = encode_proxy_v2_local();
+        unspec[12] = 0x21; // PROXY
+        unspec[13] = 0x00; // UNSPEC
+        let parsed = read_proxy_v2_header(&mut Cursor::new(unspec.to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(parsed.command, ProxyV2Command::Proxy);
+        assert_eq!(parsed.transport, ProxyV2Transport::Unspecified);
+        assert_eq!(parsed.addresses, None);
     }
 
     #[tokio::test]
@@ -697,8 +765,19 @@ mod tests {
         let body = Cursor::new(b"WORLD".to_vec());
         let mut stream = PrefixedStream::new(prefix, body);
 
-        let mut out = Vec::new();
-        stream.read_to_end(&mut out).await.unwrap();
-        assert_eq!(out, b"HELLO WORLD");
+        assert_eq!(stream.remaining_prefix(), b"HELLO ");
+        assert_eq!(stream.get_ref().get_ref().as_slice(), b"WORLD");
+        assert!(format!("{stream:?}").contains("PrefixedStream"));
+
+        let mut first = [0u8; 3];
+        stream.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"HEL");
+        assert_eq!(stream.remaining_prefix(), b"LO ");
+
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"LO WORLD");
+        assert!(stream.remaining_prefix().is_empty());
+        assert_eq!(stream.get_mut().position(), 5);
     }
 }

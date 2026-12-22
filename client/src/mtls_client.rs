@@ -811,11 +811,16 @@ async fn run_h3(
     }
 
     let root_store = common::build_root_store(cli.ca.as_deref().map(std::path::Path::new))?;
-    let mut tls_config = common::build_tls_client_config(
-        root_store,
-        cli.cert.as_deref().map(std::path::Path::new),
-        cli.key.as_deref().map(std::path::Path::new),
-    )?;
+    let mut tls_config = match cli.security {
+        Protocol::Mtls => common::build_tls_client_config(
+            root_store,
+            cli.cert.as_deref().map(std::path::Path::new),
+            cli.key.as_deref().map(std::path::Path::new),
+        )?,
+        Protocol::Http | Protocol::Https | Protocol::Jwt => {
+            common::build_tls_client_config(root_store, None, None)?
+        }
+    };
     tls_config.alpn_protocols = vec![b"h3".to_vec()];
 
     let quic_client_config = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)

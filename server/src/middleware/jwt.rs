@@ -489,11 +489,30 @@ where
         );
 
         // Extract the token from the "Authorization: Bearer <token>" header (borrowed, zero-alloc).
-        let mut token: Option<&str> = req
-            .headers()
-            .get(hyper::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(common::extract_bearer_token);
+        // Fail closed immediately if an `Authorization` header is present with an invalid, empty,
+        // non-Bearer, or oversized value — never silently downgrade to Guest on `OptionalJwt`
+        // routes or fall back to a browser cookie when explicit credentials were rejected.
+        let mut token: Option<&str> = if let Some(auth_header) =
+            req.headers().get(hyper::header::AUTHORIZATION)
+        {
+            match auth_header.to_str().ok().and_then(|v| {
+                common::extract_bearer_token_with_max_len(v, self.verify_options.max_token_len)
+            }) {
+                Some(tok) => Some(tok),
+                None => {
+                    crate::configuration::ServerMetrics::inc_blocked_jwt_auth(server_name);
+                    tracing::warn!(
+                        "{}: Rejected malformed, non-Bearer, or oversized Authorization header",
+                        server_name
+                    );
+                    return JwtAuthFuture::Unauthorized {
+                        response: Some(unauthorized_response(self.redirect_on_failure.as_deref())),
+                    };
+                }
+            }
+        } else {
+            None
+        };
 
         // If not found in header, check the cookie fallback (if configured).
         if token.is_none()
@@ -1380,6 +1399,49 @@ mod tests {
         assert_eq!(resp_valid.status(), StatusCode::OK);
         let body_valid = resp_valid.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body_valid, Bytes::from_static(b"Admin:opt-guest-user"));
+
+        // 4. Oversized, whitespace-corrupted, or empty Bearer headers must fail closed with 401
+        //    (never silently downgrade to Guest on optional routes).
+        let oversized_bearer = format!("Bearer {}", "a".repeat(common::MAX_JWT_TOKEN_LEN + 64));
+        for malformed in [oversized_bearer.as_str(), "Bearer foo bar", "Bearer   ", "Basic dXNlcjpwYXNz"] {
+            let req_malformed = Request::builder()
+                .uri("/whoami")
+                .header("Authorization", malformed)
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let resp_malformed = svc.ready().await.unwrap().call(req_malformed).await.unwrap();
+            assert_eq!(
+                resp_malformed.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for malformed Authorization header on OptionalJwt route"
+            );
+        }
+
+        // 5. Even when a valid cookie_fallback is present, an invalid/oversized Authorization
+        //    header must fail closed with 401 rather than silently falling back to the cookie.
+        svc.cookie_fallback = Some("praeco-jwt".to_string());
+        let req_cookie_only = Request::builder()
+            .uri("/whoami")
+            .header("Cookie", format!("praeco-jwt={valid_token}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp_cookie_only = svc.ready().await.unwrap().call(req_cookie_only).await.unwrap();
+        assert_eq!(resp_cookie_only.status(), StatusCode::OK);
+
+        let req_bad_header_good_cookie = Request::builder()
+            .uri("/whoami")
+            .header("Authorization", oversized_bearer)
+            .header("Cookie", format!("praeco-jwt={valid_token}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp_bad_header = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(req_bad_header_good_cookie)
+            .await
+            .unwrap();
+        assert_eq!(resp_bad_header.status(), StatusCode::UNAUTHORIZED);
     }
 }
 

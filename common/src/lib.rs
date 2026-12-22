@@ -1,5 +1,5 @@
-#![cfg_attr(all(not(test), not(feature = "test-pki")), deny(clippy::unwrap_used, clippy::expect_used))]
-#![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 //! # `praeco-common` — Zero-Trust Networking, TLS/PQC, X.509, JWT & PROXYv2 Toolkit
 //!
 //! Standalone, fail-closed infrastructure primitives shared across the `praeco-rs`
@@ -12,14 +12,14 @@
 //! | Module | Cargo Feature | Dependencies Added | Purpose |
 //! |--------|---------------|--------------------|---------|
 //! | [`net`] | *(always enabled)* | *(none)* | Client IP canonicalization (`/64` & custom), XFF / RFC 7239 `Forwarded`, and control-char sanitizing. |
-//! | [`proxy_protocol`] | *(always enabled)* | `tokio` (`io-util`, `net`) | HAProxy PROXY-Protocol v2 encoder/decoder, `LOCAL`, TLV parser, and `PrefixedStream` fallback. |
 //! | [`config_path`] | *(always enabled)* | *(none)* | Deterministic CLI / Env / CWD / System config file lookup cascade. |
-//! | [`x509`] | `x509` | `rustls-pki-types`, `x509-parser` | Single-pass X.509 leaf certificate inspection (DNS/IP SANs, custom OIDs, serial, validity). |
-//! | [`crl`] | `crl` *(default, implies `x509`)* | `x509` | Fail-closed X.509 CRL PEM/file loading, expiration checks, summary inspection, and revocation checks. |
-//! | [`tls`] | `tls-inspect` / `tls` *(default)* | `rustls` (+ `webpki-roots` for `tls`) | Strict PKI vs. WebPKI root stores, file & in-memory PEM loaders, `CertifiedKey`, SHA-256 fingerprint, and zero-copy PQC handshake inspection. |
-//! | [`client`] | `client` *(default, implies `tls`)* | `hyper`, `hyper-rustls`, `hyper-util`, `tower`, `tracing` | TLS-instrumented `HttpsConnector` and pre-configured Hyper HTTP/1.1 + HTTP/2 client pool. |
-//! | [`jwt`] | `jwt` *(default)* | `jsonwebtoken`, `serde` | Hardened Ed25519 (`EdDSA`) JWT signing/verification, O(1) `kid` rotation, RFC 7235 `Bearer` parsing, and generic custom claims. |
-//! | [`test_pki`] | `test-pki` | `rcgen`, `tempfile`, `time` | Ephemeral runtime PKI (CAs, dynamic server/client certs with SANs/OIDs, CRLs, Ed25519 JWT keys) without `openssl`. |
+//! | `proxy_protocol` | `proxy-protocol` *(default)* | `tokio` (`io-util`) | HAProxy PROXY-Protocol v2 encoder/decoder, `LOCAL`, TLV parser, and `PrefixedStream` fallback. |
+//! | `x509` | `x509` | `rustls-pki-types`, `x509-parser` | Single-pass X.509 leaf certificate inspection (DNS/IP SANs, custom & 128-bit UUID OIDs, serial, validity). |
+//! | `crl` | `crl` *(default, implies `x509`)* | `x509` | Fail-closed X.509 CRL PEM/file loading, expiration checks, summary inspection, and revocation checks. |
+//! | `tls` | `tls-inspect` / `tls` *(default)* | `rustls` (+ `webpki-roots` for `tls`) | Strict PKI vs. WebPKI root stores, file & in-memory PEM loaders, `CertifiedKey`, SHA-256 fingerprint, and zero-copy PQC handshake inspection. |
+//! | `client` | `client` *(default, implies `tls`)* | `hyper`, `hyper-rustls`, `hyper-util`, `tower`, `tracing` | TLS-instrumented `HttpsConnector` and pre-configured Hyper HTTP/1.1 + HTTP/2 client pool. |
+//! | `jwt` | `jwt` *(default)* | `jsonwebtoken`, `serde` | Hardened Ed25519 (`EdDSA`) JWT signing/verification, O(1) `kid` rotation, RFC 7235 `Bearer` parsing, and generic custom claims. |
+//! | `test_pki` | `test-pki` | `rcgen`, `tempfile`, `time` | Ephemeral runtime PKI (CAs, dynamic server/client certs with SANs/OIDs, CRLs, Ed25519 JWT keys) without `openssl`. |
 
 #[cfg(feature = "client")]
 pub mod client;
@@ -29,8 +29,10 @@ pub mod crl;
 #[cfg(feature = "jwt")]
 pub mod jwt;
 pub mod net;
+#[cfg(feature = "proxy-protocol")]
 pub mod proxy_protocol;
 #[cfg(any(test, feature = "test-pki"))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 pub mod test_pki;
 #[cfg(feature = "tls-inspect")]
 pub mod tls;
@@ -60,6 +62,7 @@ pub use tls::{
 pub use jwt::{
     Claims, DEFAULT_KID_PREFIX, DEFAULT_MAX_JWT_LIFETIME_SECS, JWT_EXP_LEEWAY_SECS, JwtError,
     JwtVerifyOptions, MAX_JWT_TOKEN_LEN, decoding_key_from_pem, decoding_keys_from_pems,
-    encoding_key_from_pem, extract_bearer_token, load_decoding_keys, load_encoding_key, sign_jwt,
-    sign_jwt_claims, sign_jwt_with_kid, verify_jwt, verify_jwt_claims, verify_jwt_with_options,
+    encoding_key_from_pem, extract_bearer_token, extract_bearer_token_with_max_len,
+    load_decoding_keys, load_encoding_key, sign_jwt, sign_jwt_claims, sign_jwt_with_kid,
+    verify_jwt, verify_jwt_claims, verify_jwt_with_options,
 };

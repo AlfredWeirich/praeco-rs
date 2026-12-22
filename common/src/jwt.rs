@@ -352,11 +352,19 @@ pub fn load_encoding_key(path: impl AsRef<Path>) -> Result<EncodingKey, JwtError
 }
 
 /// Extracts a `Bearer` token from an HTTP `Authorization` header value using
-/// case-insensitive scheme matching per RFC 7235.
+/// case-insensitive scheme matching per RFC 7235 with a caller-specified maximum
+/// token byte length (`max_len`).
 ///
 /// Returns `None` if the scheme is not `Bearer`, if the token is empty, contains
-/// internal whitespace, or exceeds [`MAX_JWT_TOKEN_LEN`].
-pub fn extract_bearer_token(authorization_header: &str) -> Option<&str> {
+/// internal whitespace, or exceeds `max_len`.
+///
+/// For servers that distinguish between "no `Authorization` header" and "malformed
+/// `Authorization` header" (e.g. optional-JWT routes that must still return `401` on
+/// invalid credentials), check header presence before calling this helper.
+pub fn extract_bearer_token_with_max_len(
+    authorization_header: &str,
+    max_len: usize,
+) -> Option<&str> {
     let trimmed = authorization_header.trim();
     if trimmed.len() < 7 {
         return None;
@@ -370,12 +378,21 @@ pub fn extract_bearer_token(authorization_header: &str) -> Option<&str> {
     }
     let token = rest.trim();
     if token.is_empty()
-        || token.len() > MAX_JWT_TOKEN_LEN
+        || token.len() > max_len
         || token.bytes().any(|b| b.is_ascii_whitespace())
     {
         return None;
     }
     Some(token)
+}
+
+/// Extracts a `Bearer` token from an HTTP `Authorization` header value using
+/// case-insensitive scheme matching per RFC 7235 and the default [`MAX_JWT_TOKEN_LEN`] cap.
+///
+/// To align the length bound with a custom [`JwtVerifyOptions::with_max_token_len`],
+/// use [`extract_bearer_token_with_max_len`].
+pub fn extract_bearer_token(authorization_header: &str) -> Option<&str> {
+    extract_bearer_token_with_max_len(authorization_header, MAX_JWT_TOKEN_LEN)
 }
 
 #[derive(Deserialize)]
@@ -569,18 +586,21 @@ pub fn verify_jwt_claims<T: DeserializeOwned>(
     let (candidate_keys, validation) =
         prepare_verification(token, decoding_keys, expected_issuer, expected_audience, options)?;
 
-    let mut matched: Option<(T, &DecodingKey)> = None;
+    let mut verified_claims: Option<T> = None;
     for key in candidate_keys {
         if let Ok(data) = decode::<T>(token, key, &validation) {
-            matched = Some((data.claims, key));
+            verified_claims = Some(data.claims);
             break;
         }
     }
 
-    let (claims, matched_key) = matched.ok_or(JwtError::VerificationFailed)?;
-    let bounds = decode::<StandardClaimBounds>(token, matched_key, &validation)
-        .map_err(|_| JwtError::VerificationFailed)?
-        .claims;
+    let claims = verified_claims.ok_or(JwtError::VerificationFailed)?;
+
+    // The Ed25519 signature and registered claims (`exp`/`nbf`/`iss`/`aud`) have already
+    // been cryptographically verified on `token` above. Decode only the standard bound
+    // fields (`sub`/`exp`/`jti`) without repeating Ed25519 signature verification.
+    let bounds: StandardClaimBounds = jsonwebtoken::dangerous::insecure_decode_claims(token)
+        .map_err(|_| JwtError::VerificationFailed)?;
     validate_standard_bounds(&bounds.sub, bounds.exp, bounds.jti.as_deref(), options)?;
     Ok(claims)
 }
@@ -665,6 +685,10 @@ mod tests {
         assert_eq!(extract_bearer_token("Bearer a b"), None);
         let huge = format!("Bearer {}", "a".repeat(MAX_JWT_TOKEN_LEN + 1));
         assert_eq!(extract_bearer_token(&huge), None);
+        assert_eq!(
+            extract_bearer_token_with_max_len(&huge, MAX_JWT_TOKEN_LEN + 1),
+            Some(&huge[7..])
+        );
     }
 
     #[test]

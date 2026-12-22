@@ -90,6 +90,12 @@ pub enum TlsError {
         detail: String,
     },
 
+    /// Only one of client certificate or private key was provided for mTLS client authentication.
+    #[error(
+        "incomplete mTLS client authentication configuration: both client certificate and private key must be provided together"
+    )]
+    IncompleteClientAuth,
+
     /// Error returned by `rustls` while constructing a TLS configuration.
     #[error("rustls configuration error: {0}")]
     Rustls(#[from] rustls::Error),
@@ -557,15 +563,17 @@ pub fn build_root_store_with_webpki(ca_path: Option<&Path>) -> Result<RootCertSt
 /// Builds a `rustls` [`ClientConfig`] for outgoing TLS/mTLS connections using
 /// optional in-memory client certificate and private key PEM slices.
 ///
-/// If **both** `cert_pem` and `key_pem` are `Some`, mTLS client authentication is
-/// configured; otherwise, the client connects without presenting a certificate.
+/// - `(Some(cert_pem), Some(key_pem))`: configures mTLS client authentication.
+/// - `(None, None)`: connects without presenting a client certificate.
+/// - `(Some(_), None)` or `(None, Some(_))`: fails closed with [`TlsError::IncompleteClientAuth`]
+///   to prevent silent mTLS downgrades on misconfiguration.
 ///
 /// Requires the `tls` feature.
 ///
 /// # Errors
 ///
-/// Returns [`TlsError`] if the TLS protocol versions cannot be configured or if
-/// the client certificate/key PEM inputs are invalid.
+/// Returns [`TlsError`] if only one of certificate/key is supplied, if the TLS protocol
+/// versions cannot be configured, or if the client certificate/key PEM inputs are invalid.
 #[cfg(feature = "tls")]
 pub fn build_tls_client_config_from_pem(
     root_store: RootCertStore,
@@ -583,22 +591,25 @@ pub fn build_tls_client_config_from_pem(
             let key = load_single_key_from_pem(key_bytes, "mtlsclient")?;
             Ok(builder.with_client_auth_cert(certs, key)?)
         }
-        _ => Ok(builder.with_no_client_auth()),
+        (None, None) => Ok(builder.with_no_client_auth()),
+        (Some(_), None) | (None, Some(_)) => Err(TlsError::IncompleteClientAuth),
     }
 }
 
 /// Builds a `rustls` [`ClientConfig`] for outgoing TLS/mTLS connections using
 /// optional client certificate and private key PEM file paths.
 ///
-/// If **both** `cert` and `key` are `Some`, mTLS client authentication is
-/// configured; otherwise, the client connects without presenting a certificate.
+/// - `(Some(cert), Some(key))`: configures mTLS client authentication.
+/// - `(None, None)`: connects without presenting a client certificate.
+/// - `(Some(_), None)` or `(None, Some(_))`: fails closed with [`TlsError::IncompleteClientAuth`]
+///   to prevent silent mTLS downgrades on misconfiguration.
 ///
 /// Requires the `tls` feature.
 ///
 /// # Errors
 ///
-/// Returns [`TlsError`] if client certificates or private keys cannot be read or parsed,
-/// or if `rustls` rejects the configuration.
+/// Returns [`TlsError`] if only one of certificate/key is supplied, if client certificates
+/// or private keys cannot be read or parsed, or if `rustls` rejects the configuration.
 #[cfg(feature = "tls")]
 pub fn build_tls_client_config(
     root_store: RootCertStore,
@@ -616,7 +627,8 @@ pub fn build_tls_client_config(
             let key = load_single_key(key_path, "mtlsclient")?;
             Ok(builder.with_client_auth_cert(certs, key)?)
         }
-        _ => Ok(builder.with_no_client_auth()),
+        (None, None) => Ok(builder.with_no_client_auth()),
+        (Some(_), None) | (None, Some(_)) => Err(TlsError::IncompleteClientAuth),
     }
 }
 
@@ -815,6 +827,54 @@ mod tests {
         let mtls_store = build_root_store_from_pem(Some(&relay_ca_pem))?;
         let _mtls_cfg =
             build_tls_client_config_from_pem(mtls_store, Some(&cli_cert_pem), Some(&cli_key_pem))?;
+
+        Ok(())
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn test_build_tls_client_config_rejects_partial_client_auth_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pki = crate::test_pki::TestPki::new();
+        let relay_ca_pem = std::fs::read(&pki.relay_ca_pem)?;
+        let cli_cert_pem = std::fs::read(&pki.praeco_client_pem)?;
+        let cli_key_pem = std::fs::read(&pki.praeco_client_key)?;
+
+        // File-based API: cert without key and key without cert fail closed
+        assert!(matches!(
+            build_tls_client_config(
+                build_root_store(Some(&pki.relay_ca_pem))?,
+                Some(&pki.praeco_client_pem),
+                None,
+            ),
+            Err(TlsError::IncompleteClientAuth)
+        ));
+        assert!(matches!(
+            build_tls_client_config(
+                build_root_store(Some(&pki.relay_ca_pem))?,
+                None,
+                Some(&pki.praeco_client_key),
+            ),
+            Err(TlsError::IncompleteClientAuth)
+        ));
+
+        // In-memory PEM API: cert without key and key without cert fail closed
+        assert!(matches!(
+            build_tls_client_config_from_pem(
+                build_root_store_from_pem(Some(&relay_ca_pem))?,
+                Some(&cli_cert_pem),
+                None,
+            ),
+            Err(TlsError::IncompleteClientAuth)
+        ));
+        assert!(matches!(
+            build_tls_client_config_from_pem(
+                build_root_store_from_pem(Some(&relay_ca_pem))?,
+                None,
+                Some(&cli_key_pem),
+            ),
+            Err(TlsError::IncompleteClientAuth)
+        ));
 
         Ok(())
     }

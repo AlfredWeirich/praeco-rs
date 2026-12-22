@@ -128,9 +128,86 @@ pub fn load_cert_ders_file(path: impl AsRef<Path>) -> Result<Vec<CertificateDer<
     load_cert_ders_from_pem(&bytes)
 }
 
+/// Decodes raw DER/BER OBJECT IDENTIFIER value octets (ITU-T X.690 §8.19) into
+/// numeric `u128` arcs, supporting both standard enterprise OIDs and full 128-bit
+/// UUID-based OIDs (`2.25.<128-bit-UUID>`) without requiring `asn1-rs/bigint`.
+///
+/// Returns `None` if the DER encoding is empty, truncated, non-canonical, or contains
+/// an arc exceeding `u128::MAX`.
+fn decode_oid_arcs_u128(der_bytes: &[u8]) -> Option<Vec<u128>> {
+    if der_bytes.is_empty() {
+        return None;
+    }
+
+    let mut arcs = Vec::with_capacity(8);
+    let mut idx = 0usize;
+
+    // Decode a single base-128 big-endian VLQ subidentifier into `u128`.
+    let read_subid = |pos: &mut usize| -> Option<u128> {
+        let first = *der_bytes.get(*pos)?;
+        // ITU-T X.690 §8.19.2: subidentifier must be minimally encoded (no leading 0x80).
+        if first == 0x80 {
+            return None;
+        }
+        let mut val = 0u128;
+        loop {
+            let b = *der_bytes.get(*pos)?;
+            *pos += 1;
+            if val > (u128::MAX >> 7) {
+                return None;
+            }
+            val = (val << 7) | u128::from(b & 0x7F);
+            if (b & 0x80) == 0 {
+                return Some(val);
+            }
+        }
+    };
+
+    let first_subid = read_subid(&mut idx)?;
+    let (arc0, arc1) = if first_subid < 40 {
+        (0u128, first_subid)
+    } else if first_subid < 80 {
+        (1u128, first_subid - 40)
+    } else {
+        (2u128, first_subid - 80)
+    };
+    arcs.push(arc0);
+    arcs.push(arc1);
+
+    while idx < der_bytes.len() {
+        arcs.push(read_subid(&mut idx)?);
+    }
+
+    Some(arcs)
+}
+
+/// Checks whether `arcs` strictly starts with `base_components` and has at least one trailing arc.
+#[inline]
+fn arcs_match_prefix(arcs: &[u128], base_components: &[u64]) -> bool {
+    arcs.len() > base_components.len()
+        && arcs
+            .iter()
+            .zip(base_components.iter())
+            .all(|(&arc, &base)| arc == u128::from(base))
+}
+
+/// Formats numeric OID arcs as a dot-separated string (e.g. `"2.25.329800735698586629295641978511506172918"`).
+fn format_oid_arcs(arcs: &[u128]) -> String {
+    let mut out = String::new();
+    for (i, arc) in arcs.iter().enumerate() {
+        if i > 0 {
+            out.push('.');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{arc}");
+    }
+    out
+}
+
 /// Extracts matching OID suffixes relative to `base_oid` from an already-parsed certificate.
 ///
-/// Compares raw `u64` OID arc components before allocating any string.
+/// Compares raw numeric OID arc components (up to 128-bit arcs, supporting both enterprise
+/// and `2.25.<UUID>` OIDs) before allocating any string.
 fn extract_oids_from_parsed(x509: &X509Certificate<'_>, base_oid: Option<&[u64]>) -> Vec<String> {
     let mut oids = Vec::new();
     let base_components = match base_oid {
@@ -139,43 +216,14 @@ fn extract_oids_from_parsed(x509: &X509Certificate<'_>, base_oid: Option<&[u64]>
     };
 
     for ext in x509.extensions() {
-        let Some(mut oid_iter) = ext.oid.iter() else {
+        let Some(arcs) = decode_oid_arcs_u128(ext.oid.as_bytes()) else {
             continue;
         };
-
-        let mut is_match = true;
-        for &base_part in base_components {
-            match oid_iter.next() {
-                Some(cert_part) if cert_part == base_part => {}
-                _ => {
-                    is_match = false;
-                    break;
-                }
-            }
-        }
-
-        if is_match {
-            let suffix_parts: Vec<String> = oid_iter.map(|u| u.to_string()).collect();
-            if !suffix_parts.is_empty() {
-                oids.push(suffix_parts.join("."));
-            }
+        if arcs_match_prefix(&arcs, base_components) {
+            oids.push(format_oid_arcs(&arcs[base_components.len()..]));
         }
     }
     oids
-}
-
-/// Checks whether `oid` starts with `base_components` and has at least one trailing arc.
-fn oid_matches_prefix(oid: &x509_parser::oid_registry::Oid<'_>, base_components: &[u64]) -> bool {
-    let Some(mut oid_iter) = oid.iter() else {
-        return false;
-    };
-    for &base_part in base_components {
-        match oid_iter.next() {
-            Some(cert_part) if cert_part == base_part => {}
-            _ => return false,
-        }
-    }
-    oid_iter.next().is_some()
 }
 
 /// Parses a DER-encoded X.509 leaf certificate in a **single pass** and extracts its
@@ -292,18 +340,29 @@ pub fn extract_custom_oid_utf8_values(
 
     let mut out = Vec::new();
     for ext in x509.extensions() {
-        if let Some(prefix) = base_oid
-            && !oid_matches_prefix(&ext.oid, prefix)
-        {
-            continue;
-        }
+        let oid_str = match decode_oid_arcs_u128(ext.oid.as_bytes()) {
+            Some(arcs) => {
+                if let Some(prefix) = base_oid
+                    && !arcs_match_prefix(&arcs, prefix)
+                {
+                    continue;
+                }
+                format_oid_arcs(&arcs)
+            }
+            None => {
+                if base_oid.is_some() {
+                    continue;
+                }
+                ext.oid.to_string()
+            }
+        };
         let utf8_val = x509_parser::der_parser::parse_der(ext.value)
             .ok()
             .and_then(|(_, ber)| match ber.content {
                 BerObjectContent::UTF8String(s) => Some(s.to_string()),
                 _ => None,
             });
-        out.push((ext.oid.to_string(), utf8_val));
+        out.push((oid_str, utf8_val));
     }
     Ok(out)
 }
@@ -429,6 +488,84 @@ mod tests {
             extract_custom_oid_utf8_values(cert.der().as_ref(), Some(&[]))
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_128bit_uuid_oid_arc_supported_across_all_x509_extractors() {
+        use rcgen::{CertificateParams, CustomExtension, KeyPair};
+
+        // Real 128-bit UUID (RFC 4122 example f81d4fae-7dec-11d0-a765-00a0c91e6bf6)
+        // exceeds u64::MAX and exercises 19-byte base-128 DER VLQ encoding under arc 2.25.
+        let uuid_u128: u128 = 0xf81d_4fae_7dec_11d0_a765_00a0_c91e_6bf6;
+        let uuid_dec = uuid_u128.to_string();
+        assert_eq!(uuid_dec, "329800735698586629295641978511506172918");
+
+        // Encode `2.25.<uuid_u128>` in DER OID value bytes (1 byte for 2*40+25=0x69 + 19 VLQ bytes = 20 bytes)
+        let mut uuid_oid_der = vec![0x69u8];
+        let mut vlq_rev = Vec::new();
+        let mut v = uuid_u128;
+        vlq_rev.push((v & 0x7F) as u8);
+        v >>= 7;
+        while v > 0 {
+            vlq_rev.push(((v & 0x7F) as u8) | 0x80);
+            v >>= 7;
+        }
+        vlq_rev.reverse();
+        assert_eq!(vlq_rev.len(), 19);
+        uuid_oid_der.extend_from_slice(&vlq_rev);
+        assert_eq!(uuid_oid_der.len(), 20);
+
+        // Verify direct decoder round-trip including u128::MAX boundary
+        assert_eq!(
+            decode_oid_arcs_u128(&uuid_oid_der),
+            Some(vec![2, 25, uuid_u128])
+        );
+        let mut max_oid_der = vec![0x69u8, 0x83];
+        max_oid_der.extend(std::iter::repeat_n(0xFFu8, 17));
+        max_oid_der.push(0x7F);
+        assert_eq!(
+            decode_oid_arcs_u128(&max_oid_der),
+            Some(vec![2, 25, u128::MAX])
+        );
+
+        // Build a real X.509 certificate with a placeholder 20-byte OID body under `2.25`,
+        // then swap the 20-byte OID body in-place (preserving every DER length byte).
+        let placeholder_arcs: [u64; 21] = [
+            2, 25, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        ];
+        let placeholder_der: Vec<u8> = std::iter::once(0x69u8).chain(1u8..=19u8).collect();
+        let mut der_utf8 = vec![0x0C, b"UUID-Role-Admin".len() as u8];
+        der_utf8.extend_from_slice(b"UUID-Role-Admin");
+
+        let mut params = CertificateParams::default();
+        params
+            .custom_extensions
+            .push(CustomExtension::from_oid_content(&placeholder_arcs, der_utf8));
+        let key = KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+
+        let mut patched_der = cert.der().as_ref().to_vec();
+        let pos = patched_der
+            .windows(placeholder_der.len())
+            .position(|w| w == placeholder_der.as_slice())
+            .expect("placeholder OID bytes present in DER");
+        patched_der[pos..pos + placeholder_der.len()].copy_from_slice(&uuid_oid_der);
+
+        // End-to-end verification across all three public X.509 OID APIs
+        let meta = inspect_leaf_cert(&patched_der, Some(&[2, 25])).unwrap();
+        assert_eq!(meta.custom_oid_suffixes, vec![uuid_dec.clone()]);
+
+        let suffixes = extract_custom_oids(&patched_der, &[2, 25]).unwrap();
+        assert_eq!(suffixes, vec![uuid_dec.clone()]);
+
+        let full_values = extract_custom_oid_utf8_values(&patched_der, Some(&[2, 25])).unwrap();
+        assert_eq!(
+            full_values,
+            vec![(
+                format!("2.25.{uuid_dec}"),
+                Some("UUID-Role-Admin".to_string())
+            )]
         );
     }
 

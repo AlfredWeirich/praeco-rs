@@ -2,7 +2,7 @@
 //!
 //! A command-line utility that creates and verifies JSON Web Tokens using the
 //! **EdDSA** (Ed25519) algorithm. Designed for development and testing alongside
-//! the server's [`JwtAuthService`](server::middleware::jwt::JwtAuthService).
+//! the server's `JwtAuthService`.
 //!
 //! ## Output
 //!

@@ -7,7 +7,7 @@ Originally extracted from the [praeco-rs](https://github.com/AlfredWeirich/praec
 - **Typed `thiserror` domain errors throughout** — zero `anyhow` dependency (`TlsError`, `JwtError`, `X509Error`, `CrlValidationError`, `ProxyProtocolError`, `ConfigPathError`).
 - **Fail-closed security defaults** — strict private-PKI isolation (`build_root_store` never merges public WebPKI CAs when a custom CA is supplied), 4 KiB pre-crypto JWT caps, O(1) `kid` key-slot routing, mandatory `jti`, and fail-closed CRL/DER parsing.
 - **File & Cloud-native In-Memory PEM APIs** — every certificate, key, CRL, and Ed25519 loader supports both disk paths (`impl AsRef<Path>` / `Option<&Path>`) and in-memory PEM byte slices (`&[u8]`) for Kubernetes Secrets, Vault, and environment variables.
-- **Granular Cargo features** — use `default-features = false` for the zero-dependency networking core (`net`, `proxy_protocol`, `config_path`), or enable only the modules you need.
+- **Granular Cargo features** — use `default-features = false` for the pure synchronous networking core (`net`, `config_path`) with zero Tokio/async dependencies (`thiserror` only), or enable only the modules you need.
 
 *(The name **praeco** comes from Latin, meaning "herald" or "crier" — just as a historical herald controlled the flow of information and announced messages to the public, the Praeco ecosystem acts as the gatekeeper for your network traffic.)*
 
@@ -15,35 +15,36 @@ Originally extracted from the [praeco-rs](https://github.com/AlfredWeirich/praec
 
 ## Feature Flags
 
-`default = ["client", "crl", "jwt", "tls"]`
+`default = ["client", "crl", "jwt", "proxy-protocol", "tls"]`
 
 | Feature | Implies | Dependencies Added | Modules & Key Items |
 |---|---|---|---|
-| *(none — `default-features = false`)* | — | `thiserror`, `tokio` (`io-util`, `net`) | `net` (`canonical_client_ip*`, `client_ip_from_xff*`, `client_ip_from_forwarded`, `sanitize_control_chars`), `proxy_protocol` (`encode_proxy_v2*`, `read_proxy_v2*`, `accept_optional_proxy_v2`, `PrefixedStream`), `config_path` |
-| **`x509`** | — | `rustls-pki-types`, `x509-parser` | `x509`: `X509Error`, `LeafCertMetadata`, single-pass `inspect_leaf_cert`, `parse_oid_components`, `load_cert_ders_*`, `extract_dns_sans`, `extract_custom_oids`, `extract_custom_oid_utf8_values`, `extract_cert_validity_and_serial`, `cert_expires_within` |
+| *(none — `default-features = false`)* | — | `thiserror` *(zero async / zero Tokio)* | `net` (`canonical_client_ip*`, `client_ip_from_xff*`, `client_ip_from_forwarded`, `sanitize_control_chars`), `config_path` |
+| **`proxy-protocol`** *(default)* | — | `tokio` (`io-util` only) | `proxy_protocol`: `encode_proxy_v2*`, `read_proxy_v2*`, `accept_optional_proxy_v2`, `PrefixedStream` |
+| **`x509`** | — | `rustls-pki-types`, `x509-parser` | `x509`: `X509Error`, `LeafCertMetadata`, single-pass `inspect_leaf_cert`, `parse_oid_components`, `load_cert_ders_*`, `extract_dns_sans`, `extract_custom_oids`, `extract_custom_oid_utf8_values` (incl. 128-bit UUID OIDs `2.25.*`), `extract_cert_validity_and_serial`, `cert_expires_within` |
 | **`crl`** *(default)* | `x509` | *(via `x509`)* | `crl`: `CrlValidationError`, `load_crls_from_pem`, `load_crls_file`, `check_crl_not_expired`, `CrlSummary`, `inspect_crls`, `extract_revoked_serials_from_crls`, `is_cert_serial_revoked` |
 | **`tls-inspect`** | — | `rustls` | `tls`: zero-copy `TlsNegotiationSummary` (+ `Display`), `is_pqc_kx_group`, `sanitize_alpn_bytes`, `cert_sha256_fingerprint` |
 | **`tls`** *(default)* | `tls-inspect` | `rustls-pki-types`, `webpki-roots` | `tls`: `TlsError`, `load_certs*`, `load_single_key*`, `load_certified_key*`, `build_root_store*`, `build_root_store_with_webpki*`, `build_tls_client_config*` |
-| **`jwt`** *(default)* | — | `jsonwebtoken`, `serde` | `jwt`: `JwtError`, `Claims` (+ builders), `JwtVerifyOptions`, `extract_bearer_token`, `load_*_key*`, `*_key_from_pem`, `sign_jwt*`, `verify_jwt*`, generic `sign_jwt_claims` / `verify_jwt_claims<T>` |
+| **`jwt`** *(default)* | — | `jsonwebtoken`, `serde` | `jwt`: `JwtError`, `Claims` (+ builders), `JwtVerifyOptions`, `extract_bearer_token*`, `load_*_key*`, `*_key_from_pem`, `sign_jwt*`, `verify_jwt*`, generic `sign_jwt_claims` / `verify_jwt_claims<T>` |
 | **`client`** *(default)* | `tls` | `hyper`, `hyper-rustls`, `hyper-util`, `tower`, `tracing` | `client`: TLS-instrumented `HttpsConnector` (`praeco::tls`), `ClientPoolConfig` (`http2_grpc()`, `low_latency()`, `.with_*`), `build_hyper_client` |
 | **`test-pki`** | — | `rcgen`, `tempfile`, `time` | `test_pki::TestPki`: ephemeral runtime CAs, dynamic `issue_server_cert`, `issue_client_cert_with_oids`, CRLs, and `generate_ed25519_keypair_pem` (no `openssl` CLI needed) |
 
 ### Installation Examples
 
 ```toml
-# 1. Full default stack (client, crl, jwt, tls)
+# 1. Full default stack (client, crl, jwt, proxy-protocol, tls)
 [dependencies]
 praeco-common = "0.8"
 
-# 2. Minimal zero-dependency networking core (IP canonicalization, XFF/Forwarded, PROXYv2, config_path)
+# 2. Pure synchronous core (IP canonicalization, XFF/Forwarded, sanitizing, config_path — zero Tokio!)
 [dependencies]
 praeco-common = { version = "0.8", default-features = false }
 
 # 3. Lightweight Layer-4 proxy / relay (PROXYv2 + CRL/X.509 + TLS/PQC inspection, without hyper or webpki-roots)
 [dependencies]
-praeco-common = { version = "0.8", default-features = false, features = ["crl", "tls-inspect"] }
+praeco-common = { version = "0.8", default-features = false, features = ["crl", "proxy-protocol", "tls-inspect"] }
 
-# 4. Ed25519 JWT microservice only
+# 4. Ed25519 JWT microservice only (zero Tokio!)
 [dependencies]
 praeco-common = { version = "0.8", default-features = false, features = ["jwt"] }
 
@@ -86,7 +87,7 @@ let safe_log = sanitize_control_chars("role\x1b[31m_admin\r\n");
 ```
 
 ### 2. HAProxy PROXY-Protocol v2 (`PROXY`, `LOCAL`, TLVs & `PrefixedStream` Fallback)
-*Always available (`default-features = false`) — full example: [`examples/proxy_protocol_v2.rs`](examples/proxy_protocol_v2.rs)*
+*Requires feature `proxy-protocol` (default) — full example: [`examples/proxy_protocol_v2.rs`](examples/proxy_protocol_v2.rs)*
 
 ```rust
 use std::io::Cursor;

@@ -53,11 +53,12 @@ step() {
     printf "===============================================================================\n"
 }
 
-step "1/5 Workspace komplett (alle 11 Crates, Examples, E2E-Tunnel, Doctests)"
+step "1/6 Workspace komplett (alle 11 Crates, Examples, E2E-Tunnel, Doctests)"
 cargo test --workspace
 
-step "2/5 praeco-common Feature-Matrix (minimal bis all-features)"
+step "2/6 praeco-common Feature-Matrix (minimal bis all-features)"
 cargo test -p praeco-common --no-default-features
+cargo test -p praeco-common --no-default-features --features "proxy-protocol"
 cargo test -p praeco-common --no-default-features --features "x509"
 cargo test -p praeco-common --no-default-features --features "crl,test-pki"
 cargo test -p praeco-common --no-default-features --features "tls-inspect"
@@ -66,21 +67,29 @@ cargo test -p praeco-common --no-default-features --features "jwt,test-pki"
 cargo test -p praeco-common --no-default-features --features "client,test-pki"
 cargo test -p praeco-common --all-features
 
-step "3/5 praeco-common Examples (Kompilierung & Ausführung aller 8 Examples)"
+step "3/6 praeco-common Examples (Kompilierung & Ausführung aller 8 Examples)"
 cargo check -p praeco-common --examples --no-default-features
 cargo check -p praeco-common --examples --all-features
 for ex in ip_and_forwarding proxy_protocol_v2 config_cascade mtls_hyper_client tls_pqc_inspect x509_and_crl eddsa_jwt_rotation ephemeral_test_pki; do
     cargo run -q -p praeco-common --all-features --example "$ex"
 done
 
-step "4/5 praeco-rs minimal (--no-default-features: ohne cli & web)"
+step "4/6 praeco-rs minimal (--no-default-features: ohne cli & web)"
 cargo test -p praeco-rs --no-default-features
 
-step "5/5 praeco-rs volle Feature-Matrix (--features web,cache-l2-chaos)"
+step "5/6 praeco-rs volle Feature-Matrix (--features web,cache-l2-chaos)"
 cargo test -p praeco-rs --features "web,cache-l2-chaos"
 
+step "6/6 Statische Qualitaetspruefung (Clippy -D warnings & Rustdoc -D warnings)"
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p praeco-common --all-features --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc -p praeco-common --no-default-features --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc -p praeco-common --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc -p praeco-common --all-features --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc -p praeco-relay-server -p praeco-client -p praeco-jwt-creator -p praeco-cert-decoder --no-deps
+
 if [[ "$WITH_DRAGONFLY" == "true" ]]; then
-    step "6/6 Live-Dragonfly-E2E & Chaos-Tests (#[ignore])"
+    step "7/7 Live-Dragonfly-E2E & Chaos-Tests (#[ignore])"
     ./start_dragonfly.sh start
     DRAGONFLY_STARTED=true
     cargo test -p praeco-rs --features cache-l2-chaos --test e2e_l2_dragonfly_tests -- --ignored --nocapture

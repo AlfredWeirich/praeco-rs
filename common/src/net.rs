@@ -50,6 +50,15 @@ pub fn canonical_client_ip_with_prefix(ip: IpAddr, ipv6_prefix_len: u8) -> IpAdd
     }
 }
 
+/// Returns `true` for `0.0.0.0`, `::`, and IPv4-mapped unspecified `::ffff:0.0.0.0`
+/// (which `IpAddr::is_unspecified()` alone does not reject, yet `canonical_client_ip`
+/// unwraps to `0.0.0.0`).
+#[inline]
+fn is_effectively_unspecified(ip: IpAddr) -> bool {
+    ip.is_unspecified()
+        || matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified()))
+}
+
 /// Parses an IP address or socket address (including bracketed IPv6 like `[2001:db8::1]`
 /// or `[2001:db8::1]:443` and IPv4 with port `198.51.100.7:54321`).
 fn parse_ip_or_socket_addr(raw: &str) -> Option<IpAddr> {
@@ -78,7 +87,7 @@ fn parse_ip_or_socket_addr(raw: &str) -> Option<IpAddr> {
 ///
 /// Returns `None` if `trusted_hops == 0`, if the header has fewer than
 /// `trusted_hops` entries, if the selected entry cannot be parsed as a bare `IpAddr`,
-/// or if the parsed IP is unspecified (`0.0.0.0` or `::`).
+/// or if the parsed IP is unspecified (`0.0.0.0`, `::`, or `::ffff:0.0.0.0`).
 ///
 /// To also accept entries containing optional port suffixes (e.g. `198.51.100.7:54321`
 /// or `[2001:db8::1]:8443`), use [`client_ip_from_xff_with_port`].
@@ -91,7 +100,7 @@ pub fn client_ip_from_xff(header: &str, trusted_hops: usize) -> Option<IpAddr> {
         .map(str::trim)
         .nth(trusted_hops - 1)
         .and_then(|s| s.parse::<IpAddr>().ok())
-        .filter(|ip| !ip.is_unspecified())
+        .filter(|ip| !is_effectively_unspecified(*ip))
 }
 
 /// Extracts the client IP address from an `X-Forwarded-For` header value from the
@@ -100,7 +109,8 @@ pub fn client_ip_from_xff(header: &str, trusted_hops: usize) -> Option<IpAddr> {
 /// `198.51.100.7:54321`, `[2001:db8::1]`, or `[2001:db8::1]:8443`.
 ///
 /// Returns `None` if `trusted_hops == 0`, if fewer than `trusted_hops` entries are
-/// present, if the entry cannot be parsed, or if the parsed IP is unspecified.
+/// present, if the entry cannot be parsed, or if the parsed IP is unspecified
+/// (`0.0.0.0`, `::`, or `::ffff:0.0.0.0`).
 pub fn client_ip_from_xff_with_port(header: &str, trusted_hops: usize) -> Option<IpAddr> {
     if trusted_hops == 0 {
         return None;
@@ -110,7 +120,7 @@ pub fn client_ip_from_xff_with_port(header: &str, trusted_hops: usize) -> Option
         .map(str::trim)
         .nth(trusted_hops - 1)
         .and_then(parse_ip_or_socket_addr)
-        .filter(|ip| !ip.is_unspecified())
+        .filter(|ip| !is_effectively_unspecified(*ip))
 }
 
 /// Splits `input` by ASCII `delimiter` while ignoring delimiters inside double-quoted
@@ -200,7 +210,7 @@ pub fn client_ip_from_forwarded(header: &str, trusted_hops: usize) -> Option<IpA
         raw_for
     };
 
-    parse_ip_or_socket_addr(unquoted).filter(|ip| !ip.is_unspecified())
+    parse_ip_or_socket_addr(unquoted).filter(|ip| !is_effectively_unspecified(*ip))
 }
 
 /// Sanitizes untrusted text for safe terminal output and structured logging by
@@ -298,8 +308,10 @@ mod tests {
         // Fewer entries than trusted_hops fails closed (no fallback to spoofed left)
         assert_eq!(client_ip_from_xff("1.2.3.4", 2), None);
 
-        // Unspecified or invalid entries are rejected
+        // Unspecified (including IPv4-mapped ::ffff:0.0.0.0) or invalid entries are rejected
         assert_eq!(client_ip_from_xff("1.2.3.4, 0.0.0.0", 1), None);
+        assert_eq!(client_ip_from_xff("1.2.3.4, ::", 1), None);
+        assert_eq!(client_ip_from_xff("1.2.3.4, ::ffff:0.0.0.0", 1), None);
         assert_eq!(client_ip_from_xff("1.2.3.4, garbage", 1), None);
         // Bare XFF rejects port suffixes
         assert_eq!(client_ip_from_xff("198.51.100.7:54321", 1), None);
@@ -321,6 +333,8 @@ mod tests {
         );
         assert_eq!(client_ip_from_xff_with_port("0.0.0.0:1234", 1), None);
         assert_eq!(client_ip_from_xff_with_port("[::]:1234", 1), None);
+        assert_eq!(client_ip_from_xff_with_port("[::ffff:0.0.0.0]:1234", 1), None);
+        assert_eq!(client_ip_from_xff_with_port("::ffff:0.0.0.0", 1), None);
         assert_eq!(client_ip_from_xff_with_port("198.51.100.7", 0), None);
     }
 
@@ -355,6 +369,7 @@ mod tests {
         );
         assert_eq!(client_ip_from_forwarded(r#"for="198.51.100.7"#, 1), None);
         assert_eq!(client_ip_from_forwarded("for=0.0.0.0", 1), None);
+        assert_eq!(client_ip_from_forwarded(r#"for="[::ffff:0.0.0.0]:443""#, 1), None);
         assert_eq!(client_ip_from_forwarded("for=198.51.100.7", 0), None);
         assert_eq!(client_ip_from_forwarded("for=198.51.100.7", 2), None);
         assert_eq!(client_ip_from_forwarded("proto=https", 1), None);
