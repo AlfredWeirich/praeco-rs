@@ -86,8 +86,12 @@ fn parse_ip_or_socket_addr(raw: &str) -> Option<IpAddr> {
 /// ensures only entries appended by trusted proxies are honored.
 ///
 /// Returns `None` if `trusted_hops == 0`, if the header has fewer than
-/// `trusted_hops` entries, if the selected entry cannot be parsed as a bare `IpAddr`,
-/// or if the parsed IP is unspecified (`0.0.0.0`, `::`, or `::ffff:0.0.0.0`).
+/// `trusted_hops` entries, or if any of the `trusted_hops` rightmost entries cannot
+/// be parsed as a valid non-unspecified bare `IpAddr` (`0.0.0.0`, `::`, or
+/// `::ffff:0.0.0.0`). Validating every skipped trusted-proxy hop prevents empty or
+/// malformed intermediate hops (e.g. `"10.0.0.1, , 198.51.100.7"`) from shifting the
+/// hop count onto an attacker-spoofed entry, while untrusted garbage further to the
+/// left is ignored.
 ///
 /// To also accept entries containing optional port suffixes (e.g. `198.51.100.7:54321`
 /// or `[2001:db8::1]:8443`), use [`client_ip_from_xff_with_port`].
@@ -95,12 +99,18 @@ pub fn client_ip_from_xff(header: &str, trusted_hops: usize) -> Option<IpAddr> {
     if trusted_hops == 0 {
         return None;
     }
-    header
-        .rsplit(',')
-        .map(str::trim)
-        .nth(trusted_hops - 1)
-        .and_then(|s| s.parse::<IpAddr>().ok())
-        .filter(|ip| !is_effectively_unspecified(*ip))
+    let mut selected = None;
+    let mut count = 0usize;
+    for raw in header.rsplit(',').take(trusted_hops) {
+        let ip = raw
+            .trim()
+            .parse::<IpAddr>()
+            .ok()
+            .filter(|ip| !is_effectively_unspecified(*ip))?;
+        selected = Some(ip);
+        count += 1;
+    }
+    (count == trusted_hops).then_some(selected).flatten()
 }
 
 /// Extracts the client IP address from an `X-Forwarded-For` header value from the
@@ -109,18 +119,20 @@ pub fn client_ip_from_xff(header: &str, trusted_hops: usize) -> Option<IpAddr> {
 /// `198.51.100.7:54321`, `[2001:db8::1]`, or `[2001:db8::1]:8443`.
 ///
 /// Returns `None` if `trusted_hops == 0`, if fewer than `trusted_hops` entries are
-/// present, if the entry cannot be parsed, or if the parsed IP is unspecified
-/// (`0.0.0.0`, `::`, or `::ffff:0.0.0.0`).
+/// present, or if any of the `trusted_hops` rightmost entries cannot be parsed or
+/// is unspecified (`0.0.0.0`, `::`, or `::ffff:0.0.0.0`).
 pub fn client_ip_from_xff_with_port(header: &str, trusted_hops: usize) -> Option<IpAddr> {
     if trusted_hops == 0 {
         return None;
     }
-    header
-        .rsplit(',')
-        .map(str::trim)
-        .nth(trusted_hops - 1)
-        .and_then(parse_ip_or_socket_addr)
-        .filter(|ip| !is_effectively_unspecified(*ip))
+    let mut selected = None;
+    let mut count = 0usize;
+    for raw in header.rsplit(',').take(trusted_hops) {
+        let ip = parse_ip_or_socket_addr(raw).filter(|ip| !is_effectively_unspecified(*ip))?;
+        selected = Some(ip);
+        count += 1;
+    }
+    (count == trusted_hops).then_some(selected).flatten()
 }
 
 /// Splits `input` by ASCII `delimiter` while ignoring delimiters inside double-quoted
@@ -160,32 +172,12 @@ fn split_quoted_aware(input: &str, delimiter: u8) -> Option<Vec<&str>> {
     Some(parts)
 }
 
-/// Extracts the client IP address from an RFC 7239 `Forwarded` header value by
-/// walking forwarded-elements from the **right** and selecting the `trusted_hops`-th
-/// element.
-///
-/// Handles standard RFC 7239 syntax including case-insensitive `for=` keys,
-/// quoted IPv6 literals with or without ports (e.g. `for="[2001:db8:cafe::17]:4711"`),
-/// and IPv4 addresses with optional ports (`for=198.51.100.7:54321`).
-///
-/// Fails closed (returns `None`) if:
-/// - `trusted_hops == 0` or the header has fewer than `trusted_hops` elements,
-/// - any quoted string is malformed / unclosed,
-/// - the selected element has zero or multiple `for=` parameters,
-/// - the `for=` value is `"unknown"`, an obfuscated identifier (`_hidden`), or
-///   otherwise not a valid non-unspecified IP address.
-pub fn client_ip_from_forwarded(header: &str, trusted_hops: usize) -> Option<IpAddr> {
-    if trusted_hops == 0 || header.trim().is_empty() {
+fn parse_forwarded_element_ip(element: &str) -> Option<IpAddr> {
+    let trimmed = element.trim();
+    if trimmed.is_empty() {
         return None;
     }
-
-    let elements = split_quoted_aware(header, b',')?;
-    if elements.len() < trusted_hops {
-        return None;
-    }
-
-    let selected = elements[elements.len() - trusted_hops].trim();
-    let params = split_quoted_aware(selected, b';')?;
+    let params = split_quoted_aware(trimmed, b';')?;
 
     let mut for_value: Option<&str> = None;
     for param in params {
@@ -211,6 +203,37 @@ pub fn client_ip_from_forwarded(header: &str, trusted_hops: usize) -> Option<IpA
     };
 
     parse_ip_or_socket_addr(unquoted).filter(|ip| !is_effectively_unspecified(*ip))
+}
+
+/// Extracts the client IP address from an RFC 7239 `Forwarded` header value by
+/// walking forwarded-elements from the **right** and selecting the `trusted_hops`-th
+/// element.
+///
+/// Handles standard RFC 7239 syntax including case-insensitive `for=` keys,
+/// quoted IPv6 literals with or without ports (e.g. `for="[2001:db8:cafe::17]:4711"`),
+/// and IPv4 addresses with optional ports (`for=198.51.100.7:54321`).
+///
+/// Fails closed (returns `None`) if:
+/// - `trusted_hops == 0` or the header has fewer than `trusted_hops` elements,
+/// - any quoted string is malformed / unclosed,
+/// - any of the `trusted_hops` rightmost elements is empty, has zero or multiple
+///   `for=` parameters, or carries `"unknown"`, an obfuscated identifier (`_hidden`),
+///   or an invalid/unspecified IP address.
+pub fn client_ip_from_forwarded(header: &str, trusted_hops: usize) -> Option<IpAddr> {
+    if trusted_hops == 0 || header.trim().is_empty() {
+        return None;
+    }
+
+    let elements = split_quoted_aware(header, b',')?;
+    if elements.len() < trusted_hops {
+        return None;
+    }
+
+    let mut selected = None;
+    for elem in elements.iter().rev().take(trusted_hops) {
+        selected = Some(parse_forwarded_element_ip(elem)?);
+    }
+    selected
 }
 
 /// Sanitizes untrusted text for safe terminal output and structured logging by
@@ -315,6 +338,16 @@ mod tests {
         assert_eq!(client_ip_from_xff("1.2.3.4, garbage", 1), None);
         // Bare XFF rejects port suffixes
         assert_eq!(client_ip_from_xff("198.51.100.7:54321", 1), None);
+
+        // Empty or malformed intermediate trusted hops fail closed (prevents hop-count shift),
+        // while untrusted garbage further to the left is safely ignored.
+        assert_eq!(client_ip_from_xff("10.0.0.1, , 198.51.100.7", 3), None);
+        assert_eq!(client_ip_from_xff("10.0.0.1, bogus, 198.51.100.7", 3), None);
+        assert_eq!(client_ip_from_xff("10.0.0.1, 0.0.0.0, 198.51.100.7", 3), None);
+        assert_eq!(
+            client_ip_from_xff("spoofed_garbage, 198.51.100.7, 10.0.0.1", 2),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)))
+        );
     }
 
     #[test]
@@ -336,6 +369,11 @@ mod tests {
         assert_eq!(client_ip_from_xff_with_port("[::ffff:0.0.0.0]:1234", 1), None);
         assert_eq!(client_ip_from_xff_with_port("::ffff:0.0.0.0", 1), None);
         assert_eq!(client_ip_from_xff_with_port("198.51.100.7", 0), None);
+        assert_eq!(client_ip_from_xff_with_port("10.0.0.1, , 198.51.100.7:443", 3), None);
+        assert_eq!(
+            client_ip_from_xff_with_port("garbage, [2001:db8::42]:8443, 10.0.0.1:443", 2),
+            Some("2001:db8::42".parse().unwrap())
+        );
     }
 
     #[test]
@@ -373,6 +411,18 @@ mod tests {
         assert_eq!(client_ip_from_forwarded("for=198.51.100.7", 0), None);
         assert_eq!(client_ip_from_forwarded("for=198.51.100.7", 2), None);
         assert_eq!(client_ip_from_forwarded("proto=https", 1), None);
+        assert_eq!(
+            client_ip_from_forwarded("for=10.0.0.1, , for=198.51.100.7", 3),
+            None
+        );
+        assert_eq!(
+            client_ip_from_forwarded("for=10.0.0.1, proto=https, for=198.51.100.7", 3),
+            None
+        );
+        assert_eq!(
+            client_ip_from_forwarded("for=garbage, for=198.51.100.7, for=10.0.0.1", 2),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)))
+        );
     }
 
     #[test]

@@ -187,6 +187,42 @@ pub fn spawn_crl_reload_watcher(
     )
 }
 
+/// Builds the initial mTLS [`TlsAcceptor`] and spawns the periodic / `SIGHUP` CRL reload
+/// watcher from a **single** read of the CRL PEM file (zero duplicate disk I/O and no
+/// startup TOCTOU window between acceptor and serial denylist).
+#[allow(clippy::too_many_arguments)]
+pub fn setup_mtls_acceptor_and_crl_watcher(
+    ca_path: String,
+    cert_path: String,
+    key_path: String,
+    crl_path: Option<String>,
+    reload_interval: Duration,
+    cancel_token: CancellationToken,
+    strict_crl: bool,
+) -> Result<(TlsAcceptor, tokio::sync::watch::Receiver<ControlPlaneReloadState>), RelayError> {
+    let (acceptor, initial_serials) = setup_mtls_acceptor_and_serials(
+        &ca_path,
+        &cert_path,
+        &key_path,
+        crl_path.as_ref(),
+        strict_crl,
+    )?;
+    let rx = spawn_crl_reload_watcher_with_initial_state(
+        ca_path,
+        cert_path,
+        key_path,
+        crl_path,
+        ControlPlaneReloadState {
+            acceptor: acceptor.clone(),
+            revoked_serials: Arc::new(initial_serials),
+        },
+        reload_interval,
+        cancel_token,
+        strict_crl,
+    );
+    Ok((acceptor, rx))
+}
+
 /// Like [`spawn_crl_reload_watcher`], with an explicit `strict_crl` flag.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_crl_reload_watcher_with_strict(
@@ -203,10 +239,33 @@ pub fn spawn_crl_reload_watcher_with_strict(
         Some(p) => parse_revoked_serials_from_crl_pem(p)?,
         None => std::collections::HashSet::new(),
     };
-    let (tx, rx) = tokio::sync::watch::channel(ControlPlaneReloadState {
-        acceptor: initial_acceptor,
-        revoked_serials: Arc::new(initial_serials),
-    });
+    Ok(spawn_crl_reload_watcher_with_initial_state(
+        ca_path,
+        cert_path,
+        key_path,
+        crl_path,
+        ControlPlaneReloadState {
+            acceptor: initial_acceptor,
+            revoked_serials: Arc::new(initial_serials),
+        },
+        reload_interval,
+        cancel_token,
+        strict_crl,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_crl_reload_watcher_with_initial_state(
+    ca_path: String,
+    cert_path: String,
+    key_path: String,
+    crl_path: Option<String>,
+    initial_state: ControlPlaneReloadState,
+    reload_interval: Duration,
+    cancel_token: CancellationToken,
+    strict_crl: bool,
+) -> tokio::sync::watch::Receiver<ControlPlaneReloadState> {
+    let (tx, rx) = tokio::sync::watch::channel(initial_state);
 
     #[cfg(not(unix))]
     if crl_path.is_none() || reload_interval.is_zero() {
@@ -215,7 +274,7 @@ pub fn spawn_crl_reload_watcher_with_strict(
             let _tx = tx;
             cancel_token.cancelled().await;
         });
-        return Ok(rx);
+        return rx;
     }
 
     tokio::spawn(async move {
@@ -297,7 +356,7 @@ pub fn spawn_crl_reload_watcher_with_strict(
         }
     });
 
-    Ok(rx)
+    rx
 }
 
 /// Extracts all DNS Subject Alternative Names (SANs) from a DER-encoded X.509 certificate.

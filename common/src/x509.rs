@@ -245,6 +245,19 @@ fn extract_oids_from_parsed(x509: &X509Certificate<'_>, base_oid: Option<&[u64]>
     oids
 }
 
+/// Normalizes DER/BER X.509 serial integer bytes by stripping leading `0x00`
+/// sign-padding bytes (while preserving `[0x00]` for serial `0`) so certificates
+/// and CRL entries compare identically even when CAs/CRL tools disagree on
+/// leading `0x00` padding for MSB-set serials.
+#[inline]
+pub(crate) fn normalize_serial_bytes(raw: &[u8]) -> &[u8] {
+    match raw.iter().position(|&b| b != 0) {
+        Some(idx) => &raw[idx..],
+        None if raw.is_empty() => raw,
+        None => &raw[raw.len() - 1..],
+    }
+}
+
 /// Parses a DER-encoded X.509 leaf certificate in a **single pass** and extracts its
 /// Subject CN, DNS/IP SANs, serial number, validity timestamps, and optional custom
 /// OID suffixes matching `base_oid`.
@@ -293,7 +306,7 @@ pub fn inspect_leaf_cert(
         subject_cn,
         dns_sans,
         ip_sans,
-        serial_raw: x509.raw_serial().to_vec(),
+        serial_raw: normalize_serial_bytes(x509.raw_serial()).to_vec(),
         not_before_unix: validity.not_before.timestamp(),
         not_after_unix: validity.not_after.timestamp(),
         custom_oid_suffixes,
@@ -399,7 +412,10 @@ pub fn extract_custom_oid_utf8_values(
 pub fn extract_cert_validity_and_serial(cert_der: &[u8]) -> Result<(i64, Vec<u8>), X509Error> {
     let (_, x509) =
         X509Certificate::from_der(cert_der).map_err(|e| X509Error::ParseDer(e.to_string()))?;
-    Ok((x509.validity().not_after.timestamp(), x509.raw_serial().to_vec()))
+    Ok((
+        x509.validity().not_after.timestamp(),
+        normalize_serial_bytes(x509.raw_serial()).to_vec(),
+    ))
 }
 
 /// Returns `true` if the DER-encoded certificate is already expired or will expire
@@ -603,6 +619,16 @@ mod tests {
                 Some("UUID-Role-Admin".to_string())
             )]
         );
+    }
+
+    #[test]
+    fn test_normalize_serial_bytes_strips_leading_zero_padding() {
+        assert_eq!(normalize_serial_bytes(&[0x00, 0x80]), &[0x80]);
+        assert_eq!(normalize_serial_bytes(&[0x80]), &[0x80]);
+        assert_eq!(normalize_serial_bytes(&[0x00, 0x00, 0x05]), &[0x05]);
+        assert_eq!(normalize_serial_bytes(&[0x00, 0x00]), &[0x00]);
+        assert_eq!(normalize_serial_bytes(&[0x00]), &[0x00]);
+        assert!(normalize_serial_bytes(&[]).is_empty());
     }
 
     #[test]

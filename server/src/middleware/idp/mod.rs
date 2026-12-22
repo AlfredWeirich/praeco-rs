@@ -932,14 +932,11 @@ impl Service<Request<crate::SrvBody>> for IdpService {
 /// Used as a fallback for the JWT `sub` field when no SAN (Subject Alternative Name) is present.
 /// Returns `None` if parsing fails or no CN is found.
 fn extract_cn_from_pem(pem_str: &str) -> Option<String> {
-    let pem = pem::parse(pem_str).ok()?;
-    use x509_parser::prelude::FromDer;
-    let (_, cert) = x509_parser::prelude::X509Certificate::from_der(pem.contents()).ok()?;
-    cert.subject()
-        .iter_common_name()
-        .next()
-        .and_then(|cn| cn.as_str().ok())
-        .map(|s| s.to_string())
+    let certs = common::x509::load_cert_ders_from_pem(pem_str.as_bytes()).ok()?;
+    let leaf_der = certs.first()?.as_ref();
+    common::x509::inspect_leaf_cert(leaf_der, None)
+        .ok()?
+        .subject_cn
 }
 
 /// Computes a deterministic `"sha256:<hex>"` subject identifier from the leaf X.509
@@ -947,19 +944,16 @@ fn extract_cn_from_pem(pem_str: &str) -> Option<String> {
 ///
 /// Returns `None` if `pem_str` is not a valid PEM-encoded X.509 certificate.
 fn cert_fingerprint_subject(pem_str: &str) -> Option<String> {
-    let pem = pem::parse(pem_str).ok()?;
-    use x509_parser::prelude::FromDer;
-    let _ = x509_parser::prelude::X509Certificate::from_der(pem.contents()).ok()?;
-    let sha256 = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256
-        .tls13()?
-        .common
-        .hash_provider;
-    let digest = sha256.hash(pem.contents());
-    let mut sub = String::with_capacity("sha256:".len() + digest.as_ref().len() * 2);
+    let certs = common::x509::load_cert_ders_from_pem(pem_str.as_bytes()).ok()?;
+    let leaf_der = certs.first()?.as_ref();
+    // Validate DER certificate structure before fingerprinting.
+    common::x509::extract_cert_validity_and_serial(leaf_der).ok()?;
+    let digest = common::cert_sha256_fingerprint(leaf_der)?;
+    let mut sub = String::with_capacity("sha256:".len() + digest.len() * 2);
     sub.push_str("sha256:");
-    for byte in digest.as_ref() {
+    for byte in digest {
         use std::fmt::Write;
-        let _ = write!(&mut sub, "{:02x}", byte);
+        let _ = write!(&mut sub, "{byte:02x}");
     }
     Some(sub)
 }

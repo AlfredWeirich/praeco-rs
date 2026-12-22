@@ -16,7 +16,7 @@ use opentelemetry_sdk::Resource;
 use praeco_relay_server::{
     ControlPlaneOptions, RelayConfig, RelayConnectionTracker, SessionMap, new_session_map,
     run_control_plane_with_options, run_data_plane_with_stream_timeout,
-    setup_mtls_acceptor_with_strict, spawn_crl_reload_watcher_with_strict,
+    setup_mtls_acceptor_and_crl_watcher,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -217,14 +217,18 @@ async fn main() -> Result<()> {
     let cancel_token = CancellationToken::new();
 
     let strict_crl = config.strict_crl.unwrap_or(true);
-    let tls_acceptor = setup_mtls_acceptor_with_strict(
-        &config.ca_cert_path,
-        &config.server_cert_path,
-        &config.server_key_path,
-        config.crl_path.as_ref(),
+    let crl_reload_interval =
+        Duration::from_secs(config.crl_reload_interval_secs.unwrap_or(60));
+    let (tls_acceptor, reload_rx) = setup_mtls_acceptor_and_crl_watcher(
+        config.ca_cert_path.clone(),
+        config.server_cert_path.clone(),
+        config.server_key_path.clone(),
+        config.crl_path.clone(),
+        crl_reload_interval,
+        cancel_token.clone(),
         strict_crl,
     )
-    .context("Failed to setup mTLS acceptor")?;
+    .context("Failed to setup mTLS acceptor and CRL reload watcher")?;
 
     // --- Bind & Spawn Control Plane ---
     let control_listener = TcpListener::bind(&config.control_plane_addr)
@@ -251,19 +255,6 @@ async fn main() -> Result<()> {
         control_max_global,
         control_max_per_ip,
     ));
-    let crl_reload_interval =
-        Duration::from_secs(config.crl_reload_interval_secs.unwrap_or(60));
-    let reload_rx = spawn_crl_reload_watcher_with_strict(
-        config.ca_cert_path.clone(),
-        config.server_cert_path.clone(),
-        config.server_key_path.clone(),
-        config.crl_path.clone(),
-        tls_acceptor.clone(),
-        crl_reload_interval,
-        cancel_token.clone(),
-        strict_crl,
-    )
-    .context("Failed to initialize CRL reload watcher")?;
     let control_options = ControlPlaneOptions {
         connection_tracker: control_tracker,
         reload_rx: Some(reload_rx),

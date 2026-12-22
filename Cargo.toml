@@ -65,7 +65,6 @@ rustls-pki-types = "1.14"
 webpki-roots = "1.0"
 pem = "3.0"
 x509-parser = "0.18"
-asn1-rs = "0.7"
 tls-parser = "0.12"
 jsonwebtoken = { version = "11.0", features = ["aws_lc_rs"] }
 base64 = "0.23"

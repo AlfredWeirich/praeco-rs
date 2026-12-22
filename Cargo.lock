@@ -149,7 +149,6 @@ dependencies = [
  "asn1-rs-impl",
  "displaydoc",
  "nom",
- "num-bigint",
  "num-traits",
  "rusticata-macros",
  "thiserror",
@@ -2144,7 +2143,6 @@ dependencies = [
  "opentelemetry_sdk",
  "praeco-common",
  "rustls",
- "rustls-pki-types",
  "serde",
  "socket2",
  "thiserror",
@@ -2153,12 +2151,10 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "toml",
- "tonic",
  "tracing",
  "tracing-appender",
  "tracing-opentelemetry",
  "tracing-subscriber",
- "x509-parser",
  "yamux",
 ]
 
@@ -2168,7 +2164,6 @@ version = "0.10.0"
 dependencies = [
  "anyhow",
  "arc-swap",
- "asn1-rs",
  "async-compression",
  "base64 0.23.1",
  "bytes",
@@ -2229,7 +2224,6 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
- "x509-parser",
  "yamux",
 ]
 

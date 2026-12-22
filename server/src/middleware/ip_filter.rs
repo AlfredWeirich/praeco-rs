@@ -310,25 +310,35 @@ impl fmt::Display for IpFilterRejection {
 }
 
 /// Extracts the client [`IpAddr`] from `X-Forwarded-For` (walking from the right
-/// by `trusted_proxy_hops`) or `X-Real-IP` when `X-Forwarded-For` is absent or
-/// `trusted_proxy_hops == 0`.
+/// by `trusted_proxy_hops`, validating all `trusted_proxy_hops` rightmost hops so
+/// empty/malformed intermediate entries cannot shift the hop count) or `X-Real-IP`
+/// when `X-Forwarded-For` is absent.
+///
+/// Returns `None` if `trusted_proxy_hops == 0` or if the resolved address is
+/// unspecified (including IPv4-mapped `::ffff:0.0.0.0`).
 pub(crate) fn extract_forwarded_ip_from_headers(
     headers: &hyper::HeaderMap,
     trusted_proxy_hops: usize,
 ) -> Option<IpAddr> {
-    if trusted_proxy_hops > 0 && headers.contains_key("x-forwarded-for") {
+    if trusted_proxy_hops == 0 {
+        return None;
+    }
+
+    if headers.contains_key("x-forwarded-for") {
         let mut remaining = trusted_proxy_hops;
         for val in headers.get_all("x-forwarded-for").iter().rev() {
             let Ok(s) = val.to_str() else {
                 return None;
             };
             for part in s.rsplit(',') {
+                let ip = part
+                    .trim()
+                    .parse::<IpAddr>()
+                    .ok()
+                    .map(unwrap_ipv4_mapped)
+                    .filter(|ip| !ip.is_unspecified())?;
                 if remaining == 1 {
-                    return part
-                        .trim()
-                        .parse::<IpAddr>()
-                        .ok()
-                        .filter(|ip| !ip.is_unspecified());
+                    return Some(ip);
                 }
                 remaining -= 1;
             }
@@ -338,7 +348,7 @@ pub(crate) fn extract_forwarded_ip_from_headers(
 
     if let Some(xrip) = headers.get_all("x-real-ip").iter().next_back()
         && let Ok(s) = xrip.to_str()
-        && let Ok(ip) = s.trim().parse::<IpAddr>()
+        && let Ok(ip) = s.trim().parse::<IpAddr>().map(unwrap_ipv4_mapped)
         && !ip.is_unspecified()
     {
         return Some(ip);
@@ -369,9 +379,9 @@ pub fn extract_client_ip_with_hops<ReqBody>(
     trusted_proxy_hops: usize,
 ) -> Option<IpAddr> {
     if let Some(addr) = req.extensions().get::<SocketAddr>() {
-        let ip = addr.ip();
+        let ip = unwrap_ipv4_mapped(addr.ip());
         if !ip.is_unspecified() {
-            return Some(unwrap_ipv4_mapped(ip));
+            return Some(ip);
         }
     }
 
@@ -819,5 +829,54 @@ mod tests {
             .insert("0.0.0.0:0".parse::<SocketAddr>().unwrap());
         let resp_two_hop = two_hop_svc.oneshot(req_two_hop).await.unwrap();
         assert_eq!(resp_two_hop.status(), StatusCode::OK);
+
+        // 5. Empty/malformed intermediate hops, ::ffff:0.0.0.0, and trusted_proxy_hops == 0 fail closed
+        let mut hdrs_empty_hop = hyper::HeaderMap::new();
+        hdrs_empty_hop.insert(
+            "x-forwarded-for",
+            hyper::header::HeaderValue::from_static("198.51.100.42, , 10.0.0.1"),
+        );
+        assert_eq!(extract_forwarded_ip_from_headers(&hdrs_empty_hop, 3), None);
+
+        let mut hdrs_mapped_unspec = hyper::HeaderMap::new();
+        hdrs_mapped_unspec.insert(
+            "x-forwarded-for",
+            hyper::header::HeaderValue::from_static("::ffff:0.0.0.0"),
+        );
+        assert_eq!(
+            extract_forwarded_ip_from_headers(&hdrs_mapped_unspec, 1),
+            None
+        );
+
+        let mut hdrs_xrip = hyper::HeaderMap::new();
+        hdrs_xrip.insert(
+            "x-real-ip",
+            hyper::header::HeaderValue::from_static("198.51.100.42"),
+        );
+        assert_eq!(extract_forwarded_ip_from_headers(&hdrs_xrip, 0), None);
+
+        let mut hdrs_xrip_unspec = hyper::HeaderMap::new();
+        hdrs_xrip_unspec.insert(
+            "x-real-ip",
+            hyper::header::HeaderValue::from_static("::ffff:0.0.0.0"),
+        );
+        assert_eq!(
+            extract_forwarded_ip_from_headers(&hdrs_xrip_unspec, 1),
+            None
+        );
+
+        // Dual-stack unspecified socket [::ffff:0.0.0.0]:0 falls through to XFF when trusted
+        let mut req_mapped_sock = Request::builder()
+            .uri("/api")
+            .header("x-forwarded-for", "198.51.100.42")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        req_mapped_sock
+            .extensions_mut()
+            .insert("[::ffff:0.0.0.0]:0".parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            extract_client_ip_with_hops(&req_mapped_sock, true, 1),
+            Some("198.51.100.42".parse().unwrap())
+        );
     }
 }

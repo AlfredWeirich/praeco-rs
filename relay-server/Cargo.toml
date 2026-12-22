@@ -23,7 +23,6 @@ opentelemetry = { workspace = true }
 opentelemetry-otlp = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 rustls = { workspace = true }
-rustls-pki-types = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tls-parser = { workspace = true }
@@ -31,12 +30,10 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 tokio-util = { workspace = true, features = ["compat"] }
 toml = { workspace = true }
-tonic = { workspace = true }
 tracing = { workspace = true }
 tracing-appender = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 tracing-subscriber = { workspace = true }
-x509-parser = { workspace = true }
 yamux = { workspace = true }
 socket2 = { workspace = true }
 mimalloc = { workspace = true }

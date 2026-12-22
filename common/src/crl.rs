@@ -199,7 +199,7 @@ pub fn extract_revoked_serials_from_crls(
         let (_, parsed_crl) = x509_parser::parse_x509_crl(crl_der.as_ref())
             .map_err(|e| CrlValidationError::Parse(e.to_string()))?;
         for revoked in parsed_crl.iter_revoked_certificates() {
-            serials.insert(revoked.raw_serial().to_vec());
+            serials.insert(crate::x509::normalize_serial_bytes(revoked.raw_serial()).to_vec());
         }
     }
     Ok(serials)
@@ -217,7 +217,7 @@ pub fn is_cert_serial_revoked(
 ) -> Result<bool, CrlValidationError> {
     let (_, cert) = x509_parser::parse_x509_certificate(cert_der)
         .map_err(|e| CrlValidationError::Parse(e.to_string()))?;
-    Ok(revoked_serials.contains(cert.raw_serial()))
+    Ok(revoked_serials.contains(crate::x509::normalize_serial_bytes(cert.raw_serial())))
 }
 
 #[cfg(test)]
