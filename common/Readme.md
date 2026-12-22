@@ -2,14 +2,31 @@
 
 **`praeco-common`** is a standalone, fail-closed Rust toolkit for **Zero-Trust networking, strict TLS/mTLS & Post-Quantum (`ML-KEM`) handshake inspection, X.509/CRL validation, Ed25519 (`EdDSA`) JWTs, HAProxy PROXY-Protocol v2, and ephemeral runtime test PKIs**.
 
-Originally extracted from the [praeco-rs](https://github.com/AlfredWeirich/praeco-rs) API Gateway and Reverse Proxy, `praeco-common` is designed to be consumed independently by any Rust service, reverse proxy, gRPC backend, or mTLS microservice:
-
-- **Typed `thiserror` domain errors throughout** — zero `anyhow` dependency (`TlsError`, `JwtError`, `X509Error`, `CrlValidationError`, `ProxyProtocolError`, `ConfigPathError`).
-- **Fail-closed security defaults** — strict private-PKI isolation (`build_root_store` never merges public WebPKI CAs when a custom CA is supplied), 4 KiB pre-crypto JWT caps, O(1) `kid` key-slot routing, mandatory `jti`, and fail-closed CRL/DER parsing.
-- **File & Cloud-native In-Memory PEM APIs** — every certificate, key, CRL, and Ed25519 loader supports both disk paths (`impl AsRef<Path>` / `Option<&Path>`) and in-memory PEM byte slices (`&[u8]`) for Kubernetes Secrets, Vault, and environment variables.
-- **Granular Cargo features** — use `default-features = false` for the pure synchronous networking core (`net`, `config_path`) with zero Tokio/async dependencies (`thiserror` only), or enable only the modules you need.
-
 *(The name **praeco** comes from Latin, meaning "herald" or "crier" — just as a historical herald controlled the flow of information and announced messages to the public, the Praeco ecosystem acts as the gatekeeper for your network traffic.)*
+
+
+Originally extracted from the [praeco-rs](https://github.com/AlfredWeirich/praeco-rs) API Gateway and Reverse Proxy, `praeco-common` packages the security-critical networking, PKI, and authentication building blocks that production Rust services otherwise have to re-implement and harden from scratch.
+
+### Core Capabilities
+
+- **Strict TLS / mTLS & Post-Quantum (`ML-KEM`) Visibility (`tls`, `tls-inspect`, `client`):** Build `rustls` client/mTLS configs with strict private-PKI isolation (a custom CA never silently merges public WebPKI roots), inspect negotiated TLS versions, ALPN, peer certs, and hybrid PQC key exchanges (`X25519MLKEM768` / `ML-KEM`), and run a TLS-instrumented `hyper` HTTP/1.1 + HTTP/2 (gRPC) client pool.
+- **X.509 Identity, Custom OIDs & Fail-Closed CRLs (`x509`, `crl`):** Single-pass leaf-certificate inspection (CN, DNS SANs, validity/expiry checks, SHA-256 fingerprints, normalized serials), custom X.509 OID extraction (including 128-bit UUID OIDs `2.25.*` for certificate-bound roles/attributes), and strict CRL parsing, expiry enforcement, and revocation checks.
+- **Hardened Ed25519 (`EdDSA`) JWTs (`jwt`):** Sign and verify Ed25519 JWTs with 4 KiB pre-crypto size caps, O(1) `kid` key-slot routing for zero-downtime key rotation, mandatory `jti` support, and both built-in claims and generic custom claim structs.
+- **Edge & Reverse-Proxy Networking (`net`, `proxy-protocol`):** Spoofing-resistant right-to-left `X-Forwarded-For` and RFC 7239 `Forwarded` parsing, IPv6 `/64` (or custom-prefix) canonicalization and IPv4-mapped unwrapping for rate limiting, log/header control-char sanitization, and full HAProxy PROXY-Protocol v2 (`PROXY`, `LOCAL`, TLVs, and `PrefixedStream` auto-fallback).
+- **Ephemeral Runtime Test PKI (`test-pki`):** Mint throwaway CAs, server/client certificates with custom OIDs, CRLs, and Ed25519 keypairs in memory during tests — no checked-in `.pem` fixtures and no `openssl` CLI required.
+
+### Who Is This For?
+
+- **Reverse proxies, API gateways, L4/L7 relays & ingress controllers** that need PROXY-Protocol v2, spoofing-safe client IP extraction, strict mTLS, and TLS/PQC handshake telemetry.
+- **Internal microservices & gRPC backends (`hyper`, `tonic`, `axum`, `tower`)** operating in a private PKI or zero-trust mesh that need mTLS client pools, X.509 OID-based authorization, CRL revocation checks, or Ed25519 JWT validation with key rotation.
+- **Cloud-native & Kubernetes services** that load certificates, keys, and CRLs from memory (Kubernetes Secrets, Vault, env vars) as well as disk files.
+- **Any Rust project testing TLS, mTLS, CRLs, or Ed25519 JWTs** that wants `praeco-common` with `features = ["test-pki"]` as a lightweight `[dev-dependencies]` fixture generator.
+
+### Design Principles
+
+- **Fail-closed by default:** Strict private-PKI isolation, malformed header/TLV/DER rejection, pre-crypto JWT size caps, and explicit opt-in for public WebPKI roots.
+- **File & in-memory PEM parity:** Every cert, key, CRL, and Ed25519 loader accepts both filesystem paths and `&[u8]` PEM slices.
+- **Pay only for what you use:** Granular Cargo features (`default-features = false` has zero Tokio/async dependencies) and typed `thiserror` domain errors throughout (no `anyhow`).
 
 ---
 
