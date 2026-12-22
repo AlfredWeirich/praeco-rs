@@ -9,7 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-HTTP/2 & HTTP/3 reverse-proxy interoperability fixes and `SecurityHeaders` upstream preservation for full web applications (e.g. Nextcloud, PHP/Apache `http/1.1` backends) behind `RouterService`.
+---
+
+## [0.10.0] - 2026-12-22
+
+Upgrade to `praeco-common 0.8.0` (with typed `thiserror` TLS/JWT/X.509 APIs and deduplicated certificate/CRL/Bearer parsing), plus HTTP/2 & HTTP/3 reverse-proxy interoperability fixes, per-server `log_level` / `log_stdout` controls, and `SecurityHeaders.preserve_upstream`.
 
 ### Added
 * **Configurable Global `log_stdout` Toggle (`src/configuration/mod.rs`, `src/runner.rs`, `examples/aggregate_fanout`, `Config.md`, `Config.reference.toml`):**
@@ -34,6 +38,13 @@ HTTP/2 & HTTP/3 reverse-proxy interoperability fixes and `SecurityHeaders` upstr
   * Added `strip_body_for_head` in `ConnectionHandler::handle` so all `HEAD` responses (including gateway-generated `4xx`/`5xx` and `421 Misdirected Request` responses) preserve `Content-Length` while returning an `Empty` body (`is_end_stream() == true`), preventing invalid HTTP/2 `DATA` frame protocol errors on `HEAD` streams.
 * **Low-Overhead HTTP/3 Stream Dispatch (`src/lib.rs`, `src/runner.rs`):**
   * Added `ConnectionHandler::handle_ref(&self, ...)` (skipping `DynamicOidMapping` `ArcSwap` loads when client certificates carry no custom OIDs) and bundled `ConnectionHandler` + the 128-stream `Semaphore` into a single `Arc<H3ConnState>` with panic-safe `H3StreamGuard` and lazy `AbortHandle` sweeping in `handle_h3_connection`. Cuts per-stream reference-count operations from 8 `Arc::clone`s to 1 and removes `JoinSet` completion wakeups on the accept loop while preserving `GOAWAY` graceful draining and hard timeout aborts.
+
+### Changed (Breaking Library API Change for `0.10.0`)
+* **Migrated to `praeco-common 0.8.0` & Deduplicated Shared PKI/JWT Primitives (`Cargo.toml`, `src/tls_conf.rs`, `src/configuration/mod.rs`, `src/middleware/jwt.rs`, `src/middleware/idp/`, `src/middleware/router/`, `src/runner.rs`):**
+  * **Breaking (`pub use common::Claims`):** Re-exported `praeco_rs::Claims` updated from `praeco-common 0.8.0` (`exp: u64` instead of `usize`, plus optional `iat: Option<u64>` and `nbf: Option<u64>`, constructible via `Claims::new(...).with_*()`).
+  * Delegated `tls_conf::load_certified_key`, `extract_oids_from_cert_with_base`, `extract_cert_san_and_pem`, and single-pass `extract_client_metadata_with_base` to `praeco-common::tls` / `praeco-common::x509`.
+  * Consolidated `configuration::parse_pki_base_oid` and `ServerConfig::finalize_with_registry` certificate validity & CRL summary inspection onto `praeco-common::x509` / `praeco-common::crl::inspect_crls`.
+  * Re-exported `JWT_EXP_LEEWAY_SECS` from `praeco-common`, replaced local `strip_bearer_prefix` with `common::extract_bearer_token`, and migrated `build_root_store`, `build_tls_client_config`, `ClientPoolConfig`, and `&JwtVerifyOptions` call sites to `praeco-common 0.8.0`.
 
 ---
 

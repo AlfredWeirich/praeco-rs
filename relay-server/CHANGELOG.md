@@ -9,12 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+## [0.5.3] - 2026-12-22
+
 ### Added
 * **Configurable `log_stdout` Toggle (`src/config.rs`, `src/main.rs`, `RelayConfig.reference.toml`):**
   * Added optional `RelayConfig.log_stdout: Option<bool>` (default `true`, helper `RelayConfig::log_stdout_enabled()`) to disable ANSI stdout logging in file-only (`log_dir`), OTLP-only (`enable_opentelemetry = true`), or completely silent deployments.
   * Installed `tracing::subscriber::NoSubscriber` when all three sinks (`stdout`, `log_dir`, OTLP) are disabled so callsites cache `Interest::never()` with zero span-slab allocations.
 
 ### Changed
+* **Upgraded to `praeco-common 0.8.0` & Deduplicated X.509/CRL/Fingerprint Helpers (`src/tls.rs`):**
+  * Delegated `cert_sha256_fingerprint`, `extract_cert_expiry_and_serial`, `extract_allowed_snis`, and PEM CRL loading (`load_crls_file`) directly to `praeco-common` while preserving all existing public function signatures.
 * Migrated `rustls` `ServerConfig` and `WebPkiClientVerifier` builders to `builder_with_provider()` for `rustls 0.23.49+` compatibility without deprecation warnings.
 
 ---
