@@ -31,6 +31,7 @@ path = "src/static_client.rs"
 bytes = { workspace = true }
 clap = { workspace = true }
 common = { workspace = true, default-features = false }
+praeco-grpc-json = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["full"] }
 hyper-util = { workspace = true, features = ["full"] }

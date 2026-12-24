@@ -29,19 +29,16 @@
 //!    - Reads the bounded (max 16 MiB) binary gRPC response frame, decodes the Protobuf payload
 //!      using the method's output descriptor, and serializes it back to `application/json`.
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, Response, StatusCode, Uri, header};
 use hyper_util::client::legacy::Client;
-use prost::Message;
-use prost_reflect::{DescriptorPool, DynamicMessage};
-use serde::de::DeserializeSeed;
-use std::sync::Arc;
-use tokio_stream::wrappers::ReceiverStream;
-use tonic_reflection::pb::v1alpha::{
-    ServerReflectionRequest, server_reflection_client::ServerReflectionClient,
-    server_reflection_request::MessageRequest,
+use praeco_grpc_json::{
+    DescriptorPool, PemInput, ReflectionClientConfig, TranscodeError, decode_grpc_frame_to_json,
+    encode_json_to_grpc_frame, extract_grpc_status, fetch_descriptor_pool, map_grpc_status_to_http,
+    resolve_method,
 };
+use std::sync::Arc;
 use tracing::{error, warn};
 
 use super::{RequestBody, build_error_response};
@@ -49,41 +46,6 @@ use crate::{
     ServiceRespBody, SrvError,
     configuration::{RouteTarget, ServerConfig},
 };
-
-/// Maps a canonical gRPC status code to an HTTP status code.
-fn map_grpc_status_to_http(code: u32) -> StatusCode {
-    match code {
-        0 => StatusCode::OK,
-        3 | 9 | 11 => StatusCode::BAD_REQUEST,       // INVALID_ARGUMENT, FAILED_PRECONDITION, OUT_OF_RANGE
-        4 => StatusCode::GATEWAY_TIMEOUT,            // DEADLINE_EXCEEDED
-        5 => StatusCode::NOT_FOUND,                  // NOT_FOUND
-        6 | 10 => StatusCode::CONFLICT,              // ALREADY_EXISTS, ABORTED
-        7 => StatusCode::FORBIDDEN,                  // PERMISSION_DENIED
-        8 => StatusCode::TOO_MANY_REQUESTS,          // RESOURCE_EXHAUSTED
-        12 => StatusCode::NOT_IMPLEMENTED,           // UNIMPLEMENTED
-        14 => StatusCode::SERVICE_UNAVAILABLE,       // UNAVAILABLE
-        16 => StatusCode::UNAUTHORIZED,              // UNAUTHENTICATED
-        _ => StatusCode::BAD_GATEWAY,                // CANCELLED, UNKNOWN, INTERNAL, DATA_LOSS, etc.
-    }
-}
-
-/// Extracts `(grpc-status, optional decoded grpc-message)` from an HTTP/2 header or trailer map.
-fn extract_grpc_status(headers: &hyper::HeaderMap) -> Option<(u32, Option<String>)> {
-    let code = headers
-        .get("grpc-status")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u32>().ok())?;
-    let message = headers
-        .get("grpc-message")
-        .and_then(|v| v.to_str().ok())
-        .map(|raw| {
-            urlencoding::decode(raw)
-                .map(|c| c.into_owned())
-                .unwrap_or_else(|_| raw.to_string())
-        })
-        .filter(|s| !s.is_empty());
-    Some((code, message))
-}
 
 /// Builds a synthetic HTTP error response for a non-zero gRPC status code and preserves
 /// the numeric `grpc-status` header for downstream inspection (e.g. `aggregator.rs`).
@@ -419,21 +381,22 @@ pub(crate) async fn handle_grpc_web_with_budget(
         let service_name = uri_parts[uri_parts.len() - 2];
         let method_name = uri_parts[uri_parts.len() - 1];
 
-        let method_desc = match pool.get_service_by_name(service_name) {
-            Some(s) => match s.methods().find(|m| m.name() == method_name) {
-                Some(m) => m,
-                None => {
-                    return Ok(build_error_response(
-                        "gRPC Method Not Found",
-                        StatusCode::NOT_FOUND,
-                    ));
-                }
-            },
-            None => {
+        let method_desc = match resolve_method(&pool, service_name, method_name) {
+            Ok(m) => m,
+            Err(TranscodeError::ServiceNotFound { .. }) => {
                 return Ok(build_error_response(
                     "gRPC Service Not Found",
                     StatusCode::NOT_FOUND,
                 ));
+            }
+            Err(TranscodeError::MethodNotFound { .. }) => {
+                return Ok(build_error_response(
+                    "gRPC Method Not Found",
+                    StatusCode::NOT_FOUND,
+                ));
+            }
+            Err(_) => {
+                return Ok(build_error_response("Bad Request", StatusCode::BAD_REQUEST));
             }
         };
 
@@ -444,31 +407,25 @@ pub(crate) async fn handle_grpc_web_with_budget(
             ));
         };
 
-        let mut deserializer = serde_json::Deserializer::from_slice(req_body_bytes);
-        let dynamic_req_msg = match method_desc.input().deserialize(&mut deserializer) {
-            Ok(msg) => msg,
-            Err(e) => {
+        let grpc_frame = match encode_json_to_grpc_frame(&method_desc, req_body_bytes) {
+            Ok(frame) => frame,
+            Err(TranscodeError::InvalidJson(e)) => {
                 warn!("{}: Invalid JSON payload for gRPC transcoding: {}", server_name, e);
                 return Ok(build_error_response(
                     "Invalid JSON payload",
                     StatusCode::BAD_REQUEST,
                 ));
             }
+            Err(e) => {
+                error!("{}: Failed to encode gRPC protobuf request: {}", server_name, e);
+                return Ok(build_error_response(
+                    "Internal Server Error",
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                ));
+            }
         };
 
-        let encoded_len = dynamic_req_msg.encoded_len();
-        let mut grpc_frame = BytesMut::with_capacity(5 + encoded_len);
-        grpc_frame.put_u8(0);
-        grpc_frame.put_u32(encoded_len as u32);
-        if let Err(e) = dynamic_req_msg.encode(&mut grpc_frame) {
-            error!("{}: Failed to encode gRPC protobuf request: {}", server_name, e);
-            return Ok(build_error_response(
-                "Internal Server Error",
-                StatusCode::INTERNAL_SERVER_ERROR,
-            ));
-        }
-
-        let boxed_body: ServiceRespBody = Full::new(grpc_frame.freeze())
+        let boxed_body: ServiceRespBody = Full::new(grpc_frame)
             .map_err(SrvError::from)
             .boxed();
 
@@ -686,67 +643,46 @@ pub(crate) async fn handle_grpc_web_with_budget(
 
                 let res_body_bytes = collected.to_bytes();
 
-                if res_body_bytes.len() < 5 {
-                    upstream_node
-                        .record_failure_with_epoch(target.failure_threshold, request_epoch);
-                    return Ok(build_error_response(
-                        "Invalid gRPC Response",
-                        StatusCode::BAD_GATEWAY,
-                    ));
-                }
-
-                if res_body_bytes[0] != 0 {
-                    warn!(
-                        "{}: Upstream gRPC response used unsupported compression flag ({})",
-                        server_name, res_body_bytes[0]
-                    );
-                    upstream_node
-                        .record_failure_with_epoch(target.failure_threshold, request_epoch);
-                    return Ok(build_error_response(
-                        "Unsupported gRPC Response Compression",
-                        StatusCode::BAD_GATEWAY,
-                    ));
-                }
-
-                let payload_len = u32::from_be_bytes([
-                    res_body_bytes[1],
-                    res_body_bytes[2],
-                    res_body_bytes[3],
-                    res_body_bytes[4],
-                ]) as usize;
-                let Some(frame_end) = 5usize.checked_add(payload_len) else {
-                    upstream_node
-                        .record_failure_with_epoch(target.failure_threshold, request_epoch);
-                    return Ok(build_error_response(
-                        "Invalid gRPC Response",
-                        StatusCode::BAD_GATEWAY,
-                    ));
-                };
-                if res_body_bytes.len() < frame_end {
-                    upstream_node
-                        .record_failure_with_epoch(target.failure_threshold, request_epoch);
-                    return Ok(build_error_response(
-                        "Truncated gRPC Response",
-                        StatusCode::BAD_GATEWAY,
-                    ));
-                }
-
-                let raw_protobuf_res = &res_body_bytes[5..frame_end];
-
-                let mut dynamic_res_msg = DynamicMessage::new(method_desc.output());
-                if let Err(e) = dynamic_res_msg.merge(raw_protobuf_res) {
-                    warn!(
-                        "{}: Failed to decode protobuf response from {}: {}",
-                        server_name, backend_base_uri, e
-                    );
-                    return Ok(build_error_response(
-                        "Invalid Protobuf Response",
-                        StatusCode::BAD_GATEWAY,
-                    ));
-                }
-
-                let response_json = match serde_json::to_vec(&dynamic_res_msg) {
+                let response_json = match decode_grpc_frame_to_json(&method_desc, &res_body_bytes) {
                     Ok(v) => v,
+                    Err(TranscodeError::FrameTooShort { .. }) => {
+                        upstream_node
+                            .record_failure_with_epoch(target.failure_threshold, request_epoch);
+                        return Ok(build_error_response(
+                            "Invalid gRPC Response",
+                            StatusCode::BAD_GATEWAY,
+                        ));
+                    }
+                    Err(TranscodeError::UnsupportedCompression { flag }) => {
+                        warn!(
+                            "{}: Upstream gRPC response used unsupported compression flag ({})",
+                            server_name, flag
+                        );
+                        upstream_node
+                            .record_failure_with_epoch(target.failure_threshold, request_epoch);
+                        return Ok(build_error_response(
+                            "Unsupported gRPC Response Compression",
+                            StatusCode::BAD_GATEWAY,
+                        ));
+                    }
+                    Err(TranscodeError::TruncatedFrame { .. }) => {
+                        upstream_node
+                            .record_failure_with_epoch(target.failure_threshold, request_epoch);
+                        return Ok(build_error_response(
+                            "Truncated gRPC Response",
+                            StatusCode::BAD_GATEWAY,
+                        ));
+                    }
+                    Err(TranscodeError::ProtobufDecode(e)) => {
+                        warn!(
+                            "{}: Failed to decode protobuf response from {}: {}",
+                            server_name, backend_base_uri, e
+                        );
+                        return Ok(build_error_response(
+                            "Invalid Protobuf Response",
+                            StatusCode::BAD_GATEWAY,
+                        ));
+                    }
                     Err(e) => {
                         error!(
                             "{}: Failed to serialize decoded protobuf response to JSON: {}",
@@ -808,7 +744,8 @@ pub(crate) async fn handle_grpc_web_with_budget(
 }
 
 /// Connects to an upstream gRPC server and builds a [`prost_reflect::DescriptorPool`]
-/// by querying its `grpc.reflection.v1alpha.ServerReflection` service.
+/// by querying its gRPC Server Reflection service (`grpc.reflection.v1` with automatic
+/// `v1alpha` fallback via [`praeco_grpc_json::fetch_descriptor_pool`]).
 ///
 /// # Security & Fail-Closed Guarantees
 ///
@@ -817,171 +754,51 @@ pub(crate) async fn handle_grpc_web_with_budget(
 /// * If `AuthenticationMethod::ClientCert` (mTLS) is configured in `router_params`,
 ///   both `ssl_client_certificate` and `ssl_client_key` must be present and non-empty,
 ///   otherwise connection setup fails closed.
-///
-/// # Arguments
-///
-/// * `backend_base_uri` – Base URI (`http://` or `https://`) of the upstream gRPC node.
-/// * `router_params` – Optional [`RouterParams`](crate::configuration::RouterParams) containing
-///   TLS/mTLS certificate paths and connection/reflection timeouts.
-///
-/// # Returns
-///
-/// Returns an `Arc<DescriptorPool>` containing all non-reflection service and message descriptors
-/// advertised by the upstream gRPC endpoint.
 pub async fn build_grpc_pool(
     backend_base_uri: &Uri,
     router_params: Option<&crate::configuration::RouterParams>,
 ) -> Result<Arc<DescriptorPool>, Box<dyn std::error::Error + Send + Sync>> {
     let host = backend_base_uri.host().unwrap_or("localhost");
-    let port = backend_base_uri.port_u16().unwrap_or(80);
     let scheme = backend_base_uri.scheme_str().unwrap_or("http");
 
-    let connect_timeout = router_params
-        .map(|p| std::time::Duration::from_secs(p.connect_timeout_seconds))
-        .unwrap_or(std::time::Duration::from_secs(5));
-    let request_timeout = router_params
-        .map(|p| std::time::Duration::from_secs(p.grpc_reflection_timeout_seconds))
-        .unwrap_or(std::time::Duration::from_secs(10));
+    let mut cfg = ReflectionClientConfig {
+        connect_timeout: router_params
+            .map(|p| std::time::Duration::from_secs(p.connect_timeout_seconds))
+            .unwrap_or(std::time::Duration::from_secs(5)),
+        request_timeout: router_params
+            .map(|p| std::time::Duration::from_secs(p.grpc_reflection_timeout_seconds))
+            .unwrap_or(std::time::Duration::from_secs(10)),
+        ..Default::default()
+    };
 
-    let target = format!("{}://{}:{}", scheme, host, port);
-    let mut endpoint = tonic::transport::Channel::from_shared(target)?
-        .connect_timeout(connect_timeout)
-        .timeout(request_timeout)
-        .tcp_keepalive(Some(std::time::Duration::from_secs(60)))
-        .http2_keep_alive_interval(std::time::Duration::from_secs(30));
-
-    if scheme == "https" {
-        let mut tls = tonic::transport::ClientTlsConfig::new().domain_name(host);
-
-        if let Some(params) = router_params {
-            if let Some(ca_path) = &params.ssl_root_certificate {
-                let pem = tokio::fs::read(ca_path).await.map_err(|e| {
-                    std::io::Error::new(
-                        e.kind(),
-                        format!("Failed to read root CA certificate '{}': {}", ca_path, e),
-                    )
-                })?;
-                if pem.is_empty() {
-                    return Err(format!("Root CA certificate '{}' is empty", ca_path).into());
-                }
-                let ca = tonic::transport::Certificate::from_pem(pem);
-                tls = tls.ca_certificate(ca);
-            }
-
-            if params.authentication == crate::configuration::AuthenticationMethod::ClientCert {
-                let cert_path = params.ssl_client_certificate.as_ref().ok_or_else(|| {
-                    format!("{}: ssl_client_certificate must be specified for ClientCert authentication", host)
-                })?;
-                let key_path = params.ssl_client_key.as_ref().ok_or_else(|| {
-                    format!("{}: ssl_client_key must be specified for ClientCert authentication", host)
-                })?;
-
-                let cert_pem = tokio::fs::read(cert_path).await.map_err(|e| {
-                    std::io::Error::new(
-                        e.kind(),
-                        format!("Failed to read client certificate '{}': {}", cert_path, e),
-                    )
-                })?;
-                let key_pem = tokio::fs::read(key_path).await.map_err(|e| {
-                    std::io::Error::new(
-                        e.kind(),
-                        format!("Failed to read client key '{}': {}", key_path, e),
-                    )
-                })?;
-
-                if cert_pem.is_empty() || key_pem.is_empty() {
-                    return Err(format!(
-                        "Client certificate or key is empty ('{}', '{}')",
-                        cert_path, key_path
-                    ).into());
-                }
-
-                let identity = tonic::transport::Identity::from_pem(cert_pem, key_pem);
-                tls = tls.identity(identity);
-            }
-        }
-        endpoint = endpoint.tls_config(tls)?;
-    }
-
-    const MAX_REFLECTION_SERVICES: usize = 256;
-    const MAX_DESCRIPTOR_FILES: usize = 1024;
-    const REFLECTION_CHANNEL_CAPACITY: usize = 16;
-
-    let channel = endpoint.connect().await?;
-    let mut reflection_client = ServerReflectionClient::new(channel);
-
-    // Reuse a single bidirectional gRPC ServerReflection stream for ListServices and
-    // all subsequent FileContainingSymbol requests, deduplicating shared imports (P2-07).
-    let (tx, rx) = tokio::sync::mpsc::channel(REFLECTION_CHANNEL_CAPACITY);
-    tx.send(ServerReflectionRequest {
-        host: String::new(),
-        message_request: Some(MessageRequest::ListServices(String::new())),
-    })
-    .await?;
-
-    let response: tonic::Response<
-        tonic::Streaming<tonic_reflection::pb::v1alpha::ServerReflectionResponse>,
-    > = reflection_client
-        .server_reflection_info(tonic::Request::new(ReceiverStream::new(rx)))
-        .await?;
-
-    let mut response_stream = response.into_inner();
-    let mut current_services = Vec::new();
-    let mut seen_services = std::collections::HashSet::new();
-
-    if let Some(res) = response_stream.message().await?
-        && let Some(tonic_reflection::pb::v1alpha::server_reflection_response::MessageResponse::ListServicesResponse(list_res)) = res.message_response
+    if scheme == "https"
+        && let Some(params) = router_params
     {
-        if list_res.service.len() > MAX_REFLECTION_SERVICES {
-            return Err(format!(
-                "gRPC reflection returned too many services ({} > max {})",
-                list_res.service.len(),
-                MAX_REFLECTION_SERVICES
-            )
-            .into());
+        if let Some(ca_path) = &params.ssl_root_certificate {
+            cfg.root_ca = Some(PemInput::from_path(ca_path));
         }
-        for service in list_res.service {
-            if !service.name.starts_with("grpc.reflection")
-                && seen_services.insert(service.name.clone())
-            {
-                current_services.push(service.name);
-            }
-        }
-    }
 
-    let mut pool = DescriptorPool::new();
-    let mut seen_files: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-
-    for service_name in current_services {
-        tx.send(ServerReflectionRequest {
-            host: String::new(),
-            message_request: Some(MessageRequest::FileContainingSymbol(service_name)),
-        })
-        .await?;
-
-        if let Some(res) = response_stream.message().await?
-            && let Some(tonic_reflection::pb::v1alpha::server_reflection_response::MessageResponse::FileDescriptorResponse(fd_res)) = res.message_response
-        {
-            for fd_bytes in fd_res.file_descriptor_proto {
-                let raw_slice: &[u8] = fd_bytes.as_ref();
-                if seen_files.contains(raw_slice) {
-                    continue;
-                }
-                if seen_files.len() >= MAX_DESCRIPTOR_FILES {
-                    return Err(format!(
-                        "gRPC reflection exceeded maximum descriptor file limit ({MAX_DESCRIPTOR_FILES})"
-                    )
-                    .into());
-                }
-                seen_files.insert(raw_slice.to_vec());
-                let fd_proto = prost::Message::decode(raw_slice)?;
-                pool.add_file_descriptor_proto(fd_proto)?;
-            }
+        if params.authentication == crate::configuration::AuthenticationMethod::ClientCert {
+            let cert_path = params.ssl_client_certificate.as_ref().ok_or_else(|| {
+                format!(
+                    "{}: ssl_client_certificate must be specified for ClientCert authentication",
+                    host
+                )
+            })?;
+            let key_path = params.ssl_client_key.as_ref().ok_or_else(|| {
+                format!(
+                    "{}: ssl_client_key must be specified for ClientCert authentication",
+                    host
+                )
+            })?;
+            cfg.client_identity = Some((
+                PemInput::from_path(cert_path),
+                PemInput::from_path(key_path),
+            ));
         }
     }
-    drop(tx);
 
-    Ok(Arc::new(pool))
+    Ok(fetch_descriptor_pool(backend_base_uri, &cfg).await?)
 }
 
 #[cfg(test)]
@@ -989,6 +806,7 @@ mod tests {
     use super::*;
     use crate::configuration::{AuthenticationMethod, RouterParams};
     use hyper::Uri;
+    use prost::Message;
 
     #[tokio::test]
     async fn test_build_grpc_pool_fail_closed_nonexistent_ca() {
@@ -1506,8 +1324,10 @@ mod tests {
     #[tokio::test]
     async fn test_build_grpc_pool_reuses_single_stream_deduplicates_imports_and_enforces_limits()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use tokio_stream::wrappers::ReceiverStream;
         use tonic_reflection::pb::v1alpha::{
             FileDescriptorResponse, ListServiceResponse, ServerReflectionResponse, ServiceResponse,
+            server_reflection_request::MessageRequest,
             server_reflection_response::MessageResponse as RespMessage,
             server_reflection_server::{ServerReflection, ServerReflectionServer},
         };

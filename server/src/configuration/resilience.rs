@@ -354,14 +354,10 @@ impl UpstreamNode {
     }
 }
 
-/// Cached gRPC DescriptorPool with creation timestamp for TTL-based cache expiration.
-#[derive(Debug, Clone)]
-pub struct CachedDescriptorPool {
-    /// The loaded descriptor pool containing protobuf definitions.
-    pub pool: std::sync::Arc<prost_reflect::DescriptorPool>,
-    /// Instant when this pool was retrieved via gRPC reflection.
-    pub created_at: std::time::Instant,
-}
+/// Cached gRPC DescriptorPool with creation timestamp for TTL-based cache expiration,
+/// re-exported from [`praeco_grpc_json`].
+#[cfg(feature = "grpc")]
+pub use praeco_grpc_json::CachedDescriptorPool;
 
 /// The load-balanced target configuration for a parsed route.
 #[derive(Debug)]
@@ -384,8 +380,10 @@ pub struct RouteTarget {
     pub active_health_check_interval: u64,
     /// Cached gRPC DescriptorPool from reflection, lazily loaded by the router with TTL.
     /// Only used if backend_type is Grpc.
+    #[cfg(feature = "grpc")]
     pub grpc_pool: tokio::sync::RwLock<Option<CachedDescriptorPool>>,
     /// Mutex to synchronize reflection fetches without holding the read/write lock across network I/O.
+    #[cfg(feature = "grpc")]
     pub grpc_reflection_lock: tokio::sync::Mutex<()>,
 }
 
@@ -539,7 +537,9 @@ mod tests {
                 failure_threshold: 3,
                 max_retry_buffer_bytes: 65536,
                 active_health_check_interval: 0,
+                #[cfg(feature = "grpc")]
                 grpc_pool: tokio::sync::RwLock::new(None),
+                #[cfg(feature = "grpc")]
                 grpc_reflection_lock: tokio::sync::Mutex::new(()),
             };
             assert!(target.next_upstream(Some(&ip), &[]).is_none());

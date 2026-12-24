@@ -17,7 +17,7 @@ exclude = ["examples/aggregate_fanout"]
 workspace = true
 
 [features]
-default = ["cli"]
+default = ["cli", "grpc", "http3", "relay"]
 cli = [
     "dep:mimalloc",
     "dep:num_cpus",
@@ -27,6 +27,19 @@ cli = [
     "dep:tracing-subscriber",
 ]
 web = ["dep:serde_urlencoded"]
+grpc = [
+    "dep:praeco-grpc-json",
+    "dep:prost-reflect",
+    "dep:tonic",
+]
+http3 = [
+    "dep:h3",
+    "dep:h3-quinn",
+    "dep:quinn",
+]
+relay = [
+    "dep:yamux",
+]
 cache-l2-dragonfly = ["dep:otp-actor", "dep:redis"]
 cache-l2-chaos = ["cache-l2-dragonfly", "otp-actor/chaos_test"]
 
@@ -41,13 +54,14 @@ pin-project = { workspace = true }
 common = { workspace = true, features = ["socket"] }
 praeco-limits = { workspace = true }
 praeco-shield = { workspace = true, features = ["serde"] }
+praeco-grpc-json = { workspace = true, optional = true }
 
 # --- Async Runtime (Tokio) ---
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
 tokio-util = { workspace = true, features = ["io", "codec", "compat"] }
 tokio-stream = { workspace = true }
 tokio-rustls = { workspace = true }
-yamux = { workspace = true }
+yamux = { workspace = true, optional = true }
 # Optional dependencies for tokio-console (uncomment to debug):
 # tokio = { workspace = true, features = ["macros", "rt-multi-thread", "tracing"] }
 # console-subscriber = "0.4.1"
@@ -65,10 +79,10 @@ local-ip-address = { workspace = true }
 urlencoding = { workspace = true }
 url = { workspace = true }
 
-# --- HTTP/3 & QUIC (Requires git master for Quinn 0.11 support) ---
-quinn = { workspace = true }
-h3 = { workspace = true }
-h3-quinn = { workspace = true }
+# --- HTTP/3 & QUIC (optional via `http3` feature) ---
+quinn = { workspace = true, optional = true }
+h3 = { workspace = true, optional = true }
+h3-quinn = { workspace = true, optional = true }
 
 # --- TLS, Cryptography & Auth ---
 rustls = { workspace = true }
@@ -88,12 +102,9 @@ opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry-http = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 
-# --- gRPC (Tonic & Prost) ---
-tonic = { workspace = true }
-tonic-reflection = { workspace = true }
-tonic-prost = { workspace = true }
-prost = { workspace = true }
-prost-reflect = { workspace = true, features = ["serde"] }
+# --- gRPC (optional via `grpc` feature) ---
+tonic = { workspace = true, optional = true }
+prost-reflect = { workspace = true, features = ["serde"], optional = true }
 
 # --- Serialization & Utilities ---
 serde = { workspace = true }
@@ -117,9 +128,20 @@ smallvec = { workspace = true }
 common = { workspace = true, features = ["test-pki"] }
 opentelemetry_sdk = { workspace = true }
 praeco-relay-server = { version = "0.5.0", path = "../relay-server" }
+prost = { workspace = true }
+tonic-prost = { workspace = true }
+tonic-reflection = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [[bin]]
 name = "praeco-rs"
 path = "src/server.rs"
 required-features = ["cli"]
+
+[[example]]
+name = "embedded_grpc_aggregator"
+required-features = ["grpc"]
+
+[[test]]
+name = "e2e_relay_tunnel_tests"
+required-features = ["relay"]

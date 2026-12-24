@@ -1,0 +1,64 @@
+[package]
+name = "praeco-grpc-json"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Dynamic REST/JSON-to-gRPC transcoding engine for Rust: zero-codegen JSON <-> Protobuf framing via prost-reflect, gRPC-to-HTTP status mapping, and dual v1/v1alpha Server Reflection with TTL + stale-while-revalidate caching"
+readme = "Readme.md"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+keywords = ["grpc", "json", "transcoding", "reflection", "protobuf"]
+categories = ["network-programming", "web-programming", "encoding"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+http = "1"
+prost = { workspace = true }
+prost-reflect = { workspace = true, features = ["serde"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+urlencoding = { workspace = true }
+
+# Optional dual-version (v1 -> v1alpha) gRPC Server Reflection client & TTL schema cache
+tokio = { version = "1.49", default-features = false, features = ["fs", "sync", "time"], optional = true }
+tokio-stream = { workspace = true, optional = true }
+tonic = { workspace = true, optional = true }
+tonic-reflection = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
+[features]
+# Default enables both the pure JSON <-> Protobuf gRPC transcoding codec and the
+# dual-version (v1 -> v1alpha) gRPC Server Reflection client & TTL cache.
+# Use `default-features = false` for pure synchronous transcoding + status mapping with
+# zero Tokio and zero Tonic dependencies.
+default = ["reflection"]
+
+# Enables dual-version (`grpc.reflection.v1` with automatic `v1alpha` fallback) Server
+# Reflection discovery, TLS/mTLS fail-closed PEM loading, and `ReflectionSchemaCache`.
+reflection = [
+    "dep:tokio",
+    "dep:tokio-stream",
+    "dep:tonic",
+    "dep:tonic-reflection",
+    "dep:tracing",
+]
+
+[dev-dependencies]
+tokio = { version = "1.49", default-features = false, features = ["macros", "rt", "net", "time"] }
+
+[[example]]
+name = "json_protobuf_codec"
+
+[[example]]
+name = "reflection_schema_cache"
+required-features = ["reflection"]

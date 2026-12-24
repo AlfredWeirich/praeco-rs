@@ -14,16 +14,23 @@ use http_body_util::{BodyExt, Empty, Full};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+#[cfg(feature = "relay")]
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "http3")]
+use praeco_rs::run_dual_stack;
+#[cfg(feature = "relay")]
+use praeco_rs::configuration::TunnelConfig;
+#[cfg(any(feature = "relay", feature = "http3"))]
+use praeco_rs::connection_tracker::ConnectionTracker;
+#[cfg(feature = "relay")]
+use praeco_rs::run_tunnel_over_stream;
 use praeco_rs::{
     BoxCloneSyncServiceExt, ConnectionHandler, ServiceRespBody, SrvBody, SrvError,
     build_rustls_config, build_service_stack, build_service_stack_with_base,
-    configuration::{Config, Layers, Protocol, SecurityHeadersConfig, ServerConfig, ServerMetrics, TunnelConfig},
-    connection_tracker::ConnectionTracker,
-    run_dual_stack, run_servers, run_tunnel_over_stream, serve_http_connection,
-    serve_tls_connection,
+    configuration::{Config, Layers, Protocol, SecurityHeadersConfig, ServerConfig, ServerMetrics},
+    run_servers, serve_http_connection, serve_tls_connection,
 };
 
 static INIT_CRYPTO: Once = Once::new();
@@ -675,6 +682,7 @@ async fn test_tls_http2_multiplexing_and_arcswap_hot_reload() {
 /// 3. Parses the mandatory PROXY v2 header to extract the real client IP (`203.0.113.88:44321`)
 ///    and enforces `IpFilter` against that real client IP.
 /// 4. Terminates end-to-end TLS and serves the full Praeco HTTP stack.
+#[cfg(feature = "relay")]
 #[tokio::test]
 async fn test_run_tunnel_over_stream_with_proxy_protocol_v2() {
     use tokio::io::AsyncBufReadExt;
@@ -1003,6 +1011,7 @@ async fn test_mtls_client_cert_and_static_files_integration() {
 }
 
 /// Helper to pick an ephemeral localhost port free on both TCP and UDP.
+#[cfg(feature = "http3")]
 async fn reserve_free_dual_stack_port() -> u16 {
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = tcp.local_addr().unwrap().port();
@@ -1104,6 +1113,7 @@ async fn test_run_servers_http_listener_and_graceful_shutdown() {
 ///
 /// Verifies that `praeco_rs::run_dual_stack` binds TCP and UDP on the same port and
 /// serves both TLS 1.3 HTTP/2 requests and QUIC HTTP/3 requests through `ConnectionHandler`.
+#[cfg(feature = "http3")]
 #[tokio::test]
 async fn test_run_dual_stack_http2_and_http3_quic_end_to_end() {
     let pki = common::test_pki::TestPki::new();
@@ -1597,6 +1607,7 @@ async fn test_build_service_stack_with_base_records_server_metrics_and_enforces_
     cancel_token.cancel();
 }
 
+#[cfg(feature = "grpc")]
 #[tokio::test]
 async fn test_grpc_request_blocked_by_ip_filter_returns_grpc_trailers_only_status() {
     ensure_crypto_provider();

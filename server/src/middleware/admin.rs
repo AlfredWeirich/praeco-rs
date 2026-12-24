@@ -1518,7 +1518,9 @@ mod tests {
             failure_threshold: 3,
             max_retry_buffer_bytes: 65536,
             active_health_check_interval: 60,
+            #[cfg(feature = "grpc")]
             grpc_pool: tokio::sync::RwLock::new(None),
+            #[cfg(feature = "grpc")]
             grpc_reflection_lock: tokio::sync::Mutex::new(()),
         });
 
@@ -1809,6 +1811,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "grpc")]
     #[tokio::test]
     async fn test_admin_upstreams_reports_and_controls_aggregate_targets() {
         let toml_str = r#"

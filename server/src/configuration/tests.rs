@@ -1,5 +1,6 @@
     use super::*;
 
+    #[cfg(feature = "relay")]
     #[test]
     fn test_server_with_tunnel_optional_ip_port() {
         let toml_str = r#"
@@ -26,6 +27,7 @@
         assert!(server.tunnel.as_ref().unwrap().proxy_protocol);
     }
 
+    #[cfg(feature = "relay")]
     #[test]
     fn test_tunnel_config_custom_max_yamux_streams() {
         let toml_str = r#"
@@ -715,6 +717,7 @@
         assert!(!idp_paths.is_allowed("GET", "/admin", ""));
 
         // 3. Verify repo-root Config.toml + conf.d/*.toml loads cleanly fail-closed
+        #[cfg(all(feature = "grpc", feature = "relay"))]
         Config::load("../Config.toml").expect("Root Config.toml + conf.d/*.toml must load cleanly");
     }
 
@@ -758,6 +761,7 @@
         assert!(format!("{:#}", res.unwrap_err()).contains("invalid allow_cidrs entry"));
     }
 
+    #[cfg(feature = "grpc")]
     #[test]
     fn test_aggregate_route_config_validation() {
         let valid_toml = r#"
@@ -2921,6 +2925,57 @@ enabled = []
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(not(feature = "relay"))]
+    #[test]
+    fn test_tunnel_config_fails_closed_without_relay_feature() {
+        let toml_str = r#"
+            name = "tunnel_disabled"
+            enabled = true
+            protocol = "http"
+            service = "Echo"
+
+            [tunnel]
+            target_url = "tls://localhost:7001"
+            sni_domain = "example.com"
+            client_cert_path = "dummy.pem"
+            client_key_path = "dummy.key"
+            ca_cert_path = "dummy_ca.pem"
+
+            [Layers]
+            enabled = []
+        "#;
+        let mut server: ServerConfig = toml::from_str(toml_str).unwrap();
+        let err = server.finalize().unwrap_err();
+        assert!(err.to_string().contains("requires Cargo feature 'relay'"));
+    }
+
+    #[cfg(not(feature = "grpc"))]
+    #[test]
+    fn test_grpc_transcoding_route_fails_closed_without_grpc_feature() {
+        let toml_str = r#"
+            name = "grpc_disabled"
+            enabled = true
+            protocol = "http"
+            service = "Router"
+            ip = "127.0.0.1"
+            port = 8080
+
+            [RouterParams]
+            protocol = "http"
+
+            [Layers]
+            enabled = []
+
+            [ReverseRoutes."/api/grpc"]
+            backend_type = "grpc_transcoding"
+            upstreams = ["http://127.0.0.1:50051"]
+        "#;
+        let mut server: ServerConfig = toml::from_str(toml_str).unwrap();
+        let err = server.finalize().unwrap_err();
+        assert!(err.to_string().contains("requires Cargo feature 'grpc'"));
+    }
+
+    #[cfg(all(feature = "grpc", feature = "relay"))]
     #[test]
     fn test_config_reference_toml_parses_and_finalizes_all_service_types() {
         let mut reg = crate::ServiceRegistry::new();

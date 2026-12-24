@@ -26,8 +26,10 @@
 //! - [`tls_conf`] – TLS acceptor construction for `rustls`.
 //! - [`web`] *(feature `web`)* – Composable HTTP router, typed extractors, and WAF rule sync.
 
+#[cfg(feature = "http3")]
 use bytes::Buf;
 use core::net::SocketAddr;
+#[cfg(feature = "http3")]
 use futures::Stream;
 use http_body_util::{BodyExt, combinators::BoxBody};
 use hyper::{
@@ -75,20 +77,27 @@ pub use middleware::{
 };
 pub use runner::{
     CONNECTION_DRAIN_TIMEOUT, DualStackHandles, ServerReloadUpdate, run_dual_stack, run_servers,
-    run_servers_with_registry, run_tunnel, run_tunnel_with_timeout,
-    run_tunnel_with_timeout_and_base_oid, run_with_config_and_registry,
+    run_servers_with_registry, run_with_config_and_registry,
     run_with_config_registry_and_signals, spawn_dual_stack, spawn_router_health_checks,
     spawn_router_health_checks_in, start_single_server, start_single_server_reloadable,
     start_single_server_with_socket_signal,
 };
+#[cfg(feature = "relay")]
+pub use runner::{run_tunnel, run_tunnel_with_timeout, run_tunnel_with_timeout_and_base_oid};
 #[cfg(feature = "cli")]
 pub use runner::{run_cli_with_registry, setup_tracing};
 pub use stack::{
     apply_layers, build_rustls_config, build_service_stack, build_service_stack_with_base,
     build_service_stack_with_registry, build_tunnel_tls_connector, resolve_tunnel_peer,
+    serve_http_connection, serve_tls_connection, serve_tls_connection_with_base_oid,
+    wrap_serve_dir,
+};
+#[cfg(feature = "grpc")]
+pub use stack::wrap_tonic_routes;
+#[cfg(feature = "relay")]
+pub use stack::{
     run_tunnel_over_stream, run_tunnel_over_stream_with_drain_timeout,
-    run_tunnel_over_stream_with_drain_timeout_and_base_oid, serve_http_connection,
-    serve_tls_connection, serve_tls_connection_with_base_oid, wrap_serve_dir, wrap_tonic_routes,
+    run_tunnel_over_stream_with_drain_timeout_and_base_oid,
 };
 #[cfg(feature = "cache-l2-dragonfly")]
 pub use stack::{
@@ -227,20 +236,11 @@ pub type BoxedCloneService = BoxCloneSyncService<Request<SrvBody>, Response<Serv
 /// We use `RecvStream` (not `BidiStream`) because the request/response
 /// halves are split: the server reads from `RecvStream` and writes to a
 /// separate `SendStream`.
+#[cfg(feature = "http3")]
 type H3RecvStream = h3::server::RequestStream<h3_quinn::RecvStream, bytes::Bytes>;
 
 /// Adapter that presents an HTTP/3 QUIC receive stream as an [`http_body::Body`].
-///
-/// Hyper's service stack expects bodies to implement [`http_body::Body`], but
-/// the `h3` crate exposes data through an async [`Stream`]. `H3Body` bridges
-/// the two by wrapping the stream in a pinned, heap-allocated box and
-/// delegating [`Body::poll_frame`] to [`Stream::poll_next`].
-///
-/// # Construction
-///
-/// Created via [`H3Body::new`], which takes ownership of an [`H3RecvStream`]
-/// and internally builds a [`futures::stream::unfold`] that repeatedly calls
-/// [`recv_data()`](h3::server::RequestStream::recv_data) until EOF or error.
+#[cfg(feature = "http3")]
 pub struct H3Body {
     /// The underlying async stream of body frames, type-erased and pinned.
     ///
@@ -332,6 +332,7 @@ where
     }
 }
 
+#[cfg(feature = "http3")]
 impl H3Body {
     /// Creates a new `H3Body` by converting an HTTP/3 receive stream into
     /// an async [`Stream`] of body frames with a 30-second per-frame idle timeout.
@@ -367,10 +368,7 @@ impl H3Body {
 }
 
 /// [`http_body::Body`] implementation for [`H3Body`].
-///
-/// Delegates frame polling directly to the inner async stream. Because the
-/// stream already yields `Result<Frame<Bytes>, SrvError>`, no additional
-/// transformation is needed — this is a thin forwarding impl.
+#[cfg(feature = "http3")]
 impl http_body::Body for H3Body {
     type Data = Bytes;
     type Error = SrvError;

@@ -499,7 +499,9 @@ fn metrics_registry() -> &'static dashmap::DashMap<String, Arc<ServerMetrics>> {
 }
 
 mod resilience;
-pub use resilience::{CachedDescriptorPool, LbStrategy, RouteTarget, UpstreamNode};
+pub use resilience::{LbStrategy, RouteTarget, UpstreamNode};
+#[cfg(feature = "grpc")]
+pub use resilience::CachedDescriptorPool;
 use praeco_limits::EmaLatency;
 
 /// Lock-free per-server operational and security counters (`Ordering::Relaxed`).
@@ -3644,6 +3646,29 @@ impl ServerConfig {
             }
         }
 
+        #[cfg(not(feature = "relay"))]
+        if self.tunnel.is_some() {
+            return Err(Error::msg(format!(
+                "Configuration error in Server '{}': [Server.tunnel] requires Cargo feature 'relay'.",
+                self.name
+            )));
+        }
+
+        #[cfg(not(feature = "grpc"))]
+        for route in &self.parsed_routes {
+            if route.backend_type == RouteBackendType::GrpcTranscoding
+                || route
+                    .aggregate_targets
+                    .iter()
+                    .any(|t| t.backend_type == RouteBackendType::GrpcTranscoding)
+            {
+                return Err(Error::msg(format!(
+                    "Configuration error in Server '{}': Route '{}' requires Cargo feature 'grpc' for backend_type = \"grpc_transcoding\".",
+                    self.name, route.prefix
+                )));
+            }
+        }
+
         // Apply atomic log-level gate immediately for standalone callers/tests without
         // clobbering the active global config during a SIGHUP dry-run validation.
         if Config::try_global().is_none() {
@@ -3731,7 +3756,9 @@ impl ServerConfig {
             failure_threshold: failure_threshold.unwrap_or(3).max(1),
             max_retry_buffer_bytes: max_retry_buffer_bytes.unwrap_or(65_536),
             active_health_check_interval: active_health_check_interval.unwrap_or(0),
+            #[cfg(feature = "grpc")]
             grpc_pool: tokio::sync::RwLock::new(None),
+            #[cfg(feature = "grpc")]
             grpc_reflection_lock: tokio::sync::Mutex::new(()),
         })
     }

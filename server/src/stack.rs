@@ -22,12 +22,18 @@ use http_body_util::BodyExt;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use rustls::ServerConfig as RustlsServerConfig;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(feature = "relay")]
+use tokio::io::AsyncWriteExt;
+#[cfg(feature = "relay")]
 use tokio::task::JoinSet;
+#[cfg(feature = "relay")]
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use tokio_util::sync::CancellationToken;
 use tower::Layer;
-use tracing::{Instrument, Level, debug, error, info, info_span, trace, warn};
+#[cfg(feature = "relay")]
+use tracing::{Instrument, error};
+use tracing::{Level, debug, info, info_span, trace, warn};
 
 use crate::{
     BoxCloneSyncService, BoxCloneSyncServiceExt, BoxedCloneService, ConnectionHandler, SrvBody,
@@ -37,7 +43,6 @@ use crate::{
         RateLimiter, RouteBackendType, ServerConfig, ServerMetrics, ServiceType, TunnelConfig,
         UserRole,
     },
-    connection_tracker::{AcquireError, ConnectionTracker},
     middleware::{
         AdminService, CacheLayer, ConcurrencyLimitLayer, CountingLayer, DelayLayer, EchoService,
         InspectionLayer, IpFilterLayer, JwtAuthLayer, LoggerLayer, MaxPayloadLayer,
@@ -52,6 +57,8 @@ use crate::{
         PreservedTlsSessionState, extract_client_metadata_with_base, tls_config_preserving_sessions,
     },
 };
+#[cfg(feature = "relay")]
+use crate::connection_tracker::{AcquireError, ConnectionTracker};
 
 /// Wraps a `tower_http::services::ServeDir` (with or without fallback) into
 /// Praeco's [`BoxedCloneService`] requirement.
@@ -121,8 +128,10 @@ where
 
 /// Zero-cost `Sync` adapter for `tonic::body::Body` (which wraps `UnsyncBoxBody`),
 /// allowing streaming gRPC responses to fit [`ServiceRespBody`] (`Send + Sync`).
+#[cfg(feature = "grpc")]
 struct TonicSyncBody<B>(std::sync::Mutex<B>);
 
+#[cfg(feature = "grpc")]
 impl<B> http_body::Body for TonicSyncBody<B>
 where
     B: http_body::Body + Unpin + Send,
@@ -166,6 +175,7 @@ where
 /// Maps Praeco's `PayloadTooLarge` and `DecompressionLimitExceeded` errors to gRPC
 /// `RESOURCE_EXHAUSTED` (status code 8) and streams response bodies via an internal
 /// `Sync` adapter without full-message buffering.
+#[cfg(feature = "grpc")]
 pub fn wrap_tonic_routes(routes: tonic::service::Routes) -> BoxedCloneService {
     use tower::Service;
 
@@ -1280,6 +1290,7 @@ where
 /// # Errors
 ///
 /// Returns [`SrvError::Other`] if writing the registration command fails.
+#[cfg(feature = "relay")]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_tunnel_over_stream<S>(
     control_stream: S,
@@ -1310,6 +1321,7 @@ where
 
 /// Like [`run_tunnel_over_stream`], but uses a caller-supplied `drain_timeout` when
 /// waiting for in-flight tunneled connections to finish on shutdown.
+#[cfg(feature = "relay")]
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(skip_all, fields(server = %server_name, sni = %tunnel.sni_domain), err)]
 pub async fn run_tunnel_over_stream_with_drain_timeout<S>(
@@ -1345,6 +1357,7 @@ where
 
 /// Like [`run_tunnel_over_stream_with_drain_timeout`], but accepts an explicit
 /// `pki_base_oid` instead of reading [`Config::try_global`](crate::configuration::Config::try_global).
+#[cfg(feature = "relay")]
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(skip_all, fields(server = %server_name, sni = %tunnel.sni_domain), err)]
 pub async fn run_tunnel_over_stream_with_drain_timeout_and_base_oid<S>(
@@ -1385,6 +1398,7 @@ where
 /// Internal reload-aware tunnel loop using live [`ArcSwap`] handles for the TLS acceptor,
 /// OID role table, and PKI base OID so `SIGHUP` updates apply to new streams on an existing
 /// Yamux tunnel without dropping the control connection.
+#[cfg(feature = "relay")]
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(skip_all, fields(server = %server_name, sni = %tunnel.sni_domain), err)]
 pub(crate) async fn run_tunnel_over_stream_dynamic<S>(

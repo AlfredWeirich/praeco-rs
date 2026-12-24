@@ -341,9 +341,16 @@ pub fn tls_config_preserving_sessions(
         }
     }
 
-    // Enable ALPN for HTTP/3, HTTP/2, and HTTP/1.1 negotiation.
+    // Enable ALPN for HTTP/3 (when compiled with `http3`), HTTP/2, and HTTP/1.1 negotiation.
     // The order indicates server preference (H3 > H2 > H1.1).
-    config.alpn_protocols = vec![b"h3".to_vec(), b"h2".to_vec(), b"http/1.1".to_vec()];
+    #[cfg(feature = "http3")]
+    {
+        config.alpn_protocols = vec![b"h3".to_vec(), b"h2".to_vec(), b"http/1.1".to_vec()];
+    }
+    #[cfg(not(feature = "http3"))]
+    {
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    }
 
     trace!(
         "{}: {} server TLS configuration completed.",

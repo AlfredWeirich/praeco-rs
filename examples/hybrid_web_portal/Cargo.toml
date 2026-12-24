@@ -12,7 +12,7 @@ publish = false
 workspace = true
 
 [dependencies]
-praeco-rs = { path = "../../server", features = ["cli", "web"] }
+praeco-rs = { path = "../../server", default-features = false, features = ["cli", "web"] }
 anyhow = { workspace = true }
 hyper = { workspace = true, features = ["http1", "http2"] }
 serde = { workspace = true }

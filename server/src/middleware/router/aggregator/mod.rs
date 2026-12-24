@@ -15,9 +15,11 @@ use std::task::{Context, Poll};
 use tokio::task::JoinSet;
 use tracing::{Instrument, error, info_span, warn};
 
+#[cfg(feature = "grpc")]
+use super::grpc_web;
 use super::{
     BufferBudget, BufferReservation, RequestBody, build_error_response,
-    global_response_buffer_budget, grpc_web, http_proxy,
+    global_response_buffer_budget, http_proxy,
 };
 use crate::{
     ServiceRespBody, SrvError,
@@ -569,21 +571,32 @@ async fn execute_sub_target(
 
     let result = match sub_target.backend_type {
         RouteBackendType::GrpcTranscoding => {
-            grpc_web::handle_grpc_web_with_budget(
-                &sub_target.target,
-                RequestBody::Buffered(sub_body),
-                Method::POST,
-                sanitized_headers,
-                &effective_uri,
-                client_addr,
-                server_name,
-                &grpc_client,
-                &config,
-                sub_timeout,
-                max_sub_bytes,
-                &global_budget,
-            )
-            .await
+            #[cfg(feature = "grpc")]
+            {
+                grpc_web::handle_grpc_web_with_budget(
+                    &sub_target.target,
+                    RequestBody::Buffered(sub_body),
+                    Method::POST,
+                    sanitized_headers,
+                    &effective_uri,
+                    client_addr,
+                    server_name,
+                    &grpc_client,
+                    &config,
+                    sub_timeout,
+                    max_sub_bytes,
+                    &global_budget,
+                )
+                .await
+            }
+            #[cfg(not(feature = "grpc"))]
+            {
+                let _ = (&sub_body, &sanitized_headers, &grpc_client, &config, sub_timeout, max_sub_bytes);
+                Ok(build_error_response(
+                    "gRPC transcoding requires Cargo feature 'grpc'",
+                    StatusCode::NOT_IMPLEMENTED,
+                ))
+            }
         }
         RouteBackendType::Rest => {
             let rest_headers = prepare_rest_sub_headers(sanitized_headers, &sub_method, &sub_body);
@@ -1077,5 +1090,5 @@ pub(crate) async fn handle_aggregate_with_budget(
 }
 
 
-#[cfg(test)]
+#[cfg(all(test, feature = "grpc"))]
 mod tests;

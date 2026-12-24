@@ -16,27 +16,44 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use http_body_util::BodyExt;
-use hyper::{Request, Response, StatusCode};
+use hyper::{Request, StatusCode};
+#[cfg(feature = "http3")]
+use hyper::Response;
 use rustls::ServerConfig as RustlsServerConfig;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
+#[cfg(feature = "relay")]
+use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, trace, warn};
 
+#[cfg(feature = "http3")]
+use crate::H3Body;
+#[cfg(feature = "grpc")]
+use crate::configuration::CachedDescriptorPool;
+#[cfg(any(feature = "http3", feature = "relay"))]
+use crate::configuration::ServerMetrics;
+#[cfg(feature = "relay")]
+use crate::configuration::TunnelConfig;
+#[cfg(feature = "grpc")]
+use crate::middleware::router::build_grpc_pool;
+#[cfg(feature = "relay")]
+use crate::stack::build_tunnel_tls_connector;
+#[cfg(feature = "http3")]
+use crate::tls_conf::extract_client_metadata_with_base;
 use crate::{
-    BoxedCloneService, ConnectionHandler, H3Body, SrvError,
+    BoxedCloneService, ConnectionHandler, SrvError,
     configuration::{
-        AuthenticationMethod, CachedDescriptorPool, Config, Protocol, RouteBackendType,
-        ServerConfig, ServerMetrics, ServiceType, TunnelConfig, UserRole,
+        AuthenticationMethod, Config, Protocol, RouteBackendType, ServerConfig, ServiceType,
+        UserRole,
     },
     connection_tracker::{AcquireError, ConnectionTracker},
-    middleware::router::build_grpc_pool,
     stack::{
         build_rustls_config_preserving_sessions, build_service_stack_with_registry,
-        build_tunnel_tls_connector, serve_http_connection,
+        serve_http_connection,
     },
-    tls_conf::{PreservedTlsSessionState, extract_client_metadata_with_base},
+    tls_conf::PreservedTlsSessionState,
 };
 
 /// Spawns and drives all enabled [`ServerConfig`] instances in `config` until
@@ -119,6 +136,7 @@ pub const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum time the QUIC endpoint gets to flush `CONNECTION_CLOSE` frames after
 /// all HTTP/3 connections have been drained.
+#[cfg(feature = "http3")]
 const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum time background tasks (active health checks) get to stop after the
@@ -399,6 +417,18 @@ async fn serve_listeners(
     ));
 
     if let Some(tunnel) = &server_config.tunnel {
+        #[cfg(not(feature = "relay"))]
+        {
+            let _ = tunnel;
+            let _release_guard = SocketReleaseBarrier::new(1, sockets_released);
+            error!(
+                "{}: [Server.tunnel] configured, but praeco-rs was compiled without Cargo feature 'relay'",
+                server_config.name
+            );
+            return;
+        }
+        #[cfg(feature = "relay")]
+        {
         let _release_guard = SocketReleaseBarrier::new(1, sockets_released);
         info!(
             "{}: Connecting to Zero-Trust Tunnel at {}",
@@ -510,6 +540,7 @@ async fn serve_listeners(
             }
         }
         return;
+        }
     }
 
     let server_addr = match server_config.get_server_ip() {
@@ -846,6 +877,7 @@ pub fn spawn_router_health_checks_in(
                 node.uri.scheme_str().unwrap_or(proto_str),
                 authority.as_str()
             );
+            #[cfg_attr(not(feature = "grpc"), allow(unused_variables))]
             let Ok(base_uri) = base_uri_str.parse::<hyper::Uri>() else {
                 error!(
                     "{}: Invalid upstream base URI for health check: '{}'",
@@ -879,6 +911,7 @@ pub fn spawn_router_health_checks_in(
                 let mut ticker = tokio::time::interval(interval_dur);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+                #[cfg_attr(not(feature = "grpc"), allow(unused_mut))]
                 let mut grpc_health_path: Option<String> = None;
                 let mut reflection_attempts: usize = 0;
 
@@ -890,6 +923,13 @@ pub fn spawn_router_health_checks_in(
                             let mut req_builder = Request::builder();
 
                             if is_grpc {
+                                #[cfg(not(feature = "grpc"))]
+                                {
+                                    let _ = (&mut reflection_attempts, &router_params);
+                                    continue;
+                                }
+                                #[cfg(feature = "grpc")]
+                                {
                                 if grpc_health_path.is_none() {
                                     reflection_attempts += 1;
 
@@ -952,6 +992,7 @@ pub fn spawn_router_health_checks_in(
                                         .header("te", "trailers");
                                 } else {
                                     continue;
+                                }
                                 }
                             } else {
                                 final_uri = rest_uri.clone();
@@ -1306,6 +1347,7 @@ async fn spawn_dual_stack_reloadable(
     let tcp_listener = TcpListener::bind(server_addr)
         .await
         .map_err(|e| SrvError::Other(format!("TCP bind failed on {server_addr}: {e}")))?;
+    #[cfg(feature = "http3")]
     let quic_endpoint = build_quic_endpoint(server_addr, &arc_tls_config)?;
     let live_acceptor = Arc::new(ArcSwap::from_pointee(tokio_rustls::TlsAcceptor::from(
         arc_tls_config,
@@ -1317,6 +1359,7 @@ async fn spawn_dual_stack_reloadable(
         let watcher_oids = live_oid_mapping.clone();
         let watcher_base_oid = live_pki_base_oid.clone();
         let watcher_acceptor = live_acceptor.clone();
+        #[cfg(feature = "http3")]
         let watcher_endpoint = quic_endpoint.clone();
         tokio::spawn(async move {
             loop {
@@ -1352,6 +1395,7 @@ async fn spawn_dual_stack_reloadable(
                             watcher_acceptor.store(Arc::new(tokio_rustls::TlsAcceptor::from(
                                 tls_cfg.clone(),
                             )));
+                            #[cfg(feature = "http3")]
                             if let Ok(quinn_cfg) = build_quinn_server_config(&tls_cfg) {
                                 watcher_endpoint.set_server_config(Some(quinn_cfg));
                             }
@@ -1374,6 +1418,7 @@ async fn spawn_dual_stack_reloadable(
         release_barrier.clone(),
         live_pki_base_oid.clone(),
     ));
+    #[cfg(feature = "http3")]
     let udp_task = tokio::spawn(run_udp_accept_loop(
         quic_endpoint,
         dynamic_stack,
@@ -1385,6 +1430,17 @@ async fn spawn_dual_stack_reloadable(
         release_barrier,
         live_pki_base_oid,
     ));
+    #[cfg(not(feature = "http3"))]
+    let udp_task = {
+        tracing::debug!(
+            "{}: HTTP/3 QUIC listener skipped (compiled without Cargo feature 'http3')",
+            server_name
+        );
+        if let Some(barrier) = release_barrier {
+            barrier.release();
+        }
+        tokio::spawn(async {})
+    };
 
     Ok(DualStackHandles { tcp_task, udp_task })
 }
@@ -1475,6 +1531,7 @@ async fn run_tcp_accept_loop(
 }
 
 /// Builds a `quinn::ServerConfig` from a `RustlsServerConfig` with Praeco's HTTP/3 transport parameters.
+#[cfg(feature = "http3")]
 fn build_quinn_server_config(
     tls_config: &Arc<RustlsServerConfig>,
 ) -> Result<quinn::ServerConfig, SrvError> {
@@ -1503,6 +1560,7 @@ fn build_quinn_server_config(
 }
 
 /// Builds the QUIC server endpoint (and binds its UDP socket) for HTTP/3.
+#[cfg(feature = "http3")]
 fn build_quic_endpoint(
     server_addr: SocketAddr,
     tls_config: &Arc<RustlsServerConfig>,
@@ -1516,6 +1574,7 @@ fn build_quic_endpoint(
 ///
 /// On shutdown it stops accepting new connections, lets the per-connection tasks finish their
 /// in-flight streams (they send an HTTP/3 `GOAWAY`), and only then closes the endpoint.
+#[cfg(feature = "http3")]
 #[allow(clippy::too_many_arguments)]
 async fn run_udp_accept_loop(
     endpoint: quinn::Endpoint,
@@ -1612,27 +1671,23 @@ async fn run_udp_accept_loop(
 }
 
 /// Maximum concurrent HTTP/3 request streams processed per QUIC connection.
+#[cfg(feature = "http3")]
 const MAX_CONCURRENT_H3_STREAMS: u32 = 128;
 
 /// Shared per-connection state for multiplexed HTTP/3 request streams.
-///
-/// Bundling [`ConnectionHandler`] and the stream concurrency [`tokio::sync::Semaphore`] into a
-/// single [`Arc`] reduces per-request reference counting in [`handle_h3_connection`] from eight
-/// separate atomic increments to one.
+#[cfg(feature = "http3")]
 struct H3ConnState {
     handler: ConnectionHandler,
     semaphore: tokio::sync::Semaphore,
 }
 
 /// Panic-safe RAII permit guard for an active HTTP/3 stream task.
-///
-/// Returns one permit to [`H3ConnState::semaphore`] on drop (even during stack unwinding),
-/// allowing [`handle_h3_connection`] to drain all in-flight streams on shutdown without a
-/// [`JoinSet`] completion queue waking the accept loop on every finished request.
+#[cfg(feature = "http3")]
 struct H3StreamGuard {
     state: Arc<H3ConnState>,
 }
 
+#[cfg(feature = "http3")]
 impl Drop for H3StreamGuard {
     fn drop(&mut self) {
         self.state.semaphore.add_permits(1);
@@ -1640,10 +1695,7 @@ impl Drop for H3StreamGuard {
 }
 
 /// Handles a single HTTP/3 (QUIC) connection and dispatches its request streams through [`ConnectionHandler`].
-///
-/// When `cancel_token` fires, an HTTP/3 `GOAWAY` is sent, no new requests are accepted and the
-/// in-flight request streams get up to `drain_timeout` to finish. The `h3`
-/// connection object is kept alive until then because dropping it closes the QUIC connection.
+#[cfg(feature = "http3")]
 async fn handle_h3_connection(
     connecting: quinn::Incoming,
     dynamic_stack: Arc<ArcSwap<BoxedCloneService>>,
@@ -1864,7 +1916,8 @@ async fn handle_h3_connection(
 }
 
 /// Connects outbound to the configured Relay Server via TCP + mTLS and drives
-/// [`run_tunnel_over_stream`] until the control plane closes or `cancel_token` fires.
+/// `run_tunnel_over_stream` until the control plane closes or `cancel_token` fires.
+#[cfg(feature = "relay")]
 pub async fn run_tunnel(
     tunnel: TunnelConfig,
     tls_config: Arc<RustlsServerConfig>,
@@ -1888,6 +1941,7 @@ pub async fn run_tunnel(
 }
 
 /// Like [`run_tunnel`], with an explicit `drain_timeout` for in-flight tunneled streams.
+#[cfg(feature = "relay")]
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(skip_all, fields(server = %server_name, sni = %tunnel.sni_domain), err)]
 pub async fn run_tunnel_with_timeout(
@@ -1918,6 +1972,7 @@ pub async fn run_tunnel_with_timeout(
 
 /// Like [`run_tunnel_with_timeout`], but accepts an explicit `pki_base_oid`
 /// instead of reading [`Config::try_global`].
+#[cfg(feature = "relay")]
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(skip_all, fields(server = %server_name, sni = %tunnel.sni_domain), err)]
 pub async fn run_tunnel_with_timeout_and_base_oid(
@@ -1950,6 +2005,7 @@ pub async fn run_tunnel_with_timeout_and_base_oid(
     .await
 }
 
+#[cfg(feature = "relay")]
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(skip_all, fields(server = %server_name, sni = %tunnel.sni_domain), err)]
 async fn run_tunnel_with_dynamic_state(
@@ -2855,7 +2911,9 @@ mod tests {
     use crate::middleware::EchoService;
     use crate::stack::build_service_stack;
     use crate::{BoxCloneSyncServiceExt, build_rustls_config};
+    use hyper::Response;
     use std::sync::Once;
+    use tokio::net::TcpStream;
 
     static INIT_CRYPTO: Once = Once::new();
 
@@ -3000,6 +3058,7 @@ mod tests {
         assert!(res.is_err(), "occupied TCP port must surface bind error");
     }
 
+    #[cfg(feature = "relay")]
     #[tokio::test]
     async fn test_run_tunnel_invalid_url_and_unreachable_relay_return_srv_error() {
         ensure_crypto_provider();
@@ -3160,6 +3219,7 @@ mod tests {
         panic!("UDP port {addr} was not released");
     }
 
+    #[cfg(feature = "http3")]
     #[tokio::test]
     async fn test_spawn_dual_stack_partial_bind_failure_leaks_no_listener() {
         ensure_crypto_provider();
@@ -3823,6 +3883,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "http3")]
     #[tokio::test]
     async fn h3_conn_state_handle_ref_and_panic_safe_stream_guard_drain() {
         use crate::BoxCloneSyncService;

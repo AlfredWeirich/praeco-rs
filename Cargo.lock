@@ -2102,6 +2102,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "praeco-grpc-json"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "prost",
+ "prost-reflect",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-reflection",
+ "tracing",
+ "urlencoding",
+]
+
+[[package]]
 name = "praeco-jwt-creator"
 version = "0.5.3"
 dependencies = [
@@ -2136,6 +2155,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "praeco-common",
+ "praeco-grpc-json",
  "prost",
  "prost-reflect",
  "serde",
@@ -2210,6 +2230,7 @@ dependencies = [
  "pem",
  "pin-project",
  "praeco-common",
+ "praeco-grpc-json",
  "praeco-limits",
  "praeco-relay-server",
  "praeco-shield",

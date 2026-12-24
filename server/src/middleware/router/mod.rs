@@ -29,6 +29,7 @@ use common::{build_root_store, build_tls_client_config};
 pub(crate) mod aggregator;
 pub mod circuit_breaker;
 pub(crate) mod grpc_passthrough;
+#[cfg(feature = "grpc")]
 pub(crate) mod grpc_web;
 pub(crate) mod headers;
 pub(crate) mod http_proxy;
@@ -37,6 +38,7 @@ pub(crate) mod upstreams;
 
 use local_backends::{LocalRouteHandler, compile_local_route_handler, dispatch_local_route};
 
+#[cfg(feature = "grpc")]
 pub use grpc_web::build_grpc_pool;
 
 /// Body handling for retries vs streaming
@@ -137,6 +139,7 @@ impl BufferReservation {
 
     /// Adjusts this reservation to hold `target_bytes` in total, either releasing excess
     /// bytes or attempting to reserve the difference.
+    #[cfg(any(feature = "grpc", test))]
     pub(crate) fn adjust_to(&mut self, target_bytes: usize) -> bool {
         if target_bytes <= self.reserved {
             let diff = self.reserved - target_bytes;
@@ -699,20 +702,41 @@ impl Service<Request<SrvBody>> for RouterService {
             // Dispatch to the proper specialized terminal service
             match route_info.backend_type {
                 RouteBackendType::GrpcTranscoding => {
-                    grpc_web::handle_grpc_web_with_limit(
-                        &route_info.target,
-                        request_body,
-                        original_method,
-                        prepared_headers,
-                        &parts.uri,
-                        client_addr,
-                        server_name,
-                        &grpc_client,
-                        &self_clone.config,
-                        request_timeout,
-                        route_info.max_response_bytes,
-                    )
-                    .await
+                    #[cfg(feature = "grpc")]
+                    {
+                        grpc_web::handle_grpc_web_with_limit(
+                            &route_info.target,
+                            request_body,
+                            original_method,
+                            prepared_headers,
+                            &parts.uri,
+                            client_addr,
+                            server_name,
+                            &grpc_client,
+                            &self_clone.config,
+                            request_timeout,
+                            route_info.max_response_bytes,
+                        )
+                        .await
+                    }
+                    #[cfg(not(feature = "grpc"))]
+                    {
+                        let _ = (
+                            &route_info.target,
+                            request_body,
+                            original_method,
+                            prepared_headers,
+                            &parts.uri,
+                            client_addr,
+                            server_name,
+                            &grpc_client,
+                            request_timeout,
+                        );
+                        Ok(build_error_response(
+                            "gRPC transcoding requires Cargo feature 'grpc'",
+                            StatusCode::NOT_IMPLEMENTED,
+                        ))
+                    }
                 }
                 RouteBackendType::GrpcPassthrough => {
                     grpc_passthrough::handle_grpc_passthrough(

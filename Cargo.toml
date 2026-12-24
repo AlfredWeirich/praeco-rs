@@ -6,6 +6,7 @@ members = [
     "common",
     "limits",
     "shield",
+    "grpc-json",
     "cert_decoder",
     "grpc_reflection", 
     "relay-server",
@@ -32,6 +33,7 @@ categories = ["network-programming", "web-programming", "cryptography", "authent
 common = { package = "praeco-common", version = "0.8", path = "common" }
 praeco-limits = { version = "0.1", path = "limits" }
 praeco-shield = { version = "0.1", path = "shield" }
+praeco-grpc-json = { version = "0.1", path = "grpc-json" }
 
 # Async runtime & core utilities
 tokio = { version = "1.49", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
