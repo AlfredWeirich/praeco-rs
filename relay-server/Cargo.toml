@@ -22,6 +22,7 @@ dashmap = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-otlp = { workspace = true }
 opentelemetry_sdk = { workspace = true }
+praeco-limits = { workspace = true, default-features = false }
 rustls = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

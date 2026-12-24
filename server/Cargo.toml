@@ -39,6 +39,7 @@ futures = { workspace = true }
 futures-util = { workspace = true }
 pin-project = { workspace = true }
 common = { workspace = true, features = ["socket"] }
+praeco-limits = { workspace = true }
 
 # --- Async Runtime (Tokio) ---
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }

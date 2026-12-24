@@ -2110,6 +2110,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "praeco-limits"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "dashmap",
+ "http",
+ "http-body",
+ "http-body-util",
+ "pin-project",
+ "praeco-common",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "praeco-reflection"
 version = "0.5.2"
 dependencies = [
@@ -2144,6 +2161,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "praeco-common",
+ "praeco-limits",
  "rustls",
  "serde",
  "thiserror",
@@ -2192,6 +2210,7 @@ dependencies = [
  "pem",
  "pin-project",
  "praeco-common",
+ "praeco-limits",
  "praeco-relay-server",
  "prost",
  "prost-reflect",

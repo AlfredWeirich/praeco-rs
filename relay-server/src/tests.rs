@@ -559,7 +559,11 @@ use std::net::IpAddr;
 
         assert_eq!(tracker.current_global(), 0);
         assert_eq!(tracker.current_for_ip(ip), 0);
-        assert!(tracker.ip_counts.is_empty(), "ip_counts must have no stale entries");
+        assert_eq!(
+            tracker.tracked_ip_count(),
+            0,
+            "ip_counts must have no stale entries"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -818,7 +822,7 @@ use std::net::IpAddr;
 
         assert!(table.check_and_consume(ip1, 0.0, 2.0));
         assert!(table.check_and_consume(ip2, 0.0, 2.0));
-        assert_eq!(table.buckets.len(), 2);
+        assert_eq!(table.len(), 2);
 
         // At capacity: unknown IPs share the O(1) overflow bucket (burst = 2.0)
         assert!(table.check_and_consume(ip3, 0.0, 2.0));
@@ -827,19 +831,19 @@ use std::net::IpAddr;
             !table.check_and_consume("198.51.100.5".parse().unwrap(), 0.0, 2.0),
             "overflow bucket must rate-limit saturated unknown IP floods"
         );
-        assert_eq!(table.buckets.len(), 2);
+        assert_eq!(table.len(), 2);
 
         // Tracked IPs were NOT evicted by the unknown-IP flood and retain their remaining token
-        assert!(table.buckets.contains_key(&ip1));
-        assert!(table.buckets.contains_key(&ip2));
+        assert!(table.contains_ip(&ip1));
+        assert!(table.contains_ip(&ip2));
         assert!(table.check_and_consume(ip1, 0.0, 2.0));
         assert!(!table.check_and_consume(ip1, 0.0, 2.0));
 
         // After idle entries are swept, capacity recovers and ip3 gets its own tracked bucket
         table.sweep_expired(Duration::ZERO);
-        assert!(table.buckets.is_empty());
+        assert!(table.is_empty());
         assert!(table.check_and_consume(ip3, 0.0, 2.0));
-        assert!(table.buckets.contains_key(&ip3));
+        assert!(table.contains_ip(&ip3));
     }
 
     #[tokio::test]

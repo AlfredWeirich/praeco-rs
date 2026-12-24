@@ -13,31 +13,30 @@
 //! - **Keyed rate limiting**: Requests can be partitioned by Client IP (`RateLimitKeyStrategy::Ip`),
 //!   authenticated identity (JWT `sub` or mTLS SAN, falling back to IP, `RateLimitKeyStrategy::Identity`),
 //!   or server-wide (`RateLimitKeyStrategy::Global`).
-//! - **Bounded state & fail-closed capacity**: Keyed states are tracked in thread-safe [`DashMap`] with
-//!   a maximum entry cap and idle TTL cleanup to prevent unbounded memory consumption from IP spoofing /
-//!   scanning. Unlike the L4 `praeco-relay-server` limiter (which routes excess unknown IPs into a shared
-//!   `overflow_bucket` on saturation), this L7 middleware operates **strictly fail-closed** once `max_entries`
-//!   is reached (unknown keys receive `429 Too Many Requests` without evicting existing entries).
-//! - **Floating-point token precision**: Refills track fractional tokens without truncating elapsed intervals,
-//!   preventing token drift.
+//! - **Bounded state & fail-closed capacity**: Backed by [`praeco_limits::KeyedGcraStore`] and
+//!   [`praeco_limits::KeyedFixedWindowStore`] with a maximum entry cap and idle TTL cleanup to
+//!   prevent unbounded memory consumption from IP spoofing / scanning. Unlike the L4
+//!   `praeco-relay-server` limiter (which routes excess unknown IPs into a shared overflow bucket
+//!   on saturation), this L7 middleware operates **strictly fail-closed** once `max_entries` is
+//!   reached (unknown keys receive `429 Too Many Requests` without evicting existing entries).
+//! - **Float-free `u64`-nanosecond GCRA precision**: Exact integer nanosecond pacing without
+//!   floating-point mantissa drift.
 //! - **RFC 6585 compliance**: All 429 Too Many Requests responses include a standardized `Retry-After` header.
 
 // === Standard Library ===
 use std::{
-    fmt::Debug,
     future::Future,
     pin::Pin,
-    sync::Arc,
     task::{Context, Poll},
     time::{Duration, Instant},
 };
 
 // === External Crates ===
 use bytes::Bytes;
-use dashmap::DashMap;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response, StatusCode};
 use pin_project::pin_project;
+use praeco_limits::{GcraConfig, KeyedFixedWindowStore, KeyedGcraStore, RateLimitKeyRef};
 use tower::{Layer, Service};
 #[allow(unused_imports)]
 use tracing::{debug, info, trace, warn};
@@ -45,34 +44,7 @@ use tracing::{debug, info, trace, warn};
 // === Internal Modules ===
 use crate::{ServiceRespBody, SrvError};
 pub use crate::configuration::RateLimitKeyStrategy;
-
-// ============================================================================
-//  RATE LIMIT KEY & EXTRACTOR
-// ============================================================================
-
-/// Identifies the client or principal being rate limited.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum RateLimitKey {
-    /// Authenticated user ID (e.g. from JWT `sub`).
-    User(String),
-    /// Authenticated client certificate Subject Alternative Name (SAN).
-    ClientCert(String),
-    /// Remote client IP address.
-    Ip(std::net::IpAddr),
-    /// Server-wide global bucket.
-    Global,
-}
-
-impl std::fmt::Display for RateLimitKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::User(u) => write!(f, "user:{}", u),
-            Self::ClientCert(c) => write!(f, "cert:{}", c),
-            Self::Ip(ip) => write!(f, "ip:{}", ip),
-            Self::Global => write!(f, "global"),
-        }
-    }
-}
+pub use praeco_limits::RateLimitKey;
 
 /// Extracts a [`RateLimitKey`] from a request based on the selected [`RateLimitKeyStrategy`]
 /// using the default `trusted_proxy_hops = 1`.
@@ -140,39 +112,6 @@ fn extract_ip_key<ReqBody>(
     RateLimitKey::Global
 }
 
-/// Borrowed representation of a [`RateLimitKey`] avoiding per-request heap allocations.
-#[derive(Clone, Copy)]
-enum RateLimitKeyRef<'a> {
-    User(&'a str),
-    ClientCertArc(&'a Arc<str>),
-    ClientCertStr(&'a str),
-    Ip(std::net::IpAddr),
-    Global,
-}
-
-impl<'a> RateLimitKeyRef<'a> {
-    fn from_owned(key: &'a RateLimitKey) -> Self {
-        match key {
-            RateLimitKey::User(u) => Self::User(u.as_str()),
-            RateLimitKey::ClientCert(c) => Self::ClientCertStr(c.as_str()),
-            RateLimitKey::Ip(ip) => Self::Ip(*ip),
-            RateLimitKey::Global => Self::Global,
-        }
-    }
-}
-
-impl std::fmt::Display for RateLimitKeyRef<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::User(u) => write!(f, "user:{u}"),
-            Self::ClientCertArc(c) => write!(f, "cert:{c}"),
-            Self::ClientCertStr(c) => write!(f, "cert:{c}"),
-            Self::Ip(ip) => write!(f, "ip:{ip}"),
-            Self::Global => write!(f, "global"),
-        }
-    }
-}
-
 /// Extracts a borrowed [`RateLimitKeyRef`] from `req` without heap allocation on hot paths.
 fn extract_rate_limit_key_ref<'a, ReqBody>(
     req: &'a Request<ReqBody>,
@@ -212,114 +151,26 @@ fn extract_ip_key_ref<ReqBody>(
     }
 }
 
-/// Partitioned concurrent rate-limit bucket map enabling zero-allocation `&str` / `Arc<str>` lookups.
-struct ShardedKeyMap<V> {
-    users: DashMap<Arc<str>, V>,
-    certs: DashMap<Arc<str>, V>,
-    ips: DashMap<std::net::IpAddr, V>,
-    global: DashMap<(), V>,
-}
-
-impl<V> ShardedKeyMap<V> {
-    fn new() -> Self {
-        Self {
-            users: DashMap::new(),
-            certs: DashMap::new(),
-            ips: DashMap::new(),
-            global: DashMap::new(),
-        }
-    }
-
-    #[inline]
-    fn with_existing_mut<R>(
-        &self,
-        key: RateLimitKeyRef<'_>,
-        f: impl FnOnce(&mut V) -> R,
-    ) -> Option<R> {
-        match key {
-            RateLimitKeyRef::User(u) => self.users.get_mut(u).map(|mut e| f(&mut *e)),
-            RateLimitKeyRef::ClientCertArc(c) => {
-                self.certs.get_mut(c.as_ref()).map(|mut e| f(&mut *e))
-            }
-            RateLimitKeyRef::ClientCertStr(c) => self.certs.get_mut(c).map(|mut e| f(&mut *e)),
-            RateLimitKeyRef::Ip(ip) => self.ips.get_mut(&ip).map(|mut e| f(&mut *e)),
-            RateLimitKeyRef::Global => self.global.get_mut(&()).map(|mut e| f(&mut *e)),
-        }
-    }
-
-    #[inline]
-    fn insert(&self, key: RateLimitKeyRef<'_>, value: V) {
-        match key {
-            RateLimitKeyRef::User(u) => {
-                self.users.insert(Arc::from(u), value);
-            }
-            RateLimitKeyRef::ClientCertArc(c) => {
-                self.certs.insert(Arc::clone(c), value);
-            }
-            RateLimitKeyRef::ClientCertStr(c) => {
-                self.certs.insert(Arc::from(c), value);
-            }
-            RateLimitKeyRef::Ip(ip) => {
-                self.ips.insert(ip, value);
-            }
-            RateLimitKeyRef::Global => {
-                self.global.insert((), value);
-            }
-        }
-    }
-
-    fn retain(&self, mut predicate: impl FnMut(&V) -> bool) {
-        self.users.retain(|_, v| predicate(v));
-        self.certs.retain(|_, v| predicate(v));
-        self.ips.retain(|_, v| predicate(v));
-        self.global.retain(|_, v| predicate(v));
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.users.len() + self.certs.len() + self.ips.len() + self.global.len()
-    }
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.users.is_empty()
-            && self.certs.is_empty()
-            && self.ips.is_empty()
-            && self.global.is_empty()
-    }
-}
-
 // ============================================================================
 //  SIMPLE RATE LIMITER
 // ============================================================================
 
-#[derive(Debug)]
-struct KeyedSimpleEntry {
-    next_allowed: Instant,
-    last_seen: Instant,
-}
-
-/// Thread-safe storage for keyed fixed-window rate limiter state.
+/// Thread-safe storage for keyed fixed-window rate limiter state, backed by
+/// [`praeco_limits::KeyedFixedWindowStore`].
 #[derive(Clone)]
 pub struct KeyedSimpleRateLimitStore {
-    entries: Arc<ShardedKeyMap<KeyedSimpleEntry>>,
-    max_entries: usize,
-    ttl: Duration,
-    last_cleanup: Arc<std::sync::Mutex<Instant>>,
+    inner: KeyedFixedWindowStore,
 }
 
 impl KeyedSimpleRateLimitStore {
     pub fn new(max_entries: usize, ttl: Duration) -> Self {
         Self {
-            entries: Arc::new(ShardedKeyMap::new()),
-            max_entries,
-            ttl,
-            last_cleanup: Arc::new(std::sync::Mutex::new(Instant::now())),
+            inner: KeyedFixedWindowStore::new(max_entries, ttl),
         }
     }
 
     pub fn check_and_record(&self, key: &RateLimitKey, limit_duration: Duration) -> Result<(), u64> {
-        self.check_and_record_ref(RateLimitKeyRef::from_owned(key), limit_duration)
+        self.inner.check_and_record(key, limit_duration)
     }
 
     fn check_and_record_ref(
@@ -327,77 +178,20 @@ impl KeyedSimpleRateLimitStore {
         key: RateLimitKeyRef<'_>,
         limit_duration: Duration,
     ) -> Result<(), u64> {
-        let now = Instant::now();
-        self.maybe_cleanup(now);
-
-        // 1. Fast path (O(1), zero-alloc for User/SAN/IP): Key is already tracked in the map
-        if let Some(res) = self.entries.with_existing_mut(key, |entry| {
-            if now < entry.next_allowed {
-                let wait_secs = (entry.next_allowed.duration_since(now).as_secs_f64())
-                    .ceil()
-                    .max(1.0) as u64;
-                Err(wait_secs)
-            } else {
-                entry.last_seen = now;
-                entry.next_allowed = now + limit_duration;
-                Ok(())
-            }
-        }) {
-            return res;
-        }
-
-        // 2. Slow path for new unknown keys: enforce hard max_entries cap (Fail-Closed)
-        if self.entries.len() >= self.max_entries {
-            self.maybe_cleanup_when_full(now);
-            if self.entries.len() >= self.max_entries {
-                return Err(1);
-            }
-        }
-
-        self.entries.insert(
-            key,
-            KeyedSimpleEntry {
-                next_allowed: now + limit_duration,
-                last_seen: now,
-            },
-        );
-        Ok(())
+        self.inner.check_and_record_ref(key, limit_duration)
     }
 
     /// Explicitly purges entries that have been inactive longer than `ttl`.
     pub fn cleanup(&self, now: Instant) {
-        let ttl = self.ttl;
-        self.entries
-            .retain(|entry| now.duration_since(entry.last_seen) < ttl);
-    }
-
-    fn maybe_cleanup(&self, now: Instant) {
-        if let Ok(mut last_cleanup) = self.last_cleanup.try_lock()
-            && now.duration_since(*last_cleanup) > Duration::from_secs(10)
-        {
-            *last_cleanup = now;
-            self.cleanup(now);
-        }
-    }
-
-    fn maybe_cleanup_when_full(&self, now: Instant) {
-        if let Ok(mut last_cleanup) = self.last_cleanup.try_lock()
-            && now.duration_since(*last_cleanup) >= Duration::from_secs(1)
-        {
-            *last_cleanup = now;
-            let ttl = self.ttl;
-            self.entries.retain(|entry| {
-                now.duration_since(entry.last_seen) < ttl && now < entry.next_allowed
-            });
-        }
+        self.inner.cleanup(now);
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.inner.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.inner.is_empty()
     }
 }
 
@@ -603,32 +397,20 @@ where
 }
 
 // ============================================================================
-//  TOKEN BUCKET RATE LIMITER
+//  TOKEN BUCKET RATE LIMITER (Float-free GCRA via `praeco-limits`)
 // ============================================================================
 
-#[derive(Debug)]
-struct KeyedBucketEntry {
-    tokens: f64,
-    last_refill: Instant,
-    last_seen: Instant,
-}
-
-/// Thread-safe storage for keyed token-bucket rate limiter states.
+/// Thread-safe storage for keyed token-bucket / GCRA rate limiter states,
+/// backed by [`praeco_limits::KeyedGcraStore`].
 #[derive(Clone)]
 pub struct KeyedTokenBucketStore {
-    entries: Arc<ShardedKeyMap<KeyedBucketEntry>>,
-    max_entries: usize,
-    ttl: Duration,
-    last_cleanup: Arc<std::sync::Mutex<Instant>>,
+    inner: KeyedGcraStore,
 }
 
 impl KeyedTokenBucketStore {
     pub fn new(max_entries: usize, ttl: Duration) -> Self {
         Self {
-            entries: Arc::new(ShardedKeyMap::new()),
-            max_entries,
-            ttl,
-            last_cleanup: Arc::new(std::sync::Mutex::new(Instant::now())),
+            inner: KeyedGcraStore::new(max_entries, ttl),
         }
     }
 
@@ -639,12 +421,8 @@ impl KeyedTokenBucketStore {
         refill_tokens: usize,
         interval: Duration,
     ) -> Result<(), u64> {
-        self.try_consume_ref(
-            RateLimitKeyRef::from_owned(key),
-            capacity,
-            refill_tokens,
-            interval,
-        )
+        let config = GcraConfig::new(capacity, refill_tokens, interval);
+        self.inner.try_consume(key, config)
     }
 
     fn try_consume_ref(
@@ -654,92 +432,21 @@ impl KeyedTokenBucketStore {
         refill_tokens: usize,
         interval: Duration,
     ) -> Result<(), u64> {
-        let now = Instant::now();
-        let cap_f64 = capacity as f64;
-        let rate = refill_tokens as f64 / interval.as_secs_f64();
-
-        self.maybe_cleanup(now);
-
-        // 1. Fast path (O(1), zero-alloc for User/SAN/IP): Key is already tracked in the map
-        if let Some(res) = self.entries.with_existing_mut(key, |entry| {
-            let elapsed = now.duration_since(entry.last_refill);
-            let added = elapsed.as_secs_f64() * rate;
-            let new_tokens = (entry.tokens + added).min(cap_f64);
-
-            if new_tokens >= 1.0 {
-                entry.tokens = new_tokens - 1.0;
-                entry.last_refill = now;
-                entry.last_seen = now;
-                Ok(())
-            } else {
-                let needed = 1.0 - new_tokens;
-                let retry_after_secs = (needed / rate).ceil().max(1.0) as u64;
-                Err(retry_after_secs)
-            }
-        }) {
-            return res;
-        }
-
-        // 2. Slow path for new unknown keys: enforce hard max_entries cap (Fail-Closed)
-        if self.entries.len() >= self.max_entries {
-            self.maybe_cleanup_when_full(now, cap_f64, rate);
-            if self.entries.len() >= self.max_entries {
-                return Err(1);
-            }
-        }
-
-        if cap_f64 >= 1.0 {
-            self.entries.insert(
-                key,
-                KeyedBucketEntry {
-                    tokens: cap_f64 - 1.0,
-                    last_refill: now,
-                    last_seen: now,
-                },
-            );
-            Ok(())
-        } else {
-            Err(1)
-        }
+        let config = GcraConfig::new(capacity, refill_tokens, interval);
+        self.inner.try_consume_ref(key, config)
     }
 
     /// Explicitly purges entries that have been inactive longer than `ttl`.
     pub fn cleanup(&self, now: Instant) {
-        let ttl = self.ttl;
-        self.entries
-            .retain(|entry| now.duration_since(entry.last_seen) < ttl);
-    }
-
-    fn maybe_cleanup(&self, now: Instant) {
-        if let Ok(mut last_cleanup) = self.last_cleanup.try_lock()
-            && now.duration_since(*last_cleanup) > Duration::from_secs(10)
-        {
-            *last_cleanup = now;
-            self.cleanup(now);
-        }
-    }
-
-    fn maybe_cleanup_when_full(&self, now: Instant, cap_f64: f64, rate: f64) {
-        if let Ok(mut last_cleanup) = self.last_cleanup.try_lock()
-            && now.duration_since(*last_cleanup) >= Duration::from_secs(1)
-        {
-            *last_cleanup = now;
-            let ttl = self.ttl;
-            self.entries.retain(|entry| {
-                let within_ttl = now.duration_since(entry.last_seen) < ttl;
-                let refilled =
-                    entry.tokens + now.duration_since(entry.last_refill).as_secs_f64() * rate;
-                within_ttl && (rate <= 0.0 || refilled < cap_f64)
-            });
-        }
+        self.inner.cleanup(now);
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.inner.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.inner.is_empty()
     }
 }
 
@@ -990,6 +697,7 @@ where
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
 
     #[derive(Clone)]
     struct DummyOkService;

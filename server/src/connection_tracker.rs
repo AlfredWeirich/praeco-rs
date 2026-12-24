@@ -2,10 +2,11 @@
 //!
 //! Provides global and per-IP connection tracking with RAII guards to prevent
 //! TCP socket exhaustion, file-descriptor leaks, and Slowloris-style denial of service.
+//!
+//! Backed by [`praeco_limits::ConnectionTracker`] with `ServerMetrics` integration.
 
-use dashmap::DashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 /// Error returned when acquiring a connection permit fails due to configured limits.
@@ -20,25 +21,58 @@ pub enum AcquireError {
     IpLimitReached { ip: IpAddr, current: u32, max: usize },
 }
 
+fn map_acquire_error(err: praeco_limits::AcquireError) -> AcquireError {
+    match err {
+        praeco_limits::AcquireError::GlobalLimitReached { current, max } => {
+            AcquireError::GlobalLimitReached { current, max }
+        }
+        praeco_limits::AcquireError::IpLimitReached { ip, current, max } => {
+            AcquireError::IpLimitReached {
+                ip,
+                current: current.min(u32::MAX as usize) as u32,
+                max,
+            }
+        }
+        _ => AcquireError::GlobalLimitReached { current: 0, max: 0 },
+    }
+}
+
+#[derive(Debug)]
+struct ServerConnectionMetrics(Arc<crate::configuration::ServerMetrics>);
+
+impl praeco_limits::ConnectionMetrics for ServerConnectionMetrics {
+    fn on_accepted(&self) {
+        self.0.active_connections.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_released(&self) {
+        self.0.active_connections.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn on_rejected_global(&self) {
+        self.0
+            .connections_rejected_global
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_rejected_ip(&self) {
+        self.0
+            .connections_rejected_ip
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Tracks active connections globally and per client IP.
 #[derive(Debug, Clone)]
 pub struct ConnectionTracker {
-    current_connections: Arc<AtomicUsize>,
-    max_connections: Arc<AtomicUsize>,
-    ip_counts: Arc<DashMap<IpAddr, u32>>,
-    max_connections_per_ip: Arc<AtomicUsize>,
-    metrics: Option<Arc<crate::configuration::ServerMetrics>>,
+    inner: praeco_limits::ConnectionTracker,
 }
 
 impl ConnectionTracker {
     /// Creates a new `ConnectionTracker` with the specified global and per-IP caps.
     pub fn new(max_connections: usize, max_connections_per_ip: usize) -> Self {
         Self {
-            current_connections: Arc::new(AtomicUsize::new(0)),
-            max_connections: Arc::new(AtomicUsize::new(max_connections)),
-            ip_counts: Arc::new(DashMap::new()),
-            max_connections_per_ip: Arc::new(AtomicUsize::new(max_connections_per_ip)),
-            metrics: None,
+            inner: praeco_limits::ConnectionTracker::new(max_connections, max_connections_per_ip),
         }
     }
 
@@ -49,21 +83,22 @@ impl ConnectionTracker {
         max_connections_per_ip: usize,
         server_name: &str,
     ) -> Self {
+        let metrics = crate::configuration::ServerMetrics::for_server(server_name);
         Self {
-            current_connections: Arc::new(AtomicUsize::new(0)),
-            max_connections: Arc::new(AtomicUsize::new(max_connections)),
-            ip_counts: Arc::new(DashMap::new()),
-            max_connections_per_ip: Arc::new(AtomicUsize::new(max_connections_per_ip)),
-            metrics: Some(crate::configuration::ServerMetrics::for_server(server_name)),
+            inner: praeco_limits::ConnectionTracker::with_options(
+                max_connections,
+                max_connections_per_ip,
+                praeco_limits::UnspecifiedIpPolicy::SkipPerIp,
+                Some(Arc::new(ServerConnectionMetrics(metrics))),
+            ),
         }
     }
 
     /// Dynamically updates the global and per-IP connection limits in place (e.g. on `SIGHUP`)
     /// without losing active connection counters.
     pub fn update_limits(&self, max_connections: usize, max_connections_per_ip: usize) {
-        self.max_connections.store(max_connections, Ordering::SeqCst);
-        self.max_connections_per_ip
-            .store(max_connections_per_ip, Ordering::SeqCst);
+        self.inner
+            .update_limits(max_connections, max_connections_per_ip);
     }
 
     /// Attempts to acquire a permit for an incoming connection.
@@ -71,131 +106,49 @@ impl ConnectionTracker {
     /// If successful, returns a [`ConnectionGuard`] which automatically releases
     /// the permits when dropped.
     pub fn acquire(&self, ip: Option<IpAddr>) -> Result<ConnectionGuard, AcquireError> {
-        let ip = ip.map(common::canonical_client_ip);
-        let max_connections = self.max_connections();
-        let max_connections_per_ip = self.max_connections_per_ip();
-
-        // 1. Check and increment global counter
-        let current = self.current_connections.fetch_add(1, Ordering::SeqCst);
-        if current >= max_connections {
-            self.current_connections.fetch_sub(1, Ordering::SeqCst);
-            if let Some(m) = &self.metrics {
-                m.connections_rejected_global
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            return Err(AcquireError::GlobalLimitReached {
-                current,
-                max: max_connections,
-            });
-        }
-
-        // 2. Check and increment per-IP counter (skipping unspecified addresses such as 0.0.0.0 from tunnels)
-        if let Some(ip_addr) = ip
-            && !ip_addr.is_unspecified() {
-                let mut entry = self.ip_counts.entry(ip_addr).or_insert(0);
-                if *entry as usize >= max_connections_per_ip {
-                    let cur_ip = *entry;
-                    drop(entry);
-                    self.current_connections.fetch_sub(1, Ordering::SeqCst);
-                    if let Some(m) = &self.metrics {
-                        m.connections_rejected_ip.fetch_add(1, Ordering::Relaxed);
-                    }
-                    return Err(AcquireError::IpLimitReached {
-                        ip: ip_addr,
-                        current: cur_ip,
-                        max: max_connections_per_ip,
-                    });
-                }
-                *entry += 1;
-            }
-
-        if let Some(m) = &self.metrics {
-            m.active_connections.fetch_add(1, Ordering::Relaxed);
-        }
-
-        Ok(ConnectionGuard {
-            tracker: self.clone(),
-            ip,
-        })
-    }
-
-    /// Internal release function called by [`ConnectionGuard::drop`].
-    fn release(&self, ip: Option<IpAddr>) {
-        self.current_connections.fetch_sub(1, Ordering::SeqCst);
-        if let Some(m) = &self.metrics {
-            m.active_connections.fetch_sub(1, Ordering::Relaxed);
-        }
-        if let Some(ip_addr) = ip.map(common::canonical_client_ip)
-            && !ip_addr.is_unspecified()
-                && let dashmap::mapref::entry::Entry::Occupied(mut occ) = self.ip_counts.entry(ip_addr) {
-                    let count = occ.get_mut();
-                    if *count <= 1 {
-                        occ.remove();
-                    } else {
-                        *count -= 1;
-                    }
-                }
+        self.inner
+            .acquire(ip)
+            .map(|inner| ConnectionGuard { inner })
+            .map_err(map_acquire_error)
     }
 
     /// Returns the current number of active connections tracked across the server.
     pub fn current_connections(&self) -> usize {
-        self.current_connections.load(Ordering::SeqCst)
+        self.inner.current_connections()
     }
 
     /// Returns the active connection count for a specific IP address.
     pub fn connections_for_ip(&self, ip: &IpAddr) -> u32 {
-        let canonical = common::canonical_client_ip(*ip);
-        self.ip_counts.get(&canonical).map(|v| *v).unwrap_or(0)
+        self.inner.connections_for_ip(*ip).min(u32::MAX as usize) as u32
+    }
+
+    /// Returns the number of distinct canonical client IP entries currently tracked.
+    pub fn tracked_ip_count(&self) -> usize {
+        self.inner.tracked_ip_count()
     }
 
     /// Returns the configured global maximum number of connections.
     pub fn max_connections(&self) -> usize {
-        self.max_connections.load(Ordering::SeqCst)
+        self.inner.max_connections()
     }
 
     /// Returns the configured maximum number of connections per IP address.
     pub fn max_connections_per_ip(&self) -> usize {
-        self.max_connections_per_ip.load(Ordering::SeqCst)
+        self.inner.max_connections_per_ip()
     }
 }
 
 /// RAII guard that holds a connection permit. Decrements active counts upon drop.
 #[derive(Debug)]
 pub struct ConnectionGuard {
-    tracker: ConnectionTracker,
-    ip: Option<IpAddr>,
+    inner: praeco_limits::ConnectionGuard,
 }
 
 impl ConnectionGuard {
     /// Associates a resolved client IP with this active connection guard,
     /// checking and incrementing the per-IP connection limit.
     pub fn bind_ip(&mut self, ip: IpAddr) -> Result<(), AcquireError> {
-        let ip = common::canonical_client_ip(ip);
-        if ip.is_unspecified() || self.ip.is_some() {
-            return Ok(());
-        }
-        let max_per_ip = self.tracker.max_connections_per_ip();
-        let mut entry = self.tracker.ip_counts.entry(ip).or_insert(0);
-        if *entry as usize >= max_per_ip {
-            let cur_ip = *entry;
-            if let Some(m) = &self.tracker.metrics {
-                m.connections_rejected_ip.fetch_add(1, Ordering::Relaxed);
-            }
-            return Err(AcquireError::IpLimitReached {
-                ip,
-                current: cur_ip,
-                max: max_per_ip,
-            });
-        }
-        *entry += 1;
-        self.ip = Some(ip);
-        Ok(())
-    }
-}
-
-impl Drop for ConnectionGuard {
-    fn drop(&mut self) {
-        self.tracker.release(self.ip);
+        self.inner.bind_ip(ip).map_err(map_acquire_error)
     }
 }
 
@@ -321,12 +274,12 @@ mod tests {
 
         let g = tracker.acquire(Some(ip)).expect("conn ok");
         assert_eq!(tracker.connections_for_ip(&ip), 1);
-        assert!(tracker.ip_counts.contains_key(&ip));
+        assert_eq!(tracker.tracked_ip_count(), 1);
 
         drop(g);
         assert_eq!(tracker.connections_for_ip(&ip), 0);
         // The entry must be removed completely from DashMap to prevent memory growth
-        assert!(!tracker.ip_counts.contains_key(&ip));
+        assert_eq!(tracker.tracked_ip_count(), 0);
     }
 
     #[tokio::test]
@@ -369,7 +322,7 @@ mod tests {
         // When all guards drop, count returns to 0
         drop(successful_guards);
         assert_eq!(tracker.current_connections(), 0);
-        assert_eq!(tracker.ip_counts.len(), 0);
+        assert_eq!(tracker.tracked_ip_count(), 0);
     }
 
     #[tokio::test]

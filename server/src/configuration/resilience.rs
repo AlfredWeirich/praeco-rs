@@ -1,50 +1,8 @@
 //! Load-balancing strategies, upstream node circuit-breaker state, and route targets.
 
 use hyper::Uri;
+use praeco_limits::EmaLatency;
 use serde::Deserialize;
-
-const EMA_INITIALIZED_BIT: u64 = 1u64 << 63;
-const MAX_EMA_US: u64 = u64::MAX >> 1;
-
-/// Atomic microsecond-precision EMA tracker (`alpha = 0.25`) packed into a single `u64`
-/// with bit 63 marking initialization, preventing 0 ms rounding decay from triggering
-/// 100% latency spikes on subsequent requests (`Q2-08`).
-#[derive(Debug, Default)]
-pub(crate) struct EmaState(std::sync::atomic::AtomicU64);
-
-impl EmaState {
-    /// Updates `last_ms` and `ema_ms` atomically from a new `sample_ms` observation.
-    #[inline]
-    pub(crate) fn update(
-        &self,
-        last_ms: &std::sync::atomic::AtomicU64,
-        ema_ms: &std::sync::atomic::AtomicU64,
-        sample_ms: u64,
-    ) {
-        last_ms.store(sample_ms, std::sync::atomic::Ordering::Relaxed);
-        let sample_us = sample_ms.saturating_mul(1000).min(MAX_EMA_US);
-        let mut prev = self.0.load(std::sync::atomic::Ordering::Relaxed);
-        let out_ms = loop {
-            let next_us = if prev & EMA_INITIALIZED_BIT == 0 {
-                sample_us
-            } else {
-                let prev_us = prev & !EMA_INITIALIZED_BIT;
-                (prev_us.saturating_mul(3).saturating_add(sample_us)) / 4
-            };
-            let next = EMA_INITIALIZED_BIT | next_us.min(MAX_EMA_US);
-            match self.0.compare_exchange_weak(
-                prev,
-                next,
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-            ) {
-                Ok(_) => break next_us / 1000,
-                Err(actual) => prev = actual,
-            }
-        };
-        ema_ms.store(out_ms, std::sync::atomic::Ordering::Relaxed);
-    }
-}
 
 
 /// A load balancing strategy for downstream forwarding.
@@ -95,7 +53,7 @@ pub struct UpstreamNode {
     /// Exponential moving average (EMA) of response header latency (in milliseconds).
     pub ema_response_ms: std::sync::atomic::AtomicU64,
     /// Packed microsecond EMA state distinguishing "uninitialized" from 0 ms (`Q2-08`).
-    ema_state: EmaState,
+    ema_state: EmaLatency,
 }
 
 impl UpstreamNode {
@@ -119,7 +77,7 @@ impl UpstreamNode {
             failover_retries: std::sync::atomic::AtomicU64::new(0),
             last_response_ms: std::sync::atomic::AtomicU64::new(0),
             ema_response_ms: std::sync::atomic::AtomicU64::new(0),
-            ema_state: EmaState::default(),
+            ema_state: EmaLatency::default(),
         }
     }
 
@@ -127,7 +85,7 @@ impl UpstreamNode {
     #[inline]
     pub fn record_latency_ms(&self, sample_ms: u64) {
         self.ema_state
-            .update(&self.last_response_ms, &self.ema_response_ms, sample_ms);
+            .update_into(&self.last_response_ms, &self.ema_response_ms, sample_ms);
     }
 
     /// Returns the current [`CircuitState`](crate::middleware::router::circuit_breaker::CircuitState) of this node.
@@ -593,24 +551,24 @@ mod tests {
     fn test_ema_state_avoids_zero_reset_spike_after_sub_millisecond_samples() {
         let last = AtomicU64::new(0);
         let ema = AtomicU64::new(0);
-        let state = EmaState::default();
+        let state = EmaLatency::default();
 
         // Initial sub-millisecond sample initializes EMA to 0 ms (and marks initialized)
-        state.update(&last, &ema, 0);
+        state.update_into(&last, &ema, 0);
         assert_eq!(last.load(Ordering::Relaxed), 0);
         assert_eq!(ema.load(Ordering::Relaxed), 0);
 
         // Next 40 ms sample must smooth to (0*3 + 40)/4 = 10 ms, NOT spike to 40 ms
-        state.update(&last, &ema, 40);
+        state.update_into(&last, &ema, 40);
         assert_eq!(last.load(Ordering::Relaxed), 40);
         assert_eq!(ema.load(Ordering::Relaxed), 10);
 
         // Decay back to 0 ms via many 0 ms samples, then verify next 40 ms still smooths to 10 ms
         for _ in 0..40 {
-            state.update(&last, &ema, 0);
+            state.update_into(&last, &ema, 0);
         }
         assert_eq!(ema.load(Ordering::Relaxed), 0);
-        state.update(&last, &ema, 40);
+        state.update_into(&last, &ema, 40);
         assert_eq!(ema.load(Ordering::Relaxed), 10);
     }
 }

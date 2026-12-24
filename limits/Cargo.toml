@@ -1,0 +1,76 @@
+[package]
+name = "praeco-limits"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Fail-closed DoS protection, float-free u64 GCRA & fixed-window rate limiters, RAII per-IP connection tracker, lock-free 3-state circuit breaker, and body-aware Tower concurrency limiting for Rust"
+readme = "Readme.md"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+keywords = ["rate-limit", "gcra", "circuit-breaker", "connection-limit", "tower"]
+categories = ["network-programming", "concurrency", "web-programming"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
+
+[dependencies]
+dashmap = { workspace = true }
+praeco-common = { package = "praeco-common", version = "0.8", path = "../common", default-features = false }
+thiserror = { workspace = true }
+
+# Optional HTTP/gRPC outlier status classification (zero Tokio/Tower)
+http = { version = "1", optional = true }
+
+# Optional Tower body-aware load-shedding concurrency middleware
+bytes = { workspace = true, optional = true }
+http-body = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+pin-project = { workspace = true, optional = true }
+tokio = { version = "1.49", default-features = false, features = ["sync", "time"], optional = true }
+tower = { version = "0.5", default-features = false, optional = true }
+tracing = { workspace = true, optional = true }
+
+[features]
+# Default feature set enables HTTP/gRPC outlier detection and the Tower concurrency middleware.
+# Use `default-features = false` for the pure synchronous core (connection tracker, u64 GCRA &
+# fixed-window rate limiters, lock-free 3-state circuit breaker, EMA latency) with zero Tokio/Hyper/Tower.
+default = ["http-outlier", "tower"]
+
+# HTTP 502/503/504 and gRPC UNAVAILABLE (14) outlier status classification (`http` crate only).
+http-outlier = ["dep:http"]
+
+# Body-aware Tower `ConcurrencyLimitLayer` with load-shedding and bounded wait queue.
+tower = [
+    "http-outlier",
+    "dep:bytes",
+    "dep:http-body",
+    "dep:http-body-util",
+    "dep:pin-project",
+    "dep:tokio",
+    "dep:tower",
+    "dep:tracing",
+]
+
+[dev-dependencies]
+tokio = { version = "1.49", default-features = false, features = ["macros", "rt", "time"] }
+tower = { version = "0.5", features = ["util"] }
+
+[[example]]
+name = "gcra_rate_limiting"
+
+[[example]]
+name = "connection_tracker"
+
+[[example]]
+name = "circuit_breaker"
+required-features = ["http-outlier"]
+
+[[example]]
+name = "tower_concurrency"
+required-features = ["tower"]

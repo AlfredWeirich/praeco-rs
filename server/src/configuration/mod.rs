@@ -500,7 +500,7 @@ fn metrics_registry() -> &'static dashmap::DashMap<String, Arc<ServerMetrics>> {
 
 mod resilience;
 pub use resilience::{CachedDescriptorPool, LbStrategy, RouteTarget, UpstreamNode};
-use resilience::EmaState;
+use praeco_limits::EmaLatency;
 
 /// Lock-free per-server operational and security counters (`Ordering::Relaxed`).
 #[derive(Debug, Default)]
@@ -572,7 +572,7 @@ pub struct ServerMetrics {
     /// Completed inbound TLS handshakes using session resumption (`HandshakeKind::Resumed`).
     pub tls_handshakes_resumed: std::sync::atomic::AtomicU64,
     /// Packed microsecond EMA state distinguishing uninitialized from 0 ms (`Q2-08`).
-    ema_state: EmaState,
+    ema_state: EmaLatency,
     /// Effective per-server minimum log level encoded as an atomic code (`0` = inherit global).
     effective_log_level_code: std::sync::atomic::AtomicU8,
 }
@@ -816,7 +816,7 @@ impl ServerMetrics {
             _ => {}
         }
         self.ema_state
-            .update(&self.last_response_ms, &self.ema_response_ms, latency_ms);
+            .update_into(&self.last_response_ms, &self.ema_response_ms, latency_ms);
     }
 }
 

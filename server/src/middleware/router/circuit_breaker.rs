@@ -52,61 +52,12 @@ use std::task::{Context, Poll};
 use bytes::{Bytes, BytesMut};
 use http_body::{Body, Frame};
 use http_body_util::BodyExt;
-use hyper::{HeaderMap, StatusCode};
 use pin_project::pin_project;
 
 use crate::{SrvBody, SrvError, configuration::UpstreamNode};
 use super::RequestBody;
 
-/// Numeric representation of the 3 circuit breaker states stored in `UpstreamNode::circuit_state`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum CircuitState {
-    /// Normal operation: requests are routed freely to this node.
-    Closed = 0,
-    /// Tripped / Quarantined: node is excluded from routing until `cooldown_seconds` elapses.
-    Open = 1,
-    /// Recovery Probe: cooldown has elapsed and a single probe request is allowed to test recovery.
-    HalfOpen = 2,
-}
-
-impl CircuitState {
-    /// Converts a raw atomic `u8` value into a [`CircuitState`].
-    #[inline]
-    pub fn from_u8(val: u8) -> Self {
-        match val {
-            1 => Self::Open,
-            2 => Self::HalfOpen,
-            _ => Self::Closed,
-        }
-    }
-}
-
-/// Returns `true` if the HTTP status code indicates an upstream gateway/availability
-/// failure (`502 Bad Gateway`, `503 Service Unavailable`, or `504 Gateway Timeout`).
-#[inline]
-pub fn is_outlier_status(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
-    )
-}
-
-/// Returns `true` if a gRPC response indicates an upstream availability failure,
-/// either via HTTP status (`502`/`503`/`504`) or an initial `grpc-status: 14` (`UNAVAILABLE`) header.
-#[inline]
-pub fn is_grpc_outlier_response(status: StatusCode, headers: &HeaderMap) -> bool {
-    if is_outlier_status(status) {
-        return true;
-    }
-    if let Some(grpc_status) = headers.get("grpc-status").and_then(|v| v.to_str().ok()) {
-        // gRPC status code 14 = UNAVAILABLE
-        if grpc_status.trim() == "14" {
-            return true;
-        }
-    }
-    false
-}
+pub use praeco_limits::{CircuitState, is_grpc_outlier_response, is_outlier_status};
 
 /// RAII guard for a `HalfOpen` probe request.
 ///

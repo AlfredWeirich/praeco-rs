@@ -15,10 +15,7 @@
 use std::{
     future::Future,
     pin::Pin,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -442,72 +439,28 @@ fn build_413_response(msg: &'static str) -> Response<SrvBody> {
 }
 
 // ============================================================================
-//  CONCURRENCY LIMIT LAYER & SERVICE
+//  CONCURRENCY LIMIT LAYER & SERVICE (Backed by `praeco-limits`)
 // ============================================================================
 
 /// A body wrapper that retains an [`tokio::sync::OwnedSemaphorePermit`] until the
 /// response body stream finishes or is dropped.
-#[pin_project]
-pub struct PermittedBody<B> {
-    #[pin]
-    inner: B,
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
-}
+///
+/// Re-exported from [`praeco_limits::concurrency::PermitBody`].
+pub use praeco_limits::concurrency::PermitBody as PermittedBody;
 
-impl<B> Body for PermittedBody<B>
-where
-    B: Body<Data = Bytes, Error = SrvError>,
-{
-    type Data = Bytes;
-    type Error = SrvError;
+struct ServerConcurrencyMetrics(&'static str);
 
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        let this = self.project();
-        let res = this.inner.poll_frame(cx);
-        match &res {
-            Poll::Ready(None) | Poll::Ready(Some(Err(_))) => {
-                this.permit.take();
-            }
-            _ => {}
-        }
-        res
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        self.inner.size_hint()
+impl praeco_limits::concurrency::ConcurrencyMetrics for ServerConcurrencyMetrics {
+    fn on_rejected(&self) {
+        crate::configuration::ServerMetrics::inc_concurrency_limited(self.0);
     }
 }
 
-/// Default maximum queue capacity when `load_shed = false` and no explicit queue limit is set.
-/// Setting `with_queue_limit(None)` allows unbounded waiting for backward compatibility unless
-/// overridden via `ConcurrencyLimitConfig::max_queue_size`.
-#[derive(Debug)]
-struct QueueSlotGuard {
-    queued: Arc<AtomicUsize>,
-}
-
-impl Drop for QueueSlotGuard {
-    fn drop(&mut self) {
-        self.queued.fetch_sub(1, Ordering::Release);
-    }
-}
-
-/// A Tower [`Layer`] that limits concurrent in-flight requests.
+/// A Tower [`Layer`] that limits concurrent in-flight requests, backed by
+/// [`praeco_limits::concurrency::ConcurrencyLimitLayer`].
 #[derive(Clone)]
 pub struct ConcurrencyLimitLayer {
-    semaphore: Arc<tokio::sync::Semaphore>,
-    server_name: &'static str,
-    load_shed: bool,
-    queue_timeout: Option<Duration>,
-    max_queue_size: Option<usize>,
-    queued_requests: Arc<AtomicUsize>,
+    inner: praeco_limits::concurrency::ConcurrencyLimitLayer,
 }
 
 impl ConcurrencyLimitLayer {
@@ -521,22 +474,18 @@ impl ConcurrencyLimitLayer {
         queue_timeout: Option<Duration>,
         server_name: &'static str,
     ) -> Self {
-        // Bound the waiting queue by default to prevent unbounded RAM growth under load.
-        let default_queue_cap = max_requests.saturating_mul(4).clamp(64, 4096);
-        Self {
-            semaphore: Arc::new(tokio::sync::Semaphore::new(max_requests)),
-            server_name,
-            load_shed,
-            queue_timeout,
-            max_queue_size: Some(default_queue_cap),
-            queued_requests: Arc::new(AtomicUsize::new(0)),
-        }
+        let inner = praeco_limits::concurrency::ConcurrencyLimitLayer::new(max_requests)
+            .with_label(server_name)
+            .with_load_shed(load_shed)
+            .with_queue_timeout(queue_timeout)
+            .with_metrics(Arc::new(ServerConcurrencyMetrics(server_name)));
+        Self { inner }
     }
 
     /// Sets an upper bound on the number of requests waiting in the queue when
     /// `load_shed` is `false`. Excess requests fail fast with `503 Service Unavailable`.
     pub fn with_queue_limit(mut self, max_queue_size: Option<usize>) -> Self {
-        self.max_queue_size = max_queue_size;
+        self.inner = self.inner.with_queue_limit(max_queue_size);
         self
     }
 }
@@ -546,13 +495,7 @@ impl<S> Layer<S> for ConcurrencyLimitLayer {
 
     fn layer(&self, inner: S) -> Self::Service {
         ConcurrencyLimitService {
-            inner,
-            semaphore: self.semaphore.clone(),
-            server_name: self.server_name,
-            load_shed: self.load_shed,
-            queue_timeout: self.queue_timeout,
-            max_queue_size: self.max_queue_size,
-            queued_requests: self.queued_requests.clone(),
+            inner: self.inner.layer(inner),
         }
     }
 }
@@ -560,32 +503,20 @@ impl<S> Layer<S> for ConcurrencyLimitLayer {
 /// Service that enforces concurrent request quotas.
 #[derive(Clone)]
 pub struct ConcurrencyLimitService<S> {
-    inner: S,
-    semaphore: Arc<tokio::sync::Semaphore>,
-    server_name: &'static str,
-    load_shed: bool,
-    queue_timeout: Option<Duration>,
-    max_queue_size: Option<usize>,
-    queued_requests: Arc<AtomicUsize>,
+    inner: praeco_limits::concurrency::ConcurrencyLimitService<S>,
 }
 
-#[pin_project(project = ConcurrencyLimitFutureProj)]
-pub enum ConcurrencyLimitFuture<F, S, ReqBody> {
-    Processing {
-        #[pin]
-        inner: F,
-        permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    },
-    Waiting {
-        #[pin]
-        acquire_task: Pin<Box<dyn Future<Output = Result<tokio::sync::OwnedSemaphorePermit, ()>> + Send>>,
-        req: Option<Request<ReqBody>>,
-        inner: S,
-        server_name: &'static str,
-    },
-    Immediate {
-        response: Option<Response<SrvBody>>,
-    },
+impl<S> ConcurrencyLimitService<S> {
+    /// Returns the number of currently available concurrency permits.
+    pub fn available_permits(&self) -> usize {
+        self.inner.available_permits()
+    }
+}
+
+#[pin_project]
+pub struct ConcurrencyLimitFuture<F, S, ReqBody> {
+    #[pin]
+    inner: praeco_limits::concurrency::ConcurrencyLimitFuture<F, S, ReqBody, SrvBody>,
 }
 
 impl<S, ReqBody> Service<Request<ReqBody>> for ConcurrencyLimitService<S>
@@ -604,91 +535,8 @@ where
     }
 
     fn call(&mut self, req: Request<ReqBody>) -> Self::Future {
-        if self.load_shed {
-            match self.semaphore.clone().try_acquire_owned() {
-                Ok(permit) => {
-                    let fut = self.inner.call(req);
-                    ConcurrencyLimitFuture::Processing {
-                        inner: fut,
-                        permit: Some(permit),
-                    }
-                }
-                Err(_) => {
-                    crate::configuration::ServerMetrics::inc_concurrency_limited(self.server_name);
-                    tracing::warn!("{}: Concurrency limit reached (load-shedding)", self.server_name);
-                    ConcurrencyLimitFuture::Immediate {
-                        response: Some(build_503_response()),
-                    }
-                }
-            }
-        } else {
-            // Fast path: if a permit is immediately available, avoid queuing overhead.
-            if let Ok(permit) = self.semaphore.clone().try_acquire_owned() {
-                let fut = self.inner.call(req);
-                return ConcurrencyLimitFuture::Processing {
-                    inner: fut,
-                    permit: Some(permit),
-                };
-            }
-
-            // Enforce optional bounded queue capacity before allocating a waiting future.
-            let queue_guard = if let Some(max_q) = self.max_queue_size {
-                let mut cur = self.queued_requests.load(Ordering::Acquire);
-                loop {
-                    if cur >= max_q {
-                        crate::configuration::ServerMetrics::inc_concurrency_limited(
-                            self.server_name,
-                        );
-                        tracing::warn!(
-                            "{}: Concurrency queue full (max_queue_size = {}), rejecting request",
-                            self.server_name,
-                            max_q
-                        );
-                        return ConcurrencyLimitFuture::Immediate {
-                            response: Some(build_503_response()),
-                        };
-                    }
-                    match self.queued_requests.compare_exchange_weak(
-                        cur,
-                        cur + 1,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => break,
-                        Err(actual) => cur = actual,
-                    }
-                }
-                Some(QueueSlotGuard {
-                    queued: self.queued_requests.clone(),
-                })
-            } else {
-                None
-            };
-
-            let sem = self.semaphore.clone();
-            let acquire_task: Pin<
-                Box<dyn Future<Output = Result<tokio::sync::OwnedSemaphorePermit, ()>> + Send>,
-            > = if let Some(timeout_dur) = self.queue_timeout {
-                Box::pin(async move {
-                    let _guard = queue_guard;
-                    match tokio::time::timeout(timeout_dur, sem.acquire_owned()).await {
-                        Ok(Ok(p)) => Ok(p),
-                        _ => Err(()),
-                    }
-                })
-            } else {
-                Box::pin(async move {
-                    let _guard = queue_guard;
-                    sem.acquire_owned().await.map_err(|_| ())
-                })
-            };
-
-            ConcurrencyLimitFuture::Waiting {
-                acquire_task,
-                req: Some(req),
-                inner: self.inner.clone(),
-                server_name: self.server_name,
-            }
+        ConcurrencyLimitFuture {
+            inner: self.inner.call(req),
         }
     }
 }
@@ -697,64 +545,15 @@ impl<F, S, ReqBody, E> Future for ConcurrencyLimitFuture<F, S, ReqBody>
 where
     F: Future<Output = Result<Response<SrvBody>, E>>,
     E: Into<SrvError>,
-    S: Service<Request<ReqBody>, Response = Response<SrvBody>, Future = F> + Clone,
+    S: Service<Request<ReqBody>, Response = Response<SrvBody>, Future = F, Error = E> + Clone,
 {
     type Output = Result<Response<SrvBody>, SrvError>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        loop {
-            let this = self.as_mut().project();
-            match this {
-                ConcurrencyLimitFutureProj::Immediate { response } => {
-                    return crate::poll_ready_response(response);
-                }
-                ConcurrencyLimitFutureProj::Waiting {
-                    acquire_task,
-                    req,
-                    inner,
-                    server_name,
-                } => match acquire_task.poll(cx) {
-                    Poll::Ready(Ok(permit)) => {
-                        let Some(request) = req.take() else {
-                            return Poll::Ready(Err(SrvError::from(
-                                "ConcurrencyLimitFuture polled after completion".to_string(),
-                            )));
-                        };
-                        let fut = inner.call(request);
-                        self.set(ConcurrencyLimitFuture::Processing {
-                            inner: fut,
-                            permit: Some(permit),
-                        });
-                        continue;
-                    }
-                    Poll::Ready(Err(())) => {
-                        crate::configuration::ServerMetrics::inc_concurrency_limited(server_name);
-                        return Poll::Ready(Ok(build_503_response()));
-                    }
-                    Poll::Pending => return Poll::Pending,
-                },
-                ConcurrencyLimitFutureProj::Processing { inner, permit } => {
-                    match inner.poll(cx) {
-                        Poll::Ready(Ok(resp)) => {
-                            let Some(p) = permit.take() else {
-                                return Poll::Ready(Err(SrvError::from(
-                                    "ConcurrencyLimitFuture permit missing in Processing".to_string(),
-                                )));
-                            };
-                            let (parts, body) = resp.into_parts();
-                            let permitted = PermittedBody {
-                                inner: body,
-                                permit: Some(p),
-                            };
-                            return Poll::Ready(Ok(Response::from_parts(parts, permitted.boxed())));
-                        }
-                        Poll::Ready(Err(e)) => {
-                            return Poll::Ready(Err(e.into()));
-                        }
-                        Poll::Pending => return Poll::Pending,
-                    }
-                }
-            }
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.project().inner.poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(resp)) => Poll::Ready(Ok(resp.map(|body| body.boxed()))),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e.into())),
         }
     }
 }
@@ -799,15 +598,9 @@ mod tests {
             }
         });
 
-        let mut svc = ConcurrencyLimitService {
-            inner: inner_svc,
-            semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
-            server_name: "test_concurrency",
-            load_shed: true,
-            queue_timeout: None,
-            max_queue_size: None,
-            queued_requests: Arc::new(AtomicUsize::new(0)),
-        };
+        let mut svc = ConcurrencyLimitLayer::new(1, "test_concurrency")
+            .with_queue_limit(None)
+            .layer(inner_svc);
 
         // First request acquires the single permit and waits on the channel
         let req1 = Request::builder().uri("/test1").body(Full::new(Bytes::new())).unwrap();
@@ -878,15 +671,9 @@ mod tests {
             }
         });
 
-        let mut svc = ConcurrencyLimitService {
-            inner: inner_svc,
-            semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
-            server_name: "test_streaming",
-            load_shed: true,
-            queue_timeout: None,
-            max_queue_size: None,
-            queued_requests: Arc::new(AtomicUsize::new(0)),
-        };
+        let mut svc = ConcurrencyLimitLayer::new(1, "test_streaming")
+            .with_queue_limit(None)
+            .layer(inner_svc);
 
         // Request 1 arrives and gets headers response, but body stream is still active
         let req1 = Request::builder().uri("/stream").body(Full::new(Bytes::new())).unwrap();
@@ -915,7 +702,7 @@ mod tests {
         // Now Request 3 can acquire the permit!
         let _req3 = Request::builder().uri("/other").body(Full::new(Bytes::new())).unwrap();
         // Since inner_svc can't take rx again, let's test that the semaphore itself has capacity
-        assert_eq!(svc.semaphore.available_permits(), 1);
+        assert_eq!(svc.available_permits(), 1);
     }
 
     #[tokio::test]
