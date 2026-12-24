@@ -56,10 +56,14 @@ use http_body::Frame;
 use http_body_util::{BodyExt, BodyStream, StreamBody};
 use hyper::{
     Request, Response,
-    header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, VARY},
+    header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH},
 };
 use pin_project::pin_project;
-use tokio::io::{AsyncRead, ReadBuf};
+use praeco_shield::{
+    LimitedReader, is_decompression_limit_error,
+};
+pub(crate) use praeco_shield::{accepts_coding, append_vary_accept_encoding};
+use tokio::io::AsyncRead;
 use tokio_util::io::{ReaderStream, StreamReader};
 use tower::{Layer, Service};
 
@@ -126,33 +130,6 @@ pub struct SrvCompressionFuture<F> {
     inner: F,
     server_name: &'static str,
     negotiated_encoding: NegotiatedEncoding,
-}
-
-/// Checks whether `accept_encoding` permits `target_coding` with a quality value `q > 0`.
-pub(crate) fn accepts_coding(accept_encoding: &str, target_coding: &str) -> bool {
-    for item in accept_encoding.split(',') {
-        let mut parts = item.trim().split(';');
-        let Some(coding) = parts.next().map(str::trim) else {
-            continue;
-        };
-        if !coding.eq_ignore_ascii_case(target_coding) {
-            continue;
-        }
-        let mut allowed = true;
-        for param in parts {
-            if let Some((k, v)) = param.trim().split_once('=')
-                && k.trim().eq_ignore_ascii_case("q")
-                && let Ok(q) = v.trim().parse::<f32>()
-                && q <= 0.0
-            {
-                allowed = false;
-            }
-        }
-        if allowed {
-            return true;
-        }
-    }
-    false
 }
 
 impl<F, E> Future for SrvCompressionFuture<F>
@@ -498,31 +475,8 @@ where
     }
 }
 
-/// Ensures `Vary` includes `Accept-Encoding` so caches do not serve compressed responses to plain clients.
-pub(crate) fn append_vary_accept_encoding(headers: &mut hyper::HeaderMap) {
-    let already_has_accept_encoding = headers.get_all(VARY).iter().any(|val| {
-        val.to_str()
-            .is_ok_and(|s| s.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("accept-encoding")))
-    });
-    if !already_has_accept_encoding {
-        headers.append(VARY, hyper::header::HeaderValue::from_static("Accept-Encoding"));
-    }
-}
-
-/// Typed marker error emitted when [`LimitedReader`] exceeds `max_decompressed_bytes`.
-#[derive(Debug)]
-struct DecompressionLimitExceededError;
-
-impl std::fmt::Display for DecompressionLimitExceededError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Decompressed payload exceeds maximum allowed size")
-    }
-}
-
-impl std::error::Error for DecompressionLimitExceededError {}
-
-/// Wraps a decompressor [`AsyncRead`] in [`LimitedReader`] and converts limit errors
-/// into [`SrvError::DecompressionLimitExceeded`] while recording [`ServerMetrics`].
+/// Wraps a decompressor [`AsyncRead`] in [`praeco_shield::LimitedReader`] and converts limit errors
+/// into [`SrvError::DecompressionLimitExceeded`] while recording [`ServerMetrics`](crate::configuration::ServerMetrics).
 fn wrap_decompressed_reader<R: AsyncRead + Send + Sync + 'static>(
     decoder: R,
     max_bytes: usize,
@@ -533,9 +487,7 @@ fn wrap_decompressed_reader<R: AsyncRead + Send + Sync + 'static>(
 
     StreamBody::new(stream)
         .map_err(move |e: io::Error| {
-            if e.get_ref()
-                .is_some_and(|inner| inner.is::<DecompressionLimitExceededError>())
-            {
+            if is_decompression_limit_error(&e) {
                 crate::configuration::ServerMetrics::inc_decompression_limit_exceeded(server_name);
                 SrvError::DecompressionLimitExceeded { max: max_bytes }
             } else {
@@ -543,68 +495,6 @@ fn wrap_decompressed_reader<R: AsyncRead + Send + Sync + 'static>(
             }
         })
         .boxed()
-}
-
-// ============================================================================
-//  LIMITED READER — Decompression Bomb Protection
-// ============================================================================
-
-/// A wrapper around an [`AsyncRead`] that enforces a maximum number of bytes.
-///
-/// If the inner reader produces more than `remaining` bytes in total,
-/// subsequent reads return an [`io::Error`], aborting the decompression.
-/// This prevents a malicious compressed payload from expanding into an
-/// arbitrarily large buffer in memory.
-#[pin_project]
-struct LimitedReader<R> {
-    /// The underlying async reader (decoder).
-    #[pin]
-    inner: R,
-    /// Number of bytes still allowed before the limit is hit.
-    remaining: usize,
-}
-
-impl<R> LimitedReader<R> {
-    /// Creates a new `LimitedReader` that will allow at most `max_bytes`
-    /// of decompressed output before returning an error.
-    fn new(inner: R, max_bytes: usize) -> Self {
-        Self {
-            inner,
-            remaining: max_bytes,
-        }
-    }
-}
-
-impl<R: AsyncRead> AsyncRead for LimitedReader<R> {
-    /// Polls the inner reader and tracks the cumulative bytes produced.
-    ///
-    /// Returns `Err` if the total exceeds the configured limit.
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.project();
-        let before = buf.filled().len();
-
-        match this.inner.poll_read(cx, buf) {
-            Poll::Ready(Ok(())) => {
-                let bytes_read = buf.filled().len() - before;
-                if bytes_read > *this.remaining {
-                    // Limit exceeded — zero out remaining and return an error.
-                    *this.remaining = 0;
-                    Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        DecompressionLimitExceededError,
-                    )))
-                } else {
-                    *this.remaining -= bytes_read;
-                    Poll::Ready(Ok(()))
-                }
-            }
-            other => other,
-        }
-    }
 }
 
 
@@ -617,7 +507,7 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
-    use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+    use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderValue, VARY};
     use tower::{ServiceExt, service_fn};
 
     const PAYLOAD: &[u8] = b"hello hello hello hello hello hello hello hello";

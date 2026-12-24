@@ -1,309 +1,49 @@
 //! # Path Sanitizer & Normalization Middleware (RFC 3986)
 //!
-//! This middleware protects against Path Traversal, WAF/Inspection Bypasses,
-//! Route Confusion, and RBAC Bypasses by enforcing strict path canonicalization.
-//!
-//! ## Security Invariants Enforced
-//!
-//! 1. **No Raw or Encoded Null Bytes**: Rejects `\0` and `%00` immediately with **400 Bad Request**.
-//! 2. **No Encoded Slashes (`%2f` / `%2F`)**: Rejects encoded slashes in URI paths to prevent
-//!    semantic desync between proxy routing and downstream frameworks.
-//! 3. **No Backslashes (`\` / `%5c`)**: Rejects backslashes to prevent Windows/UNC path confusion.
-//! 4. **Strict Traversal Rejection**: Rejects any path segment that resolves to `..` (including
-//!    percent-encoded variations like `%2e%2e`, `.%2e`, `%2e.`) with **400 Bad Request**.
-//! 5. **Slash Normalization**: Collapses multiple consecutive slashes (e.g. `//`, `///`) into a single `/`.
-//! 6. **Current-Directory Normalization**: Strips `/./` and trailing `/.` segments.
-//! 7. **Unreserved Percent-Decoding**: Canonicalizes unreserved ASCII characters (`ALPHA`, `DIGIT`,
-//!    `-`, `.`, `_`, `~`) per RFC 3986 §2.3 while preserving percent-encoding for reserved/special characters.
-//! 8. **Uniform Upstream Dispatch**: Writes the canonical path back into the request URI so that
-//!    Tracing, Inspection, Routing, RBAC, and Upstreams all observe the exact same path.
+//! Backed by [`praeco_shield::path`] with [`ServerMetrics`](crate::configuration::ServerMetrics)
+//! integration via [`praeco_shield::ShieldObserver`].
 
 use std::{
     future::Future,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
-use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
-use hyper::{Request, Response, StatusCode, Uri};
+use http_body_util::BodyExt;
+use hyper::{Request, Response};
 use pin_project::pin_project;
 use tower::{Layer, Service};
 
-use crate::{ServiceRespBody, SrvError};
+use crate::ServiceRespBody;
 
-/// Specific errors that can occur during path sanitization and canonicalization.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum PathSanitizeError {
-    /// Path contains a raw or percent-encoded null byte.
-    #[error("Path contains illegal null byte")]
-    IllegalNullByte,
+pub use praeco_shield::{
+    PathSanitizeError, sanitize_and_normalize_path, sanitize_and_normalize_path_cow,
+    sanitize_and_normalize_uri,
+};
 
-    /// Path contains an encoded forward slash (%2f or %2F).
-    #[error("Path contains illegal encoded slash (%2f)")]
-    IllegalEncodedSlash,
+struct ServerPathObserver(&'static str);
 
-    /// Path contains a raw or encoded backslash.
-    #[error("Path contains illegal backslash")]
-    IllegalBackslash,
-
-    /// Path contains a directory traversal attempt (`..` segment).
-    #[error("Path traversal attempt detected (..)")]
-    PathTraversal,
-
-    /// Path contains invalid percent-encoding (e.g., malformed `%` sequence).
-    #[error("Path contains invalid percent-encoding")]
-    InvalidEncoding,
-
-    /// Path contains suspicious nested or double percent-encoding.
-    #[error("Path contains suspicious double-encoding")]
-    DoubleEncoding,
-
-    /// Path does not start with `/`.
-    #[error("Path must start with '/'")]
-    InvalidPath,
-
-    /// Path contains a semicolon matrix parameter (`;` or `%3b`).
-    #[error("Path contains illegal semicolon matrix parameter (;)")]
-    IllegalSemicolon,
-
-    /// Internal error constructing the canonical URI.
-    #[error("Internal URI formatting error: {0}")]
-    UriFormatError(String),
-}
-
-/// Searches `haystack` for an ASCII slice matching `needle_lower` case-insensitively
-/// without allocating a lowercased `String`.
-#[inline]
-fn contains_ascii_ignore_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
-        return false;
+impl praeco_shield::ShieldObserver for ServerPathObserver {
+    fn on_blocked_path(&self, _err: &PathSanitizeError) {
+        crate::configuration::ServerMetrics::inc_blocked_path_sanitizer(self.0);
     }
-    haystack
-        .windows(needle_lower.len())
-        .any(|w| w.eq_ignore_ascii_case(needle_lower))
-}
-
-/// Sanitizes and canonicalizes a raw URI path according to RFC 3986 and strict gateway rules,
-/// returning `Cow::Borrowed` without any heap allocation on clean normalized paths.
-///
-/// # Errors
-///
-/// Returns a [`PathSanitizeError`] if traversal, illegal characters, or invalid encodings are detected.
-pub fn sanitize_and_normalize_path_cow(
-    raw_path: &str,
-) -> Result<std::borrow::Cow<'_, str>, PathSanitizeError> {
-    if raw_path.is_empty() {
-        return Ok(std::borrow::Cow::Borrowed("/"));
-    }
-
-    if !raw_path.starts_with('/') {
-        return Err(PathSanitizeError::InvalidPath);
-    }
-
-    let bytes = raw_path.as_bytes();
-    // 1. Single-pass scan for illegal characters, percent encodings, dot segments, or empty slashes
-    let mut has_percent = false;
-    let mut needs_normalization = false;
-    let mut prev_slash = false;
-    for &b in bytes {
-        match b {
-            b'\0' => return Err(PathSanitizeError::IllegalNullByte),
-            b'\\' => return Err(PathSanitizeError::IllegalBackslash),
-            b';' => return Err(PathSanitizeError::IllegalSemicolon),
-            b'%' => {
-                has_percent = true;
-                needs_normalization = true;
-            }
-            b'.' => {
-                needs_normalization = true;
-            }
-            b'/' if prev_slash => {
-                needs_normalization = true;
-            }
-            _ => {}
-        }
-        prev_slash = b == b'/';
-    }
-
-    if !needs_normalization {
-        return Ok(std::borrow::Cow::Borrowed(raw_path));
-    }
-
-    // 2. Zero-allocation case-insensitive checks for forbidden encodings when '%' is present
-    if has_percent {
-        if contains_ascii_ignore_case(bytes, b"%00") {
-            return Err(PathSanitizeError::IllegalNullByte);
-        }
-        if contains_ascii_ignore_case(bytes, b"%2f") {
-            return Err(PathSanitizeError::IllegalEncodedSlash);
-        }
-        if contains_ascii_ignore_case(bytes, b"%5c") {
-            return Err(PathSanitizeError::IllegalBackslash);
-        }
-        if contains_ascii_ignore_case(bytes, b"%3b") {
-            return Err(PathSanitizeError::IllegalSemicolon);
-        }
-        if contains_ascii_ignore_case(bytes, b"%252e")
-            || contains_ascii_ignore_case(bytes, b"%252f")
-            || contains_ascii_ignore_case(bytes, b"%2500")
-            || contains_ascii_ignore_case(bytes, b"%255c")
-        {
-            return Err(PathSanitizeError::DoubleEncoding);
-        }
-
-        // 3. Verify that all '%' signs are valid two-digit hex sequences
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'%' {
-                if i + 2 >= bytes.len()
-                    || !bytes[i + 1].is_ascii_hexdigit()
-                    || !bytes[i + 2].is_ascii_hexdigit()
-                {
-                    return Err(PathSanitizeError::InvalidEncoding);
-                }
-                i += 3;
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    // 4. Determine trailing slash intent
-    let has_trailing_slash =
-        raw_path.len() > 1 && (raw_path.ends_with('/') || raw_path.ends_with("/."));
-
-    // 5. Split by '/' and normalize each segment
-    let mut normalized_segments: Vec<String> = Vec::new();
-
-    for raw_segment in raw_path.split('/') {
-        if raw_segment.is_empty() {
-            continue;
-        }
-
-        let normalized_seg = normalize_segment(raw_segment)?;
-
-        if normalized_seg.is_empty() || normalized_seg == "." {
-            continue;
-        }
-
-        if normalized_seg == ".." {
-            return Err(PathSanitizeError::PathTraversal);
-        }
-
-        normalized_segments.push(normalized_seg);
-    }
-
-    if normalized_segments.is_empty() {
-        return Ok(std::borrow::Cow::Borrowed("/"));
-    }
-
-    let mut result = String::with_capacity(raw_path.len());
-    for seg in &normalized_segments {
-        result.push('/');
-        result.push_str(seg);
-    }
-    if has_trailing_slash {
-        result.push('/');
-    }
-
-    Ok(std::borrow::Cow::Owned(result))
-}
-
-pub fn sanitize_and_normalize_path(raw_path: &str) -> Result<String, PathSanitizeError> {
-    sanitize_and_normalize_path_cow(raw_path).map(|c| c.into_owned())
-}
-
-/// Normalizes a single path segment by decoding unreserved ASCII characters
-/// per RFC 3986 §2.3 and normalizing uppercase hex escapes for remaining percent-encodings.
-///
-/// Operates on UTF-8 bytes to preserve multi-byte characters without Latin-1 mojibake
-/// and checks bounds safely when called directly on truncated `%`-escapes.
-fn normalize_segment(seg: &str) -> Result<String, PathSanitizeError> {
-    let bytes = seg.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(seg.len());
-    let mut i = 0;
-
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let (Some(&h1), Some(&h2)) = (bytes.get(i + 1), bytes.get(i + 2)) else {
-                return Err(PathSanitizeError::InvalidEncoding);
-            };
-            let hex_val = (hex_digit_to_val(h1)? << 4) | hex_digit_to_val(h2)?;
-
-            // Decode unreserved characters: ALPHA / DIGIT / "-" / "." / "_" / "~"
-            if is_unreserved(hex_val) {
-                out.push(hex_val);
-            } else {
-                // Keep reserved or non-ASCII characters percent-encoded with uppercase hex
-                out.push(b'%');
-                out.push(h1.to_ascii_uppercase());
-                out.push(h2.to_ascii_uppercase());
-            }
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-
-    String::from_utf8(out).map_err(|_| PathSanitizeError::InvalidEncoding)
-}
-
-#[inline]
-fn hex_digit_to_val(b: u8) -> Result<u8, PathSanitizeError> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(PathSanitizeError::InvalidEncoding),
-    }
-}
-
-#[inline]
-fn is_unreserved(b: u8) -> bool {
-    matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~')
-}
-
-/// Sanitizes the path component of a [`hyper::Uri`], preserving query parameters.
-///
-/// # Errors
-///
-/// Returns [`PathSanitizeError`] if the path is invalid or cannot be reformatted into a valid URI.
-pub fn sanitize_and_normalize_uri(uri: &Uri) -> Result<Uri, PathSanitizeError> {
-    let raw_path = uri.path();
-    let canonical_path = sanitize_and_normalize_path_cow(raw_path)?;
-
-    if matches!(canonical_path, std::borrow::Cow::Borrowed(_)) && !raw_path.is_empty() {
-        return Ok(uri.clone());
-    }
-
-    let query = uri.query();
-    let new_pq_str = match query {
-        Some(q) => format!("{}?{}", canonical_path, q),
-        None => canonical_path.into_owned(),
-    };
-
-    let pq = new_pq_str
-        .parse::<hyper::http::uri::PathAndQuery>()
-        .map_err(|e| PathSanitizeError::UriFormatError(e.to_string()))?;
-
-    let mut parts = uri.clone().into_parts();
-    parts.path_and_query = Some(pq);
-
-    Uri::from_parts(parts).map_err(|e| PathSanitizeError::UriFormatError(e.to_string()))
 }
 
 /// A Tower [`Layer`] that validates and canonicalizes request paths.
 #[derive(Clone)]
 pub struct PathSanitizerLayer {
-    server_name: &'static str,
+    inner: praeco_shield::PathSanitizerLayer,
 }
 
 impl PathSanitizerLayer {
     /// Creates a new `PathSanitizerLayer` with the associated server label.
     pub fn new(server_name: &'static str) -> Self {
-        Self { server_name }
+        Self {
+            inner: praeco_shield::PathSanitizerLayer::new()
+                .with_label(server_name)
+                .with_observer(Arc::new(ServerPathObserver(server_name))),
+        }
     }
 }
 
@@ -312,8 +52,7 @@ impl<S> Layer<S> for PathSanitizerLayer {
 
     fn layer(&self, inner: S) -> Self::Service {
         PathSanitizerService {
-            inner,
-            server_name: self.server_name,
+            inner: self.inner.layer(inner),
         }
     }
 }
@@ -321,19 +60,13 @@ impl<S> Layer<S> for PathSanitizerLayer {
 /// Service that enforces path sanitization and canonicalization.
 #[derive(Clone)]
 pub struct PathSanitizerService<S> {
-    inner: S,
-    server_name: &'static str,
+    inner: praeco_shield::PathSanitizerService<S>,
 }
 
-#[pin_project(project = PathSanitizerFutureProj)]
-pub enum PathSanitizerFuture<F> {
-    Allowed {
-        #[pin]
-        inner: F,
-    },
-    Blocked {
-        response: Option<Response<ServiceRespBody>>,
-    },
+#[pin_project]
+pub struct PathSanitizerFuture<F> {
+    #[pin]
+    inner: praeco_shield::PathSanitizerFuture<F, ServiceRespBody>,
 }
 
 impl<F, E> Future for PathSanitizerFuture<F>
@@ -343,9 +76,10 @@ where
     type Output = Result<Response<ServiceRespBody>, E>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.project() {
-            PathSanitizerFutureProj::Allowed { inner } => inner.poll(cx),
-            PathSanitizerFutureProj::Blocked { response } => crate::poll_ready_response(response),
+        match self.project().inner.poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(resp)) => Poll::Ready(Ok(resp.map(|body| body.boxed()))),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
         }
     }
 }
@@ -365,47 +99,20 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, mut req: Request<ReqBody>) -> Self::Future {
-        match sanitize_and_normalize_uri(req.uri()) {
-            Ok(clean_uri) => {
-                *req.uri_mut() = clean_uri;
-                let fut = self.inner.call(req);
-                PathSanitizerFuture::Allowed { inner: fut }
-            }
-            Err(e) => {
-                crate::configuration::ServerMetrics::inc_blocked_path_sanitizer(self.server_name);
-                tracing::warn!(
-                    target: "security",
-                    "{}: Blocked request with 400 Bad Request due to path sanitization: {} (path: '{}')",
-                    self.server_name, e, req.uri().path()
-                );
-                let resp = self.build_bad_request_response(&e.to_string());
-                PathSanitizerFuture::Blocked {
-                    response: Some(resp),
-                }
-            }
+    fn call(&mut self, req: Request<ReqBody>) -> Self::Future {
+        PathSanitizerFuture {
+            inner: self.inner.call(req),
         }
-    }
-}
-
-impl<S> PathSanitizerService<S> {
-    fn build_bad_request_response(&self, msg: &str) -> Response<ServiceRespBody> {
-        let body_text = format!("Bad Request: {}\n", msg);
-        let body: ServiceRespBody = Full::new(Bytes::from(body_text))
-            .map_err(SrvError::from)
-            .boxed();
-
-        crate::build_infallible_response(
-            StatusCode::BAD_REQUEST,
-            Some(hyper::header::HeaderValue::from_static("text/plain; charset=utf-8")),
-            body,
-        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SrvError;
+    use bytes::Bytes;
+    use http_body_util::Full;
+    use hyper::{StatusCode, Uri};
 
     #[test]
     fn test_valid_paths_preserved() {
@@ -653,17 +360,17 @@ mod tests {
     #[test]
     fn test_normalize_segment_preserves_utf8_and_bounds_truncated_percent() {
         assert_eq!(
-            normalize_segment("café-%7e"),
-            Ok("café-~".to_string()),
+            sanitize_and_normalize_path("/café-%7e"),
+            Ok("/café-~".to_string()),
             "multi-byte UTF-8 characters must be preserved without Latin-1 mojibake"
         );
         assert_eq!(
-            normalize_segment("%"),
+            sanitize_and_normalize_path("/%"),
             Err(PathSanitizeError::InvalidEncoding),
             "truncated '%' escape must return InvalidEncoding instead of panicking"
         );
         assert_eq!(
-            normalize_segment("abc%2"),
+            sanitize_and_normalize_path("/abc%2"),
             Err(PathSanitizeError::InvalidEncoding)
         );
     }

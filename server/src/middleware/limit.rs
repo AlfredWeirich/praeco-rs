@@ -22,9 +22,8 @@ use std::{
 
 // === External Crates ===
 use bytes::Bytes;
-use http_body::Body;
 use http_body_util::{BodyExt, Full};
-use hyper::{header::CONTENT_LENGTH, Request, Response, StatusCode};
+use hyper::{Request, Response, StatusCode};
 use pin_project::pin_project;
 use tower::{Layer, Service};
 
@@ -32,57 +31,28 @@ use tower::{Layer, Service};
 use crate::{SrvBody, SrvError};
 
 // ============================================================================
-//  MAX PAYLOAD LAYER & SERVICE
+//  MAX PAYLOAD LAYER & SERVICE (Backed by `praeco-shield`)
 // ============================================================================
 
+pub use praeco_shield::{GrpcStreamPolicy, LimitedBody};
+
 /// Returns `true` if `err` or any error in its `.source()` chain is a payload-size
-/// limit violation (`SrvError::PayloadTooLarge` or `http_body_util::LengthLimitError`).
+/// limit violation (`SrvError::PayloadTooLarge`, `praeco_shield::PayloadLimitError`,
+/// or `http_body_util::LengthLimitError`).
 pub(crate) fn is_payload_too_large_error(err: &(dyn std::error::Error + 'static)) -> bool {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(e) = current {
         if let Some(SrvError::PayloadTooLarge { .. }) = e.downcast_ref::<SrvError>() {
             return true;
         }
-        if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
-            return true;
-        }
         current = e.source();
     }
-    false
+    praeco_shield::is_payload_limit_error(err)
 }
 
 /// Default multiplier applied to `max_bytes` for cumulative `application/grpc`
 /// stream body limits when no explicit stream cap is configured.
-const DEFAULT_GRPC_STREAM_MULTIPLIER: usize = 64;
-
-/// Controls when `MaxPayloadLayer` allows `Content-Type: application/grpc` requests
-/// to use per-message gRPC framing and the cumulative `max_stream_bytes` cap instead
-/// of the strict single-body `max_bytes` cap (`S2-04`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum GrpcStreamPolicy {
-    /// Never allow gRPC framing / `max_stream_bytes` expansion; every request is
-    /// strictly bounded by `max_bytes` regardless of its `Content-Type` header.
-    Disabled,
-    /// Allow gRPC framing only when the sanitized request URI path matches one of
-    /// the configured `grpc_passthrough` route prefixes.
-    AllowPrefixes(Arc<[String]>),
-    /// Allow gRPC framing for any request advertising `Content-Type: application/grpc*`
-    /// (default for [`MaxPayloadLayer::new`] and embedded custom gRPC bases).
-    #[default]
-    AllowAnyGrpcContentType,
-}
-
-/// Checks if a normalized request path matches a configured route prefix on a segment boundary.
-fn matches_route_prefix(normalized_path: &str, prefix: &str) -> bool {
-    let normalized_prefix = prefix.trim_end_matches('/');
-    if normalized_prefix.is_empty() {
-        return prefix == "/";
-    }
-    normalized_path == normalized_prefix
-        || normalized_path
-            .strip_prefix(normalized_prefix)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
+const DEFAULT_GRPC_STREAM_MULTIPLIER: usize = praeco_shield::payload::DEFAULT_GRPC_STREAM_MULTIPLIER;
 
 /// A Tower [`Layer`] that wraps a service with payload size enforcement.
 #[derive(Clone)]
@@ -150,27 +120,6 @@ pub struct MaxPayloadService<S> {
     max_stream_bytes: Option<usize>,
     grpc_stream_policy: GrpcStreamPolicy,
     server_name: &'static str,
-}
-
-impl<S> MaxPayloadService<S> {
-    fn allows_grpc_streaming(&self, raw_uri_path: &str) -> bool {
-        match &self.grpc_stream_policy {
-            GrpcStreamPolicy::Disabled => false,
-            GrpcStreamPolicy::AllowAnyGrpcContentType => true,
-            GrpcStreamPolicy::AllowPrefixes(prefixes) => {
-                // Fail-closed: if the URI path contains traversal or illegal escapes,
-                // never grant the expanded gRPC stream budget.
-                let Ok(normalized) =
-                    crate::middleware::path_sanitizer::sanitize_and_normalize_path_cow(raw_uri_path)
-                else {
-                    return false;
-                };
-                prefixes
-                    .iter()
-                    .any(|prefix| matches_route_prefix(&normalized, prefix))
-            }
-        }
-    }
 }
 
 #[pin_project(project = MaxPayloadFutureProj)]
@@ -244,187 +193,37 @@ where
         let server_name = self.server_name;
 
         // Stage 1: Content-Length header fast path (fail-closed on overflowing or malformed values)
-        for content_length_val in req.headers().get_all(CONTENT_LENGTH) {
-            let invalid_or_exceeds = match content_length_val.to_str() {
-                Ok(s) => match s.trim().parse::<usize>() {
-                    Ok(len) => len > max_bytes,
-                    Err(_) => true,
-                },
-                Err(_) => true,
+        if praeco_shield::check_content_length_headers(req.headers(), max_bytes).is_err() {
+            crate::configuration::ServerMetrics::inc_payload_too_large(server_name);
+            let msg = "Payload too large (Header check)";
+            tracing::warn!("{}: {}", server_name, msg);
+            return MaxPayloadFuture::HeaderRejected {
+                response: Some(build_413_response(msg)),
             };
-            if invalid_or_exceeds {
-                crate::configuration::ServerMetrics::inc_payload_too_large(server_name);
-                let msg = "Payload too large (Header check)";
-                tracing::warn!("{}: {}", server_name, msg);
-                return MaxPayloadFuture::HeaderRejected {
-                    response: Some(build_413_response(msg)),
-                };
-            }
         }
 
-        // Stage 2: Streaming byte counter (zero-alloc check excluding base64 grpc-web-text)
-        let has_grpc_content_type = req
-            .headers()
-            .get(hyper::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| {
-                let b = s.trim().as_bytes();
-                b.len() >= 16
-                    && b[..16].eq_ignore_ascii_case(b"application/grpc")
-                    && !(b.len() >= 25
-                        && b[..25].eq_ignore_ascii_case(b"application/grpc-web-text"))
-            });
-        let is_grpc = has_grpc_content_type && self.allows_grpc_streaming(req.uri().path());
-
-        let grpc_state = if is_grpc {
-            Some(GrpcFramingState::Header {
-                buf: [0u8; 5],
-                pos: 0,
-            })
-        } else {
-            None
-        };
+        // Stage 2: Streaming byte counter (delegated to `praeco_shield::LimitedBody`)
+        let is_grpc = praeco_shield::payload::is_binary_grpc_framing_content_type(req.headers())
+            && self.grpc_stream_policy.allows_path(req.uri().path());
 
         let (parts, body) = req.into_parts();
-        let limited_body = LimitedBody {
-            inner: body,
-            max_bytes,
-            max_stream_bytes: self.max_stream_bytes,
-            current_bytes: 0,
-            grpc_state,
-        };
+        let limited_body = LimitedBody::new(body, max_bytes, self.max_stream_bytes, is_grpc)
+            .map_err(|err| match err {
+                praeco_shield::PayloadBodyError::Limit(
+                    praeco_shield::PayloadLimitError::PayloadTooLarge { current, max },
+                ) => SrvError::PayloadTooLarge { current, max },
+                praeco_shield::PayloadBodyError::Limit(other) => SrvError::Other(other.to_string()),
+                praeco_shield::PayloadBodyError::Inner(e) => e,
+            })
+            .boxed();
 
-        let req = Request::from_parts(parts, limited_body.boxed());
+        let req = Request::from_parts(parts, limited_body);
         let fut = self.inner.call(req);
 
         MaxPayloadFuture::Streaming {
             inner: fut,
             server_name,
             max_bytes,
-        }
-    }
-}
-
-/// Internal state machine for tracking gRPC message framing.
-///
-/// In gRPC (HTTP/2 or HTTP/3), every message starts with a 5-byte prefix:
-/// - 1 byte: compression flag (`0x00` = uncompressed, `0x01` = compressed)
-/// - 4 bytes: message length in big-endian (`u32`)
-///
-/// By parsing this framing, the max-payload limiter enforces `max_bytes`
-/// on each individual message in a gRPC stream (preventing giant-payload attacks)
-/// while allowing long-lived streaming RPCs (like chat or pub/sub) to run indefinitely.
-#[derive(Debug, Clone)]
-enum GrpcFramingState {
-    Header { buf: [u8; 5], pos: usize },
-    Payload { remaining: usize },
-}
-
-/// A body wrapper that counts the bytes passing through and aborts with an
-/// error when the configured limit is exceeded.
-#[pin_project]
-pub struct LimitedBody<B> {
-    #[pin]
-    inner: B,
-    max_bytes: usize,
-    max_stream_bytes: Option<usize>,
-    current_bytes: usize,
-    grpc_state: Option<GrpcFramingState>,
-}
-
-impl<B> Body for LimitedBody<B>
-where
-    B: Body<Data = Bytes, Error = SrvError>,
-{
-    type Data = Bytes;
-    type Error = SrvError;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        let this = self.project();
-
-        match this.inner.poll_frame(cx) {
-            Poll::Ready(Some(Ok(frame))) => {
-                if let Some(data) = frame.data_ref() {
-                    if let Some(state) = this.grpc_state {
-                        *this.current_bytes = this.current_bytes.saturating_add(data.len());
-                        if let Some(max_stream) = *this.max_stream_bytes
-                            && *this.current_bytes > max_stream
-                        {
-                            return Poll::Ready(Some(Err(SrvError::PayloadTooLarge {
-                                current: *this.current_bytes,
-                                max: max_stream,
-                            })));
-                        }
-
-                        let mut offset = 0;
-                        while offset < data.len() {
-                            match state {
-                                GrpcFramingState::Header { buf, pos } => {
-                                    let needed = 5 - *pos;
-                                    let available = data.len() - offset;
-                                    let to_copy = needed.min(available);
-                                    buf[*pos..*pos + to_copy]
-                                        .copy_from_slice(&data[offset..offset + to_copy]);
-                                    *pos += to_copy;
-                                    offset += to_copy;
-
-                                    if *pos == 5 {
-                                        if buf[0] > 1 {
-                                            return Poll::Ready(Some(Err(
-                                                SrvError::PayloadTooLarge {
-                                                    current: *this.current_bytes,
-                                                    max: *this.max_bytes,
-                                                },
-                                            )));
-                                        }
-                                        let msg_len = u32::from_be_bytes([
-                                            buf[1], buf[2], buf[3], buf[4],
-                                        ]) as usize;
-                                        if msg_len > *this.max_bytes {
-                                            return Poll::Ready(Some(Err(
-                                                SrvError::PayloadTooLarge {
-                                                    current: msg_len,
-                                                    max: *this.max_bytes,
-                                                },
-                                            )));
-                                        }
-                                        *state = GrpcFramingState::Payload {
-                                            remaining: msg_len,
-                                        };
-                                    }
-                                }
-                                GrpcFramingState::Payload { remaining } => {
-                                    let available = data.len() - offset;
-                                    let consumed = available.min(*remaining);
-                                    *remaining -= consumed;
-                                    offset += consumed;
-
-                                    if *remaining == 0 {
-                                        *state = GrpcFramingState::Header {
-                                            buf: [0u8; 5],
-                                            pos: 0,
-                                        };
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        *this.current_bytes = this.current_bytes.saturating_add(data.len());
-
-                        if *this.current_bytes > *this.max_bytes {
-                            return Poll::Ready(Some(Err(SrvError::PayloadTooLarge {
-                                current: *this.current_bytes,
-                                max: *this.max_bytes,
-                            })));
-                        }
-                    }
-                }
-                Poll::Ready(Some(Ok(frame)))
-            }
-            res => res,
         }
     }
 }
@@ -579,6 +378,8 @@ pub fn build_503_response() -> Response<SrvBody> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body::Body;
+    use hyper::header::CONTENT_LENGTH;
     use tower::{service_fn, ServiceExt};
     use tokio::sync::oneshot;
 

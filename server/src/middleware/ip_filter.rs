@@ -1,384 +1,35 @@
 //! # IP Allowlist / Blocklist (CIDR) Middleware
 //!
-//! This module provides [`IpFilterLayer`] and [`IpFilterService`], a Tower middleware
-//! that enforces network-level access control using IPv4 and IPv6 CIDR ranges
-//! (`allow_cidrs` and `deny_cidrs`) before expensive authentication (JWT, mTLS)
-//! or upstream routing takes place.
-//!
-//! ## Evaluation Order & Security Invariants
-//!
-//! 1. **Deny Precedence (`deny_cidrs` first)**:
-//!    If the client IP matches **any** CIDR block in `deny_cidrs`, the request is
-//!    immediately rejected with `403 Forbidden`. This allows carving out blocked
-//!    sub-ranges inside a broader allowed network (e.g., allowing `10.0.0.0/8`
-//!    while denying `10.99.0.0/16`).
-//! 2. **Allowlist Enforcement (`allow_cidrs` second)**:
-//!    If `allow_cidrs` is non-empty, the client IP **must** match at least one
-//!    entry in `allow_cidrs`. Otherwise, the request is rejected with `403 Forbidden`.
-//!    If `allow_cidrs` is empty, all IPs not matching `deny_cidrs` are permitted.
-//! 3. **Dual-Stack Canonicalization**:
-//!    IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are automatically unwrapped to
-//!    their canonical IPv4 representation (`a.b.c.d`) prior to matching so that a
-//!    dual-stack socket can never bypass an IPv4 `deny_cidrs` rule.
-//! 4. **Fail-Closed on Missing IP**:
-//!    When `allow_cidrs` is non-empty and the peer IP is missing or unspecified
-//!    (`0.0.0.0` / `::`), the request is rejected with `403 Forbidden`.
-//! 5. **Relay Server & PROXY Protocol v2 Compatibility**:
-//!    Reads the verified peer [`SocketAddr`](std::net::SocketAddr) from request
-//!    extensions (populated by `ConnectionHandler` from direct TCP/QUIC sockets or
-//!    via the Relay Server's `PROXY v2` tunnel header). Optionally falls back to
-//!    `X-Forwarded-For` / `X-Real-IP` only when `trust_forwarded_headers = true`
-//!    and the socket address is unspecified.
-//! 6. **Zero-Allocation Hot Path**:
-//!    CIDR matching uses pre-compiled bitwise masks (`u32` for IPv4, `u128` for IPv6)
-//!    and a `#[pin_project]` enum future ([`IpFilterFuture`]) to avoid heap boxing
-//!    (`Box::pin`) on every request.
+//! Backed by [`praeco_shield::cidr`] with [`ServerMetrics`](crate::configuration::ServerMetrics)
+//! integration via [`praeco_shield::ShieldObserver`].
 
 use std::{
-    fmt,
     future::Future,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::IpAddr,
     pin::Pin,
-    str::FromStr,
     sync::Arc,
     task::{Context, Poll},
 };
 
-use anyhow::{ Error, anyhow };
-use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
-use hyper::{Request, Response, StatusCode};
+use anyhow::{Error, anyhow};
+use http_body_util::BodyExt;
+use hyper::{Request, Response};
 use pin_project::pin_project;
 use tower::{Layer, Service};
 
-use crate::{ServiceRespBody, SrvError};
+use crate::ServiceRespBody;
 
-// ============================================================================
-//  CIDR Representation & Bitwise Matching
-// ============================================================================
+pub use praeco_shield::{
+    IpCidr, IpFilterRejection, extract_client_ip, extract_client_ip_with_hops, unwrap_ipv4_mapped,
+};
+pub(crate) use praeco_shield::extract_forwarded_ip_from_headers;
 
-/// A pre-compiled IPv4 or IPv6 CIDR network range for `O(1)` bitwise matching.
-///
-/// Supports both explicit prefix notation (e.g. `"10.0.0.0/8"`, `"2001:db8::/32"`)
-/// and single-host notation without a slash (e.g. `"127.0.0.1"` → `/32`,
-/// `"::1"` → `/128`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IpCidr {
-    /// IPv4 network prefix and bitmask.
-    V4 {
-        /// Pre-masked network address (`addr & mask`).
-        network: u32,
-        /// Bitmask with the leading `prefix_len` bits set to `1`.
-        mask: u32,
-        /// Prefix length in bits (`0..=32`).
-        prefix_len: u8,
-    },
-    /// IPv6 network prefix and bitmask.
-    V6 {
-        /// Pre-masked network address (`addr & mask`).
-        network: u128,
-        /// Bitmask with the leading `prefix_len` bits set to `1`.
-        mask: u128,
-        /// Prefix length in bits (`0..=128`).
-        prefix_len: u8,
-    },
-}
+struct ServerIpFilterObserver(&'static str);
 
-impl IpCidr {
-    /// Parses a CIDR string or single IP address into an [`IpCidr`].
-    ///
-    /// # Examples
-    ///
-    /// - `"10.0.0.0/8"` → IPv4 `/8` network
-    /// - `"192.168.1.50"` → IPv4 `/32` single host
-    /// - `"2001:db8::/32"` → IPv6 `/32` network
-    /// - `"::1"` → IPv6 `/128` single host
-    ///
-    /// # Errors
-    ///
-    /// Returns a descriptive error string if the IP address is malformed, contains
-    /// multiple `'/'` delimiters, or specifies an out-of-range prefix length
-    /// (`> 32` for IPv4, `> 128` for IPv6).
-    pub fn parse(input: &str) -> Result<Self, String> {
-        let trimmed = input.trim();
-        if trimmed.is_empty() {
-            return Err("CIDR string cannot be empty".to_string());
-        }
-
-        let (ip_part, prefix_part) = match trimmed.split_once('/') {
-            Some((ip_s, pfx_s)) => {
-                if pfx_s.contains('/') {
-                    return Err(format!("Invalid CIDR '{}': multiple '/' delimiters", trimmed));
-                }
-                (ip_s.trim(), Some(pfx_s.trim()))
-            }
-            None => (trimmed, None),
-        };
-
-        let raw_ip = ip_part
-            .parse::<IpAddr>()
-            .map_err(|e| format!("Invalid IP address in CIDR '{}': {}", trimmed, e))?;
-
-        // Canonicalize IPv4-mapped IPv6 addresses (e.g. "::ffff:10.0.0.1") when no IPv6-only
-        // prefix (> 32) is specified, so rules written in mapped form still match IPv4 clients.
-        let ip = match raw_ip {
-            IpAddr::V4(v4) => IpAddr::V4(v4),
-            IpAddr::V6(v6) => {
-                if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-                    match prefix_part {
-                        None => IpAddr::V4(mapped_v4),
-                        Some(pfx_str) => {
-                            let pfx = pfx_str.parse::<u8>().map_err(|_| {
-                                format!("Invalid prefix length '{}' in CIDR '{}'", pfx_str, trimmed)
-                            })?;
-                            if pfx <= 32 {
-                                IpAddr::V4(mapped_v4)
-                            } else if (96..=128).contains(&pfx) {
-                                // Convert /96..=/128 on ::ffff:a.b.c.d to the equivalent IPv4 /0..=/32 prefix
-                                let v4_pfx = pfx - 96;
-                                let mask = if v4_pfx == 0 {
-                                    0u32
-                                } else {
-                                    !0u32 << (32 - v4_pfx)
-                                };
-                                let network = u32::from(mapped_v4) & mask;
-                                return Ok(Self::V4 {
-                                    network,
-                                    mask,
-                                    prefix_len: v4_pfx,
-                                });
-                            } else {
-                                IpAddr::V6(v6)
-                            }
-                        }
-                    }
-                } else {
-                    IpAddr::V6(v6)
-                }
-            }
-        };
-
-        match ip {
-            IpAddr::V4(v4) => {
-                let prefix_len = match prefix_part {
-                    Some(s) => s.parse::<u8>().map_err(|_| {
-                        format!("Invalid IPv4 prefix length '{}' in CIDR '{}'", s, trimmed)
-                    })?,
-                    None => 32,
-                };
-                if prefix_len > 32 {
-                    return Err(format!(
-                        "IPv4 prefix length {} out of range (0..=32) in CIDR '{}'",
-                        prefix_len, trimmed
-                    ));
-                }
-                let mask = if prefix_len == 0 {
-                    0u32
-                } else {
-                    !0u32 << (32 - prefix_len)
-                };
-                let network = u32::from(v4) & mask;
-                Ok(Self::V4 {
-                    network,
-                    mask,
-                    prefix_len,
-                })
-            }
-            IpAddr::V6(v6) => {
-                let prefix_len = match prefix_part {
-                    Some(s) => s.parse::<u8>().map_err(|_| {
-                        format!("Invalid IPv6 prefix length '{}' in CIDR '{}'", s, trimmed)
-                    })?,
-                    None => 128,
-                };
-                if prefix_len > 128 {
-                    return Err(format!(
-                        "IPv6 prefix length {} out of range (0..=128) in CIDR '{}'",
-                        prefix_len, trimmed
-                    ));
-                }
-                let mask = if prefix_len == 0 {
-                    0u128
-                } else {
-                    !0u128 << (128 - prefix_len)
-                };
-                let network = u128::from(v6) & mask;
-                Ok(Self::V6 {
-                    network,
-                    mask,
-                    prefix_len,
-                })
-            }
-        }
+impl praeco_shield::ShieldObserver for ServerIpFilterObserver {
+    fn on_blocked_ip(&self, _rejection: &IpFilterRejection) {
+        crate::configuration::ServerMetrics::inc_blocked_ip_filter(self.0);
     }
-
-    /// Checks whether `ip` falls within this CIDR range.
-    ///
-    /// Automatically unwraps IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to
-    /// `IpAddr::V4(a.b.c.d)` before testing membership.
-    #[inline]
-    pub fn contains(&self, ip: IpAddr) -> bool {
-        let canonical = unwrap_ipv4_mapped(ip);
-        match (self, canonical) {
-            (Self::V4 { network, mask, .. }, IpAddr::V4(v4)) => {
-                (u32::from(v4) & *mask) == *network
-            }
-            (Self::V6 { network, mask, .. }, IpAddr::V6(v6)) => {
-                (u128::from(v6) & *mask) == *network
-            }
-            _ => false,
-        }
-    }
-}
-
-impl FromStr for IpCidr {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s)
-    }
-}
-
-impl fmt::Display for IpCidr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::V4 {
-                network,
-                prefix_len,
-                ..
-            } => write!(f, "{}/{}", Ipv4Addr::from(*network), prefix_len),
-            Self::V6 {
-                network,
-                prefix_len,
-                ..
-            } => write!(f, "{}/{}", Ipv6Addr::from(*network), prefix_len),
-        }
-    }
-}
-
-/// Unwraps IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to their canonical
-/// `IpAddr::V4` representation while preserving all 128 bits of native IPv6 addresses.
-pub use common::unwrap_ipv4_mapped;
-
-// ============================================================================
-//  Client IP Extraction & Decision Logic
-// ============================================================================
-
-/// Reason why a request was denied by [`IpFilterService`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IpFilterRejection {
-    /// The client IP matched an explicit entry in `deny_cidrs`.
-    DeniedByBlocklist { client_ip: IpAddr, matched_cidr: IpCidr },
-    /// `allow_cidrs` is non-empty and the client IP did not match any allowed CIDR.
-    NotInAllowlist { client_ip: IpAddr },
-    /// `allow_cidrs` is non-empty, but the client IP could not be determined (Fail-Closed).
-    MissingClientIp,
-}
-
-impl fmt::Display for IpFilterRejection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DeniedByBlocklist {
-                client_ip,
-                matched_cidr,
-            } => write!(
-                f,
-                "Client IP {} matched deny_cidrs rule {}",
-                client_ip, matched_cidr
-            ),
-            Self::NotInAllowlist { client_ip } => {
-                write!(f, "Client IP {} is not in allow_cidrs", client_ip)
-            }
-            Self::MissingClientIp => write!(
-                f,
-                "Client IP could not be determined while allow_cidrs is active (fail-closed)"
-            ),
-        }
-    }
-}
-
-/// Extracts the client [`IpAddr`] from `X-Forwarded-For` (walking from the right
-/// by `trusted_proxy_hops`, validating all `trusted_proxy_hops` rightmost hops so
-/// empty/malformed intermediate entries cannot shift the hop count) or `X-Real-IP`
-/// when `X-Forwarded-For` is absent.
-///
-/// Returns `None` if `trusted_proxy_hops == 0` or if the resolved address is
-/// unspecified (including IPv4-mapped `::ffff:0.0.0.0`).
-pub(crate) fn extract_forwarded_ip_from_headers(
-    headers: &hyper::HeaderMap,
-    trusted_proxy_hops: usize,
-) -> Option<IpAddr> {
-    if trusted_proxy_hops == 0 {
-        return None;
-    }
-
-    if headers.contains_key("x-forwarded-for") {
-        let mut remaining = trusted_proxy_hops;
-        for val in headers.get_all("x-forwarded-for").iter().rev() {
-            let Ok(s) = val.to_str() else {
-                return None;
-            };
-            for part in s.rsplit(',') {
-                let ip = part
-                    .trim()
-                    .parse::<IpAddr>()
-                    .ok()
-                    .map(unwrap_ipv4_mapped)
-                    .filter(|ip| !ip.is_unspecified())?;
-                if remaining == 1 {
-                    return Some(ip);
-                }
-                remaining -= 1;
-            }
-        }
-        return None;
-    }
-
-    if let Some(xrip) = headers.get_all("x-real-ip").iter().next_back()
-        && let Ok(s) = xrip.to_str()
-        && let Ok(ip) = s.trim().parse::<IpAddr>().map(unwrap_ipv4_mapped)
-        && !ip.is_unspecified()
-    {
-        return Some(ip);
-    }
-
-    None
-}
-
-/// Extracts the client [`IpAddr`] from the request using the default `trusted_proxy_hops = 1`.
-///
-/// 1. Checks the peer [`SocketAddr`] extension injected by `ConnectionHandler`
-///    (from a direct TCP/QUIC socket or a Relay Server `PROXY v2` tunnel stream).
-/// 2. If the socket address is absent or unspecified (`0.0.0.0` / `::`) **and**
-///    `trust_forwarded_headers` is `true`, inspects `X-Forwarded-For` (from the right)
-///    or `X-Real-IP`.
-pub fn extract_client_ip<ReqBody>(
-    req: &Request<ReqBody>,
-    trust_forwarded_headers: bool,
-) -> Option<IpAddr> {
-    extract_client_ip_with_hops(req, trust_forwarded_headers, 1)
-}
-
-/// Extracts the client [`IpAddr`] from the request with an explicit `trusted_proxy_hops`
-/// count for right-to-left `X-Forwarded-For` resolution.
-pub fn extract_client_ip_with_hops<ReqBody>(
-    req: &Request<ReqBody>,
-    trust_forwarded_headers: bool,
-    trusted_proxy_hops: usize,
-) -> Option<IpAddr> {
-    if let Some(addr) = req.extensions().get::<SocketAddr>() {
-        let ip = unwrap_ipv4_mapped(addr.ip());
-        if !ip.is_unspecified() {
-            return Some(ip);
-        }
-    }
-
-    if trust_forwarded_headers {
-        return extract_forwarded_ip_from_headers(req.headers(), trusted_proxy_hops)
-            .map(unwrap_ipv4_mapped);
-    }
-
-    None
 }
 
 // ============================================================================
@@ -389,11 +40,7 @@ pub fn extract_client_ip_with_hops<ReqBody>(
 /// pre-compiled `allow_cidrs` and `deny_cidrs` lists.
 #[derive(Debug, Clone)]
 pub struct IpFilterLayer {
-    allow_cidrs: Arc<Vec<IpCidr>>,
-    deny_cidrs: Arc<Vec<IpCidr>>,
-    trust_forwarded_headers: bool,
-    trusted_proxy_hops: usize,
-    server_name: &'static str,
+    inner: praeco_shield::IpFilterLayer,
 }
 
 impl IpFilterLayer {
@@ -403,12 +50,11 @@ impl IpFilterLayer {
         deny_cidrs: Vec<IpCidr>,
         server_name: &'static str,
     ) -> Self {
+        let policy = praeco_shield::IpAccessPolicy::new(allow_cidrs, deny_cidrs);
         Self {
-            allow_cidrs: Arc::new(allow_cidrs),
-            deny_cidrs: Arc::new(deny_cidrs),
-            trust_forwarded_headers: false,
-            trusted_proxy_hops: 1,
-            server_name,
+            inner: praeco_shield::IpFilterLayer::new(policy)
+                .with_label(server_name)
+                .with_observer(Arc::new(ServerIpFilterObserver(server_name))),
         }
     }
 
@@ -447,26 +93,21 @@ impl IpFilterLayer {
             deny_cidrs.push(cidr);
         }
 
-        Ok(Self {
-            allow_cidrs: Arc::new(allow_cidrs),
-            deny_cidrs: Arc::new(deny_cidrs),
-            trust_forwarded_headers,
-            trusted_proxy_hops: 1,
-            server_name,
-        })
+        Ok(Self::new(allow_cidrs, deny_cidrs, server_name)
+            .with_trust_forwarded_headers(trust_forwarded_headers))
     }
 
     /// Configures whether `X-Forwarded-For` and `X-Real-IP` headers should be
     /// trusted when the underlying socket IP is unspecified (`0.0.0.0` / `::`).
     pub fn with_trust_forwarded_headers(mut self, trust: bool) -> Self {
-        self.trust_forwarded_headers = trust;
+        self.inner = self.inner.with_trust_forwarded_headers(trust);
         self
     }
 
     /// Configures how many trusted reverse-proxy hops are skipped from the right
     /// of `X-Forwarded-For` (default: `1`; `0` ignores `X-Forwarded-For`).
     pub fn with_trusted_proxy_hops(mut self, hops: usize) -> Self {
-        self.trusted_proxy_hops = hops;
+        self.inner = self.inner.with_trusted_proxy_hops(hops);
         self
     }
 }
@@ -476,93 +117,30 @@ impl<S> Layer<S> for IpFilterLayer {
 
     fn layer(&self, inner: S) -> Self::Service {
         IpFilterService {
-            inner,
-            allow_cidrs: self.allow_cidrs.clone(),
-            deny_cidrs: self.deny_cidrs.clone(),
-            trust_forwarded_headers: self.trust_forwarded_headers,
-            trusted_proxy_hops: self.trusted_proxy_hops,
-            server_name: self.server_name,
+            inner: self.inner.layer(inner),
         }
     }
 }
 
 /// Tower [`Service`] that enforces IP allowlist and blocklist rules.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct IpFilterService<S> {
-    inner: S,
-    allow_cidrs: Arc<Vec<IpCidr>>,
-    deny_cidrs: Arc<Vec<IpCidr>>,
-    trust_forwarded_headers: bool,
-    trusted_proxy_hops: usize,
-    server_name: &'static str,
+    inner: praeco_shield::IpFilterService<S>,
 }
 
 impl<S> IpFilterService<S> {
     /// Evaluates the extracted client IP against `deny_cidrs` (first) and
     /// `allow_cidrs` (second).
     pub fn evaluate_ip(&self, client_ip: Option<IpAddr>) -> Result<(), IpFilterRejection> {
-        match client_ip {
-            Some(ip) => {
-                let ip = unwrap_ipv4_mapped(ip);
-
-                // 1. Deny takes precedence over Allow
-                for cidr in self.deny_cidrs.iter() {
-                    if cidr.contains(ip) {
-                        return Err(IpFilterRejection::DeniedByBlocklist {
-                            client_ip: ip,
-                            matched_cidr: *cidr,
-                        });
-                    }
-                }
-
-                // 2. If an allowlist is configured, the IP must match at least one entry
-                if !self.allow_cidrs.is_empty()
-                    && !self.allow_cidrs.iter().any(|cidr| cidr.contains(ip))
-                {
-                    return Err(IpFilterRejection::NotInAllowlist { client_ip: ip });
-                }
-
-                Ok(())
-            }
-            None => {
-                // Fail-closed if an allowlist is active but no client IP could be resolved
-                if !self.allow_cidrs.is_empty() {
-                    Err(IpFilterRejection::MissingClientIp)
-                } else {
-                    Ok(())
-                }
-            }
-        }
-    }
-
-    fn build_forbidden_response() -> Response<ServiceRespBody> {
-        let body: ServiceRespBody = Full::new(Bytes::from_static(b"Forbidden\n"))
-            .map_err(SrvError::from)
-            .boxed();
-
-        crate::build_infallible_response(
-            StatusCode::FORBIDDEN,
-            Some(hyper::header::HeaderValue::from_static("text/plain; charset=utf-8")),
-            body,
-        )
+        self.inner.evaluate_ip(client_ip)
     }
 }
 
 /// Zero-allocation future returned by [`IpFilterService`].
-///
-/// Avoids heap-allocating (`Box::pin`) on either the allowed hot path or the
-/// short-circuit `403 Forbidden` path.
-#[pin_project(project = IpFilterFutureProj)]
-pub enum IpFilterFuture<F> {
-    /// Request passed IP filtering and is delegated to the inner service.
-    Allowed {
-        #[pin]
-        inner: F,
-    },
-    /// Request was rejected by IP filtering with an immediate `403 Forbidden` response.
-    Blocked {
-        response: Option<Response<ServiceRespBody>>,
-    },
+#[pin_project]
+pub struct IpFilterFuture<F> {
+    #[pin]
+    inner: praeco_shield::IpFilterFuture<F, ServiceRespBody>,
 }
 
 impl<F, E> Future for IpFilterFuture<F>
@@ -572,9 +150,10 @@ where
     type Output = Result<Response<ServiceRespBody>, E>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.project() {
-            IpFilterFutureProj::Allowed { inner } => inner.poll(cx),
-            IpFilterFutureProj::Blocked { response } => crate::poll_ready_response(response),
+        match self.project().inner.poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(resp)) => Poll::Ready(Ok(resp.map(|body| body.boxed()))),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
         }
     }
 }
@@ -595,30 +174,8 @@ where
     }
 
     fn call(&mut self, req: Request<ReqBody>) -> Self::Future {
-        let client_ip = extract_client_ip_with_hops(
-            &req,
-            self.trust_forwarded_headers,
-            self.trusted_proxy_hops,
-        );
-
-        match self.evaluate_ip(client_ip) {
-            Ok(()) => IpFilterFuture::Allowed {
-                inner: self.inner.call(req),
-            },
-            Err(rejection) => {
-                crate::configuration::ServerMetrics::inc_blocked_ip_filter(self.server_name);
-                tracing::warn!(
-                    target: "security",
-                    "{}: Blocked request with 403 Forbidden due to IP filter: {} (method: {}, path: '{}')",
-                    self.server_name,
-                    rejection,
-                    req.method(),
-                    req.uri().path()
-                );
-                IpFilterFuture::Blocked {
-                    response: Some(Self::build_forbidden_response()),
-                }
-            }
+        IpFilterFuture {
+            inner: self.inner.call(req),
         }
     }
 }
@@ -630,7 +187,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SrvError;
+    use bytes::Bytes;
+    use http_body_util::Full;
+    use hyper::StatusCode;
     use std::convert::Infallible;
+    use std::net::SocketAddr;
     use tower::ServiceExt;
 
     #[test]

@@ -2,7 +2,13 @@
 
 **`praeco-limits`** is a standalone, fail-closed Rust library for **float-free `u64`-nanosecond GCRA & fixed-window rate limiting, RAII global/per-IP connection tracking, lock-free 3-state circuit breaking with EMA latency, and body-aware Tower concurrency limiting**.
 
-Originally extracted from [praeco-rs](https://github.com/AlfredWeirich/praeco-rs) and `praeco-relay-server`, `praeco-limits` unifies the production DoS-protection and upstream-resilience primitives needed by Rust reverse proxies, L4/L7 relays, API gateways, and microservices.
+Originally extracted from [praeco-rs](https://github.com/AlfredWeirich/praeco-rs) and `praeco-relay-server`, `praeco-limits` unifies the production DoS-protection and upstream-resilience primitives needed by Rust network services.
+
+### Who Should Use This — and What For?
+
+- **Reverse proxies, API gateways & Layer-4/Layer-7 relays:** Enforce global and per-IP (IPv6 `/64`-canonicalized) connection caps with PROXY-Protocol v2 late binding (`ConnectionGuard::bind_ip`) and flood-resistant GCRA rate limits (`SharedOverflowBucket` or `FailClosed`) — with `default-features = false` pulling **zero Tokio, zero Hyper, and zero Tower**.
+- **`hyper`, `tower`, `axum`, and `tonic` backend services:** Shed excess load fail-fast (`503 Service Unavailable` + `Retry-After: 1`) while holding semaphore permits until response bodies finish streaming (`PermitBody`), so slow or streaming clients cannot bypass concurrency quotas.
+- **Load balancers & RPC/HTTP client pools:** Protect upstream backends with a lock-free 3-state circuit breaker (`Closed → Open → HalfOpen` with single-probe anti-thundering-herd and RAII abort recovery), atomic microsecond EMA latency tracking, and HTTP `502`/`503`/`504` + gRPC `UNAVAILABLE` (`14`) outlier classification.
 
 ### Core Capabilities
 
@@ -10,11 +16,6 @@ Originally extracted from [praeco-rs](https://github.com/AlfredWeirich/praeco-rs
 - **RAII Global & Per-IP Connection Tracker (`conn_tracker`):** Atomic global and per-canonical-IP connection caps with zero-downtime `update_limits`, late peer IP binding (`ConnectionGuard::bind_ip` for HAProxy PROXY-Protocol v2), zero-leak `max_per_ip == 0` enforcement, configurable `UnspecifiedIpPolicy`, and optional `ConnectionMetrics` hooks.
 - **Lock-Free 3-State Circuit Breaker & Atomic EMA (`circuit_breaker`):** `Closed → Open → HalfOpen` single-probe state machine with monotonic epoch guards, RAII `CircuitProbeGuard` preventing wedged probes on aborted requests, microsecond-precision `EmaLatency`, and optional HTTP `502`/`503`/`504` + gRPC `UNAVAILABLE` (`14`) outlier classification (`http-outlier`).
 - **Body-Aware Tower Concurrency Limiter (`concurrency`, `tower` feature):** Fail-fast load shedding (`503 Service Unavailable` + `Retry-After: 1`) or bounded wait queues where `PermitBody` holds the semaphore permit until the response body stream finishes or drops.
-
-### Who Is This For?
-
-- **Reverse proxies, API gateways & Layer-4/Layer-7 relays** that need IPv6 `/64`-aware connection & rate limits without Tokio/Hyper overhead in the core (`default-features = false`).
-- **`hyper`, `tower`, `axum`, and `tonic` services** needing body-aware load shedding, GCRA rate limiting, and lock-free upstream circuit breaking with gRPC outlier detection.
 
 ### Design Principles
 

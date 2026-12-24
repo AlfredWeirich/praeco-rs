@@ -35,10 +35,12 @@ use std::task::{Context, Poll};
 use hyper::{Request, Response};
 use opentelemetry::trace::TraceContextExt;
 use opentelemetry_http::HeaderExtractor;
+use praeco_shield::{extract_valid_traceparent, generate_w3c_traceparent};
+#[cfg(test)]
+use praeco_shield::is_valid_w3c_traceparent;
 use tower::{Layer, Service};
 use tracing::{Instrument, info_span};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
-use uuid::Uuid;
 
 use crate::{ServiceRespBody, SrvBody};
 
@@ -74,36 +76,6 @@ pub struct TraceIdMiddleware<S> {
     inner: S,
 }
 
-/// Checks whether `value` matches the W3C TraceContext `traceparent` wire format:
-/// `00-<32-hex-trace-id>-<16-hex-span-id>-<2-hex-flags>` with non-zero trace/span IDs.
-fn is_valid_w3c_traceparent(value: &str) -> bool {
-    let mut parts = value.split('-');
-    let (Some(version), Some(trace_id), Some(span_id), Some(flags), None) = (
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-    ) else {
-        return false;
-    };
-
-    let is_lower_hex = |s: &str| s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    let all_zero = |s: &str| s.bytes().all(|b| b == b'0');
-
-    version.len() == 2
-        && is_lower_hex(version)
-        && version != "ff"
-        && trace_id.len() == 32
-        && is_lower_hex(trace_id)
-        && !all_zero(trace_id)
-        && span_id.len() == 16
-        && is_lower_hex(span_id)
-        && !all_zero(span_id)
-        && flags.len() == 2
-        && is_lower_hex(flags)
-}
-
 impl<S> Service<Request<SrvBody>> for TraceIdMiddleware<S>
 where
     S: Service<Request<SrvBody>, Response = Response<ServiceRespBody>> + Clone + Send + 'static,
@@ -134,19 +106,8 @@ where
         // 1. Extract an existing valid W3C `traceparent` (from `traceparent` or from a
         //    W3C-formatted `x-trace-id`), reuse the active OpenTelemetry root span context if
         //    valid, or synthesize a fresh W3C TraceContext `traceparent` via UUID v4 fallback.
-        let trace_id = req
-            .headers()
-            .get("traceparent")
-            .and_then(|h| h.to_str().ok())
-            .filter(|s| is_valid_w3c_traceparent(s))
-            .map(|s| s.to_string())
-            .or_else(|| {
-                req.headers()
-                    .get("x-trace-id")
-                    .and_then(|h| h.to_str().ok())
-                    .filter(|s| is_valid_w3c_traceparent(s))
-                    .map(|s| s.to_string())
-            })
+        let trace_id = extract_valid_traceparent(req.headers())
+            .map(str::to_string)
             .unwrap_or_else(|| {
                 if current_sc.is_valid() {
                     format!(
@@ -156,10 +117,7 @@ where
                         current_sc.trace_flags().to_u8()
                     )
                 } else {
-                    // Generate new trace ID matching W3C traceparent format: 00-{trace-id}-{span-id}-01
-                    let trace = Uuid::new_v4().simple().to_string();
-                    let span = &Uuid::new_v4().simple().to_string()[0..16];
-                    format!("00-{}-{}-01", trace, span)
+                    generate_w3c_traceparent()
                 }
             });
 

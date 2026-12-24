@@ -2212,6 +2212,7 @@ dependencies = [
  "praeco-common",
  "praeco-limits",
  "praeco-relay-server",
+ "praeco-shield",
  "prost",
  "prost-reflect",
  "quinn",
@@ -2244,6 +2245,27 @@ dependencies = [
  "urlencoding",
  "uuid",
  "yamux",
+]
+
+[[package]]
+name = "praeco-shield"
+version = "0.1.0"
+dependencies = [
+ "async-compression",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body",
+ "http-body-util",
+ "pin-project",
+ "praeco-common",
+ "serde",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

@@ -1,0 +1,88 @@
+[package]
+name = "praeco-shield"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Zero-Trust HTTP edge security primitives and Tower middleware: RFC 3986 path canonicalization, dual-stack CIDR allow/deny filtering, streaming HTTP/gRPC payload caps, zip-bomb decompression guards, security headers, and W3C traceparent"
+readme = "Readme.md"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+keywords = ["security", "tower", "http", "cidr", "middleware"]
+categories = ["network-programming", "web-programming", "web-programming::http-server"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
+
+[dependencies]
+http = "1"
+praeco-common = { package = "praeco-common", version = "0.8", path = "../common", default-features = false }
+thiserror = { workspace = true }
+
+# Optional serde derives for `SecurityHeadersConfig`
+serde = { workspace = true, optional = true }
+
+# Optional Tower middleware layers (zero async runtime required in pure core)
+bytes = { workspace = true, optional = true }
+http-body = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+pin-project = { workspace = true, optional = true }
+tower = { version = "0.5", default-features = false, optional = true }
+tracing = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+
+# Optional streaming Gzip/Brotli request decompression with hard output byte cap (zip-bomb protection)
+async-compression = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+tokio = { version = "1.49", default-features = false, features = ["io-util"], optional = true }
+tokio-util = { version = "0.7", default-features = false, features = ["io"], optional = true }
+
+[features]
+# Default feature set enables all Tower HTTP security layers and bounded request decompression.
+# Use `default-features = false` for pure synchronous RFC 3986 path canonicalization, CIDR
+# access policies, forwarded-IP extraction, and W3C traceparent validation (zero Tokio/Tower).
+default = ["tower", "decompression"]
+
+# Enables `serde::Serialize` and `serde::Deserialize` for `SecurityHeadersConfig`.
+serde = ["dep:serde"]
+
+# Enables Tower middleware layers (`PathSanitizerLayer`, `IpFilterLayer`, `MaxPayloadLayer`,
+# `SecurityHeadersLayer`, `TraceIdLayer`) and zero-allocation `ShieldRespBody`.
+tower = [
+    "dep:bytes",
+    "dep:http-body",
+    "dep:http-body-util",
+    "dep:pin-project",
+    "dep:tower",
+    "dep:tracing",
+    "dep:uuid",
+]
+
+# Enables `LimitedReader` and `BoundedDecompressionLayer` (Gzip/Brotli zip-bomb protection).
+decompression = [
+    "tower",
+    "dep:async-compression",
+    "dep:futures-util",
+    "dep:tokio",
+    "dep:tokio-util",
+]
+
+[dev-dependencies]
+tokio = { version = "1.49", default-features = false, features = ["macros", "rt", "sync"] }
+tower = { version = "0.5", features = ["util"] }
+
+[[example]]
+name = "path_and_cidr_core"
+
+[[example]]
+name = "tower_security_stack"
+required-features = ["tower"]
+
+[[example]]
+name = "decompression_bomb_guard"
+required-features = ["decompression"]

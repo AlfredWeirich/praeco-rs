@@ -1154,18 +1154,7 @@ fn build_misdirected_request_response() -> Response<ServiceRespBody> {
 
 /// Returns `true` if `content_type` designates a native gRPC-over-HTTP/2 stream
 /// (`application/grpc` or `application/grpc+<subtype>`, ignoring optional `; params`).
-#[inline]
-pub(crate) fn is_grpc_content_type(content_type: &str) -> bool {
-    let media_type = content_type
-        .split(';')
-        .next()
-        .unwrap_or(content_type)
-        .trim();
-    const PREFIX_PLUS: &str = "application/grpc+";
-    media_type.eq_ignore_ascii_case("application/grpc")
-        || (media_type.len() > PREFIX_PLUS.len()
-            && media_type[..PREFIX_PLUS.len()].eq_ignore_ascii_case(PREFIX_PLUS))
-}
+pub(crate) use praeco_shield::is_grpc_content_type;
 
 /// Maps HTTP error status codes from Tower middleware short-circuits to canonical gRPC status codes.
 #[inline]

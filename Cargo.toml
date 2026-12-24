@@ -5,6 +5,7 @@ members = [
     "client", 
     "common",
     "limits",
+    "shield",
     "cert_decoder",
     "grpc_reflection", 
     "relay-server",
@@ -30,6 +31,7 @@ categories = ["network-programming", "web-programming", "cryptography", "authent
 # Internal workspace crates
 common = { package = "praeco-common", version = "0.8", path = "common" }
 praeco-limits = { version = "0.1", path = "limits" }
+praeco-shield = { version = "0.1", path = "shield" }
 
 # Async runtime & core utilities
 tokio = { version = "1.49", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
