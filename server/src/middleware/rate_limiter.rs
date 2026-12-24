@@ -124,7 +124,7 @@ fn extract_ip_key<ReqBody>(
     // 1. Direct TCP / QUIC / PROXY-v2 connection socket address
     if let Some(addr) = req.extensions().get::<std::net::SocketAddr>() {
         let ip = addr.ip();
-        if !ip.is_unspecified() {
+        if !common::is_effectively_unspecified_ip(ip) {
             return RateLimitKey::Ip(common::canonical_client_ip(ip));
         }
     }
@@ -1326,5 +1326,25 @@ mod tests {
         let s_blocked = simple_limiter.call(s_d1_again).await.unwrap();
         assert_eq!(s_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(s_blocked.headers().contains_key(hyper::header::RETRY_AFTER));
+    }
+
+    #[test]
+    fn test_dual_stack_mapped_unspecified_socket_falls_through_to_xff() {
+        let mut req = Request::builder()
+            .uri("/api")
+            .header("x-forwarded-for", "198.51.100.42")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        req.extensions_mut()
+            .insert("[::ffff:0.0.0.0]:0".parse::<std::net::SocketAddr>().unwrap());
+
+        assert_eq!(
+            extract_rate_limit_key(&req, RateLimitKeyStrategy::Ip, true),
+            RateLimitKey::Ip("198.51.100.42".parse().unwrap())
+        );
+        assert_eq!(
+            extract_rate_limit_key(&req, RateLimitKeyStrategy::Ip, false),
+            RateLimitKey::Global
+        );
     }
 }

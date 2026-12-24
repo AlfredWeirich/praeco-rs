@@ -22,12 +22,13 @@ use anyhow::Error;
 use rustls::ServerConfig as RustlsServerConfig;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use rustls_pki_types::{CertificateDer, CertificateRevocationListDer, pem::PemObject};
+use rustls_pki_types::CertificateDer;
 use std::fmt::Debug;
-use tracing::trace;
+use tracing::{trace, warn};
 
 // === Internal Modules ===
 use crate::configuration::{ClientCertConfig, ServerCertConfig};
+#[cfg(test)]
 use common::load_certs;
 
 pub fn load_certified_key(
@@ -218,10 +219,7 @@ pub fn tls_config_preserving_sessions(
 
     // Determine if client authentication (mTLS) is required
     let config = if require_client_auth {
-        // === mTLS: Load client CA roots and (optional) CRLs for client certificate verification ===
-        let mut root_store = rustls::RootCertStore::empty();
-
-        // Ensure client CA configs are provided if mTLS is enabled
+        // === mTLS: Load client CA roots and (optional) CRLs via shared praeco-common builder ===
         let client_certs = client_ca_configs.ok_or_else(|| {
             Error::msg(format!(
                 "{server_name}: Client certs required for mTLS, but none provided.",
@@ -232,80 +230,43 @@ pub fn tls_config_preserving_sessions(
             crate::configuration::ensure_uniform_crl_strictness(server_name, client_certs)
                 .map_err(|e| Error::msg(e.to_string()))?;
 
-        // Collect Certificate Revocation Lists (CRLs) if specified in client CA configs.
-        // CRLs allow the server to reject certificates that have been revoked by the CA.
-        let mut crls: Vec<CertificateRevocationListDer<'_>> = Vec::with_capacity(20);
-        for config in client_certs {
-            // Load one or more CA certs for this config
-            let ca_certs = load_certs(&config.ssl_client_ca, server_name)?;
-            for ca in ca_certs {
-                loaded_ca_ders.push(ca.as_ref().to_vec());
-                // Add each CA cert to the root store for client verification
-                root_store
-                    .add(ca)
-                    .map_err(|e| Error::msg(format!("{server_name}: Failed to add CA: {e}")))?;
-                trace!("{server_name}: Added CA from {}", config.ssl_client_ca);
-            }
-            if let Some(ref crl_path) = config.ssl_client_crl {
-                let loaded_crls = CertificateRevocationListDer::pem_file_iter(crl_path)
-                    .map_err(|e| {
-                        Error::msg(format!(
-                            "{server_name}: Failed to open CRL '{crl_path}': {e}"
-                        ))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| {
-                        Error::msg(format!(
-                            "{server_name}: Failed to load CRL from '{crl_path}': {e}"
-                        ))
-                    })?;
-                if loaded_crls.is_empty() {
-                    return Err(Error::msg(format!(
-                        "{server_name}: CRL file '{crl_path}' contains no CRL entries"
-                    )));
+        let ca_specs: Vec<common::ClientCaSpec<'_>> = client_certs
+            .iter()
+            .map(|cfg| {
+                let mut spec =
+                    common::ClientCaSpec::from_file(std::path::Path::new(&cfg.ssl_client_ca))
+                        .with_strict_crl(cfg.strict_crl);
+                if let Some(ref crl_path) = cfg.ssl_client_crl {
+                    spec = spec.with_crl_file(std::path::Path::new(crl_path));
                 }
-                let strict = config.strict_crl;
-                for crl in loaded_crls {
-                    if !warn_if_crl_expired(server_name, crl_path, crl.as_ref()) && strict {
-                        return Err(Error::msg(format!(
-                            "{server_name}: Rejecting CRL '{crl_path}' because strict CRL validation is enabled and the CRL is expired or invalid"
-                        )));
-                    }
-                    loaded_crl_ders.push(crl.as_ref().to_vec());
-                    trace!("{server_name}: Added CRL from {crl_path}");
-                    crls.push(crl);
-                }
-            }
+                spec
+            })
+            .collect();
+
+        let verifier_opts = common::ClientVerifierOptions::default()
+            .with_label(server_name)
+            .with_enforce_crl_expiration(enforce_crl_expiration)
+            .with_allow_unauthenticated(
+                authentication_method == crate::configuration::AuthenticationMethod::OptionalClientCert,
+            );
+
+        let built = common::build_client_cert_verifier(&ca_specs, &verifier_opts)
+            .map_err(|e| Error::msg(format!("{server_name}: {e}")))?;
+
+        for warning in &built.crl_warnings {
+            warn!("{server_name}: {warning}");
         }
+        trace!(
+            "{server_name}: Built mTLS client verifier with {} CA(s) and {} CRL(s)",
+            built.ca_ders.len(),
+            built.crl_ders.len()
+        );
 
-        // Build a WebPKI-based client certificate verifier with loaded root CAs and CRLs.
-        // This verifier checks that client certificates are signed by a trusted CA
-        // and have not been revoked (if CRLs are provided).
-        let mut builder = rustls::server::WebPkiClientVerifier::builder_with_provider(
-            Arc::new(root_store),
-            Arc::clone(&provider),
-        )
-        .with_crls(crls);
-
-        if enforce_crl_expiration {
-            builder = builder.enforce_revocation_expiration();
-        }
-
-        if authentication_method == crate::configuration::AuthenticationMethod::OptionalClientCert {
-            builder = builder.allow_unauthenticated();
-        }
-
-        let client_verifier = builder.build()
-            .map_err(|e| {
-                Error::msg(format!(
-                    "{server_name}: Failed to build client verifier: {e}",
-                ))
-            })?;
-
-        // Attach verifier and a dynamic cert resolver to the config builder
+        loaded_ca_ders = built.ca_ders;
+        loaded_crl_ders = built.crl_ders;
 
         config_builder
-            .with_client_cert_verifier(client_verifier)
+            .with_client_cert_verifier(built.verifier)
             .with_cert_resolver(cert_resolver)
     } else {
         // No client authentication; set up standard HTTPS only

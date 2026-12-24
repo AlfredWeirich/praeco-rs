@@ -238,17 +238,6 @@ fn error_response(status: StatusCode, msg: impl Into<Bytes>) -> Response<Full<By
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"Internal Error\n"))))
 }
 
-fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 /// The core translation engine.
 /// Accepts JSON from the user, enforces size/time/auth bounds, dynamically transcodes
 /// to binary Protobuf, hits the backend, transcodes back to JSON, and always returns a
@@ -270,10 +259,9 @@ where
             .headers()
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .map(str::trim);
+            .and_then(common::extract_bearer_token);
         let valid = provided
-            .is_some_and(|tok| constant_time_eq_bytes(tok.as_bytes(), expected_token.as_bytes()));
+            .is_some_and(|tok| common::constant_time_eq(tok.as_bytes(), expected_token.as_bytes()));
         if !valid {
             return Ok(error_response(StatusCode::UNAUTHORIZED, "Unauthorized\n"));
         }

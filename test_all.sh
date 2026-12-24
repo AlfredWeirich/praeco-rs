@@ -58,11 +58,13 @@ cargo test --workspace
 
 step "2/6 praeco-common Feature-Matrix (minimal bis all-features)"
 cargo test -p praeco-common --no-default-features
+cargo test -p praeco-common --no-default-features --features "socket"
 cargo test -p praeco-common --no-default-features --features "proxy-protocol"
 cargo test -p praeco-common --no-default-features --features "x509"
 cargo test -p praeco-common --no-default-features --features "crl,test-pki"
 cargo test -p praeco-common --no-default-features --features "tls-inspect"
 cargo test -p praeco-common --no-default-features --features "tls,test-pki"
+cargo test -p praeco-common --no-default-features --features "tls,crl,test-pki"
 cargo test -p praeco-common --no-default-features --features "jwt,test-pki"
 cargo test -p praeco-common --no-default-features --features "client,test-pki"
 cargo test -p praeco-common --all-features

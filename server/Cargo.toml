@@ -38,7 +38,7 @@ bytes = { workspace = true }
 futures = { workspace = true }
 futures-util = { workspace = true }
 pin-project = { workspace = true }
-common = { workspace = true }
+common = { workspace = true, features = ["socket"] }
 
 # --- Async Runtime (Tokio) ---
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
@@ -62,7 +62,6 @@ matchit = { workspace = true }
 local-ip-address = { workspace = true }
 urlencoding = { workspace = true }
 url = { workspace = true }
-socket2 = { workspace = true }
 
 # --- HTTP/3 & QUIC (Requires git master for Quinn 0.11 support) ---
 quinn = { workspace = true }

@@ -30,6 +30,7 @@ path = "src/static_client.rs"
 [dependencies]
 bytes = { workspace = true }
 clap = { workspace = true }
+common = { workspace = true, default-features = false }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["full"] }
 hyper-util = { workspace = true, features = ["full"] }

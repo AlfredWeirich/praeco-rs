@@ -9,26 +9,10 @@ use tls_parser::{TlsExtension, TlsMessageHandshake, parse_tls_plaintext};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
 /// Sanitizes untrusted strings (such as network-supplied SNI values) before logging
-/// to prevent log-injection via newlines, carriage returns, or terminal control characters.
-/// Zero-copy on valid printable ASCII hostnames.
+/// to prevent log-injection via newlines, carriage returns, or terminal/Unicode control characters.
+/// Zero-copy on valid printable text.
 pub fn sanitize_log_str(raw: &str) -> std::borrow::Cow<'_, str> {
-    if !raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return std::borrow::Cow::Borrowed(raw);
-    }
-    let mut sanitized = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '\n' => sanitized.push_str("\\n"),
-            '\r' => sanitized.push_str("\\r"),
-            '\t' => sanitized.push_str("\\t"),
-            c if c.is_control() => {
-                use std::fmt::Write;
-                let _ = write!(&mut sanitized, "\\u{{{:x}}}", c as u32);
-            }
-            c => sanitized.push(c),
-        }
-    }
-    std::borrow::Cow::Owned(sanitized)
+    common::escape_control_chars(raw)
 }
 
 

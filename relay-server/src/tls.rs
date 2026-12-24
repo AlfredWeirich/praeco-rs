@@ -1,9 +1,7 @@
 //! TLS/mTLS acceptor setup, CRL expiration checks, live reload watcher, and X.509 helpers.
 
 use crate::RelayError;
-use rustls::RootCertStore;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-use rustls::server::WebPkiClientVerifier;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_rustls::TlsAcceptor;
@@ -58,63 +56,45 @@ fn setup_mtls_acceptor_and_serials(
     crl_path: Option<&String>,
     strict_crl: bool,
 ) -> Result<(TlsAcceptor, std::collections::HashSet<Vec<u8>>), RelayError> {
-    let mut root_store = RootCertStore::empty();
-    for cert in CertificateDer::pem_file_iter(ca_path)? {
-        root_store.add(cert?)?;
+    let map_tls_err = |err: common::TlsError| -> RelayError {
+        match err {
+            common::TlsError::Io { source, .. } => RelayError::Io(source),
+            common::TlsError::Rustls(r) => RelayError::Rustls(r),
+            other => RelayError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                other.to_string(),
+            )),
+        }
+    };
+
+    let mut ca_spec =
+        common::ClientCaSpec::from_file(Path::new(ca_path)).with_strict_crl(strict_crl);
+    if let Some(path) = crl_path {
+        ca_spec = ca_spec.with_crl_file(Path::new(path));
     }
+    let verifier_opts = common::ClientVerifierOptions::default()
+        .with_label("relay-control-plane")
+        .with_enforce_crl_expiration(strict_crl);
+
+    let built = common::build_client_cert_verifier(&[ca_spec], &verifier_opts)
+        .map_err(&map_tls_err)?;
+    for warning in &built.crl_warnings {
+        warn!(warning = %warning, "CRL validation check failed");
+    }
+
+    let certs = common::load_certs(cert_path, "relay-server").map_err(&map_tls_err)?;
+    let key = common::load_single_key(key_path, "relay-server").map_err(&map_tls_err)?;
 
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
         .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
 
-    let mut verifier_builder =
-        WebPkiClientVerifier::builder_with_provider(Arc::new(root_store), Arc::clone(&provider));
-    let mut revoked_serials = std::collections::HashSet::new();
-
-    if let Some(path) = crl_path {
-        let crls = common::crl::load_crls_file(path).map_err(|err| {
-            RelayError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("Invalid CRL '{path}': {err}"),
-            ))
-        })?;
-        for crl_der in &crls {
-            if let Err(err) = common::crl::check_crl_not_expired(crl_der.as_ref()) {
-                warn!(crl_path = %path, error = %err, "CRL validation check failed");
-                if strict_crl {
-                    return Err(RelayError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "Rejecting CRL '{path}' because strict CRL validation is enabled: {err}"
-                        ),
-                    )));
-                }
-            }
-        }
-        revoked_serials = common::crl::extract_revoked_serials_from_crls(&crls).map_err(|err| {
-            RelayError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("Invalid CRL '{path}': {err}"),
-            ))
-        })?;
-        verifier_builder = verifier_builder.with_crls(crls);
-        if strict_crl {
-            verifier_builder = verifier_builder.enforce_revocation_expiration();
-        }
-    }
-
-    let verifier = verifier_builder.build()?;
-
-    let certs: Vec<CertificateDer> =
-        CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()?;
-    let key = PrivateKeyDer::from_pem_file(key_path)?;
-
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
-        .with_client_cert_verifier(verifier)
+        .with_client_cert_verifier(built.verifier)
         .with_single_cert(certs, key)?;
 
-    Ok((TlsAcceptor::from(Arc::new(config)), revoked_serials))
+    Ok((TlsAcceptor::from(Arc::new(config)), built.revoked_serials))
 }
 
 /// Parses all revoked certificate serial numbers (raw DER integer bytes) from a PEM-encoded CRL file.

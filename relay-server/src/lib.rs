@@ -865,12 +865,12 @@ pub async fn run_control_plane_with_options(
         };
 
         // Socket-level TCP Keepalive on Control Plane to detect dead connections without dummy streams
-        let sock_ref = socket2::SockRef::from(&stream);
-        let keepalive = socket2::TcpKeepalive::new()
-            .with_time(Duration::from_secs(30))
-            .with_interval(Duration::from_secs(10));
-        let _ = sock_ref.set_tcp_keepalive(&keepalive);
-        let _ = sock_ref.set_tcp_nodelay(true);
+        let _ = common::configure_tcp_socket(
+            &stream,
+            true,
+            Some(Duration::from_secs(30)),
+            Some(Duration::from_secs(10)),
+        );
 
         let acceptor = options
             .reload_rx
@@ -1192,14 +1192,12 @@ pub async fn run_data_plane_with_stream_timeout(
         };
 
         // --- Socket-level TCP Options (only for accepted connections, TCP_NODELAY unconditional, P2-09) ---
-        let _ = client_stream.set_nodelay(true);
-        if let Some(keepalive_dur) = tcp_keepalive {
-            let sock_ref = socket2::SockRef::from(&client_stream);
-            let keepalive = socket2::TcpKeepalive::new()
-                .with_time(keepalive_dur)
-                .with_interval(Duration::from_secs(10));
-            let _ = sock_ref.set_tcp_keepalive(&keepalive);
-        }
+        let _ = common::configure_tcp_socket(
+            &client_stream,
+            true,
+            tcp_keepalive,
+            Some(Duration::from_secs(10)),
+        );
 
         let local_addr = client_stream.local_addr().unwrap_or(client_addr);
         let tunnels = tunnels.clone();

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.8.1] - 2026-12-24
+
+Additive workspace deduplication & server mTLS verifier release (100% SemVer-compatible with `0.8.0`).
+
+### Added
+* **Zero-Dep Networking & Auth Core (`src/net.rs`, always enabled & re-exported at crate root):**
+  * Exposed `unwrap_ipv4_mapped(ip)` and `is_effectively_unspecified_ip(ip)` (detecting `0.0.0.0`, `::`, and `::ffff:0.0.0.0`).
+  * Added zero-copy `escape_control_chars(input) -> Cow<'_, str>` escaping `\n`, `\r`, `\t`, and all other ASCII/Unicode C1 control codes (`\u{...}`) for safe structured logging.
+  * Added `constant_time_eq(a, b)` for timing-safe comparison of tokens, confirmation codes, and shared secrets.
+  * Promoted RFC 7235 `extract_bearer_token`, `extract_bearer_token_with_max_len`, and `MAX_BEARER_TOKEN_LEN` into the zero-dep core (still re-exported from `jwt` for full backward compatibility) so non-JWT services do not need `jsonwebtoken`.
+* **Optional OS TCP Socket Tuning (`socket` feature, `src/net.rs`):**
+  * Added opt-in `socket = ["dep:socket2"]` feature exposing `configure_tcp_socket` (`TCP_NODELAY` and `TCP_KEEPALIVE` time/interval) working on both `std::net::TcpStream` and `tokio::net::TcpStream` with zero Tokio dependency.
+* **Single-Pass Server mTLS `ClientCertVerifier` Builder (`tls` + `crl` features, `src/tls.rs`):**
+  * Added `PemSource`, `ClientCaSpec`, `ClientVerifierOptions`, `BuiltClientVerifier`, and `build_client_cert_verifier` supporting single- and multi-CA mTLS setups from files or in-memory PEMs, fail-closed CRL loading & expiration checks, `enforce_revocation_expiration()`, `allow_unauthenticated()`, and returning parsed CA/CRL DERs and normalized revoked serials in one pass.
+  * Added `TlsError::Crl` (under `crl`) and `TlsError::InvalidClientVerifier` variants to `#[non_exhaustive] TlsError`.
+
+---
+
 ## [0.8.0] - 2026-12-22
 
 Standalone Zero-Trust networking, TLS/PQC, X.509/CRL, Ed25519 JWT, and PROXY Protocol v2 release with typed `thiserror` APIs (zero `anyhow` dependency), in-memory PEM support, clean domain modules, and runnable examples.

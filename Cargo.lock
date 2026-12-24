@@ -2079,7 +2079,7 @@ dependencies = [
 
 [[package]]
 name = "praeco-common"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -2090,6 +2090,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "serde",
+ "socket2",
  "tempfile",
  "thiserror",
  "time",
@@ -2117,6 +2118,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "praeco-common",
  "prost",
  "prost-reflect",
  "serde",
@@ -2144,7 +2146,6 @@ dependencies = [
  "praeco-common",
  "rustls",
  "serde",
- "socket2",
  "thiserror",
  "tls-parser",
  "tokio",
@@ -2205,7 +2206,6 @@ dependencies = [
  "serde_urlencoded",
  "sha2",
  "smallvec",
- "socket2",
  "thiserror",
  "tokio",
  "tokio-rustls",

@@ -17,7 +17,7 @@ workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-common = { workspace = true, default-features = false, features = ["crl", "proxy-protocol", "tls-inspect"] }
+common = { workspace = true, default-features = false, features = ["crl", "proxy-protocol", "socket", "tls"] }
 dashmap = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-otlp = { workspace = true }
@@ -35,7 +35,6 @@ tracing-appender = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 tracing-subscriber = { workspace = true }
 yamux = { workspace = true }
-socket2 = { workspace = true }
 mimalloc = { workspace = true }
 
 [dev-dependencies]

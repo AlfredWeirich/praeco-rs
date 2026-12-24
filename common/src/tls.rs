@@ -96,6 +96,20 @@ pub enum TlsError {
     )]
     IncompleteClientAuth,
 
+    /// CRL loading or expiration validation failed while building a TLS/mTLS configuration.
+    #[cfg(feature = "crl")]
+    #[error(transparent)]
+    Crl(#[from] crate::crl::CrlValidationError),
+
+    /// Constructing a `rustls` `WebPkiClientVerifier` failed.
+    #[error("{label}: failed to build mTLS client certificate verifier: {detail}")]
+    InvalidClientVerifier {
+        /// Context label identifying the caller or server.
+        label: String,
+        /// Reason reported by `rustls`.
+        detail: String,
+    },
+
     /// Error returned by `rustls` while constructing a TLS configuration.
     #[error("rustls configuration error: {0}")]
     Rustls(#[from] rustls::Error),
@@ -632,6 +646,252 @@ pub fn build_tls_client_config(
     }
 }
 
+// ── Server mTLS Client Certificate Verifier (`tls` + `crl` features) ─────────
+
+/// Source of PEM-encoded X.509 certificates or CRLs (filesystem path or in-memory byte slice).
+///
+/// Requires both `tls` and `crl` features.
+#[cfg(all(feature = "tls", feature = "crl"))]
+#[derive(Debug, Clone, Copy)]
+pub enum PemSource<'a> {
+    /// Load PEM data from a file path on disk.
+    File(&'a Path),
+    /// Load PEM data directly from an in-memory byte slice (e.g. Kubernetes Secrets or Vault).
+    Bytes(&'a [u8]),
+}
+
+/// Specification of a single trusted client CA bundle and optional CRL for
+/// [`build_client_cert_verifier`].
+///
+/// Requires both `tls` and `crl` features.
+#[cfg(all(feature = "tls", feature = "crl"))]
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct ClientCaSpec<'a> {
+    /// Trusted client CA certificate bundle (file or in-memory PEM).
+    pub ca: PemSource<'a>,
+    /// Optional X.509 CRL associated with this client CA (file or in-memory PEM).
+    pub crl: Option<PemSource<'a>>,
+    /// When `true` (default), expired or `nextUpdate`-less CRLs fail closed at load time.
+    /// When `false`, expired CRLs are recorded in [`BuiltClientVerifier::crl_warnings`] instead.
+    pub strict_crl: bool,
+}
+
+#[cfg(all(feature = "tls", feature = "crl"))]
+impl<'a> ClientCaSpec<'a> {
+    /// Creates a [`ClientCaSpec`] reading its CA bundle from a file path (`strict_crl = true`).
+    pub fn from_file(ca_path: &'a Path) -> Self {
+        Self {
+            ca: PemSource::File(ca_path),
+            crl: None,
+            strict_crl: true,
+        }
+    }
+
+    /// Creates a [`ClientCaSpec`] reading its CA bundle from an in-memory PEM slice (`strict_crl = true`).
+    pub fn from_pem(ca_pem: &'a [u8]) -> Self {
+        Self {
+            ca: PemSource::Bytes(ca_pem),
+            crl: None,
+            strict_crl: true,
+        }
+    }
+
+    /// Attaches a PEM CRL file on disk to this client CA specification.
+    pub fn with_crl_file(mut self, crl_path: &'a Path) -> Self {
+        self.crl = Some(PemSource::File(crl_path));
+        self
+    }
+
+    /// Attaches an in-memory PEM CRL slice to this client CA specification.
+    pub fn with_crl_pem(mut self, crl_pem: &'a [u8]) -> Self {
+        self.crl = Some(PemSource::Bytes(crl_pem));
+        self
+    }
+
+    /// Controls whether expired or `nextUpdate`-less CRLs fail closed (`true`) or warn (`false`).
+    pub fn with_strict_crl(mut self, strict_crl: bool) -> Self {
+        self.strict_crl = strict_crl;
+        self
+    }
+}
+
+/// Options governing [`build_client_cert_verifier`].
+///
+/// Requires both `tls` and `crl` features.
+#[cfg(all(feature = "tls", feature = "crl"))]
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ClientVerifierOptions {
+    /// Allow clients that do not present a certificate (`OptionalClientCert` mode; default: `false`).
+    pub allow_unauthenticated: bool,
+    /// Enable `rustls`'s handshake-time `enforce_revocation_expiration()` when CRLs are loaded
+    /// (default: `true`).
+    pub enforce_crl_expiration: bool,
+    /// Context label included in error messages (default: `"mtls_server"`).
+    pub label: String,
+}
+
+#[cfg(all(feature = "tls", feature = "crl"))]
+impl Default for ClientVerifierOptions {
+    fn default() -> Self {
+        Self {
+            allow_unauthenticated: false,
+            enforce_crl_expiration: true,
+            label: "mtls_server".to_string(),
+        }
+    }
+}
+
+#[cfg(all(feature = "tls", feature = "crl"))]
+impl ClientVerifierOptions {
+    /// Sets whether unauthenticated clients without a certificate are permitted.
+    pub fn with_allow_unauthenticated(mut self, allow: bool) -> Self {
+        self.allow_unauthenticated = allow;
+        self
+    }
+
+    /// Sets whether `rustls` enforces CRL expiration (`nextUpdate`) during handshakes.
+    pub fn with_enforce_crl_expiration(mut self, enforce: bool) -> Self {
+        self.enforce_crl_expiration = enforce;
+        self
+    }
+
+    /// Sets the context label used in error messages.
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = label.into();
+        self
+    }
+}
+
+/// Output of [`build_client_cert_verifier`], bundling the constructed `rustls`
+/// [`ClientCertVerifier`](rustls::server::danger::ClientCertVerifier) together with the
+/// exact DER artifacts and normalized revoked serial numbers parsed in the same pass
+/// (eliminating duplicate disk reads and startup TOCTOU windows).
+///
+/// Requires both `tls` and `crl` features.
+#[cfg(all(feature = "tls", feature = "crl"))]
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct BuiltClientVerifier {
+    /// Ready-to-use `rustls` client certificate verifier.
+    pub verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    /// Raw DER bytes of every loaded client CA certificate (in load order).
+    pub ca_ders: Vec<Vec<u8>>,
+    /// Raw DER bytes of every loaded CRL (in load order).
+    pub crl_ders: Vec<Vec<u8>>,
+    /// Normalized revoked certificate serial numbers extracted from all loaded CRLs.
+    pub revoked_serials: std::collections::HashSet<Vec<u8>>,
+    /// Non-fatal CRL expiration warnings collected when `strict_crl = false`.
+    pub crl_warnings: Vec<String>,
+}
+
+/// Builds a `rustls` [`WebPkiClientVerifier`](rustls::server::WebPkiClientVerifier)
+/// from one or more [`ClientCaSpec`] entries (supporting both disk paths and in-memory PEMs)
+/// in a **single pass** over all CA and CRL inputs.
+///
+/// Fails closed if `specs` is empty, if any CA bundle is empty or invalid, if any CRL is
+/// empty/corrupt, or if a CRL with `strict_crl = true` is expired or lacks `nextUpdate`.
+///
+/// Requires both `tls` and `crl` features.
+///
+/// # Errors
+///
+/// Returns [`TlsError`] if any CA, CRL, or verifier configuration check fails.
+#[cfg(all(feature = "tls", feature = "crl"))]
+pub fn build_client_cert_verifier(
+    specs: &[ClientCaSpec<'_>],
+    options: &ClientVerifierOptions,
+) -> Result<BuiltClientVerifier, TlsError> {
+    if specs.is_empty() {
+        return Err(TlsError::EmptyCertificates {
+            label: options.label.clone(),
+        });
+    }
+
+    let mut root_store = RootCertStore::empty();
+    let mut ca_ders = Vec::new();
+    let mut crl_ders = Vec::new();
+    let mut all_crls = Vec::new();
+    let mut revoked_serials = std::collections::HashSet::new();
+    let mut crl_warnings = Vec::new();
+
+    for spec in specs {
+        let ca_certs = match spec.ca {
+            PemSource::File(path) => load_certs(path, &options.label)?,
+            PemSource::Bytes(bytes) => load_certs_from_pem(bytes, &options.label)?,
+        };
+        for ca in ca_certs {
+            ca_ders.push(ca.as_ref().to_vec());
+            root_store
+                .add(ca)
+                .map_err(|e| TlsError::InvalidRootCert {
+                    detail: e.to_string(),
+                })?;
+        }
+
+        if let Some(crl_src) = spec.crl {
+            let (loaded_crls, crl_desc) = match crl_src {
+                PemSource::File(path) => (
+                    crate::crl::load_crls_file(path)?,
+                    path.display().to_string(),
+                ),
+                PemSource::Bytes(bytes) => (
+                    crate::crl::load_crls_from_pem(bytes)?,
+                    "<in-memory-crl>".to_string(),
+                ),
+            };
+
+            for crl in &loaded_crls {
+                if let Err(err) = crate::crl::check_crl_not_expired(crl.as_ref()) {
+                    if spec.strict_crl {
+                        return Err(TlsError::Crl(err));
+                    }
+                    crl_warnings.push(format!("CRL '{crl_desc}': {err}"));
+                }
+            }
+
+            let serials = crate::crl::extract_revoked_serials_from_crls(&loaded_crls)?;
+            revoked_serials.extend(serials);
+
+            for crl in loaded_crls {
+                crl_ders.push(crl.as_ref().to_vec());
+                all_crls.push(crl);
+            }
+        }
+    }
+
+    let provider = active_crypto_provider();
+    let mut builder =
+        rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(root_store), provider);
+
+    if !all_crls.is_empty() {
+        builder = builder.with_crls(all_crls);
+        if options.enforce_crl_expiration {
+            builder = builder.enforce_revocation_expiration();
+        }
+    }
+
+    if options.allow_unauthenticated {
+        builder = builder.allow_unauthenticated();
+    }
+
+    let verifier = builder
+        .build()
+        .map_err(|e| TlsError::InvalidClientVerifier {
+            label: options.label.clone(),
+            detail: e.to_string(),
+        })?;
+
+    Ok(BuiltClientVerifier {
+        verifier,
+        ca_ders,
+        crl_ders,
+        revoked_serials,
+        crl_warnings,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -875,6 +1135,54 @@ mod tests {
             ),
             Err(TlsError::IncompleteClientAuth)
         ));
+
+        Ok(())
+    }
+
+    #[cfg(all(feature = "tls", feature = "crl"))]
+    #[test]
+    fn test_build_client_cert_verifier_file_and_pem_with_crl_artifacts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pki = crate::test_pki::TestPki::new();
+
+        // Empty specs must fail closed
+        assert!(matches!(
+            build_client_cert_verifier(&[], &ClientVerifierOptions::default()),
+            Err(TlsError::EmptyCertificates { .. })
+        ));
+
+        // File-based CA + revoking CRL in a single pass
+        let spec_file = ClientCaSpec::from_file(&pki.relay_ca_pem)
+            .with_crl_file(&pki.relay_crl_revoking_client_pem);
+        let built_file = build_client_cert_verifier(
+            &[spec_file],
+            &ClientVerifierOptions::default()
+                .with_label("relay-test")
+                .with_allow_unauthenticated(false)
+                .with_enforce_crl_expiration(true),
+        )?;
+        assert_eq!(built_file.ca_ders.len(), 1);
+        assert_eq!(built_file.crl_ders.len(), 1);
+        assert_eq!(built_file.revoked_serials.len(), 1);
+        assert!(built_file.crl_warnings.is_empty());
+
+        let client_certs = crate::x509::load_cert_ders_file(&pki.praeco_client_pem)?;
+        assert!(crate::crl::is_cert_serial_revoked(
+            client_certs[0].as_ref(),
+            &built_file.revoked_serials
+        )?);
+
+        // In-memory PEM parity + optional unauthenticated mode
+        let ca_pem = std::fs::read(&pki.relay_ca_pem)?;
+        let crl_pem = std::fs::read(&pki.relay_crl_revoking_client_pem)?;
+        let spec_mem = ClientCaSpec::from_pem(&ca_pem).with_crl_pem(&crl_pem);
+        let built_mem = build_client_cert_verifier(
+            &[spec_mem],
+            &ClientVerifierOptions::default().with_allow_unauthenticated(true),
+        )?;
+        assert_eq!(built_mem.ca_ders, built_file.ca_ders);
+        assert_eq!(built_mem.crl_ders, built_file.crl_ders);
+        assert_eq!(built_mem.revoked_serials, built_file.revoked_serials);
 
         Ok(())
     }

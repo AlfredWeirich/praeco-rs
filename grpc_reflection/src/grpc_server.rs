@@ -56,19 +56,6 @@ impl MyIdentityService {
     }
 }
 
-fn constant_time_eq_str(a: &str, b: &str) -> bool {
-    let a = a.as_bytes();
-    let b = b.as_bytes();
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 #[tonic::async_trait]
 impl IdentityService for MyIdentityService {
     #[instrument(skip_all, fields(username = %request.get_ref().username))]
@@ -86,8 +73,8 @@ impl IdentityService for MyIdentityService {
         let req = request.into_inner();
         info!("IdentityService handling Login");
 
-        if constant_time_eq_str(&req.username, &self.demo_user)
-            && constant_time_eq_str(&req.password, expected_password)
+        if common::constant_time_eq(req.username.as_bytes(), self.demo_user.as_bytes())
+            && common::constant_time_eq(req.password.as_bytes(), expected_password.as_bytes())
         {
             Ok(Response::new(AuthTokenResponse {
                 token: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.dummy_token".into(),

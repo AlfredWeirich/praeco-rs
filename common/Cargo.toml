@@ -1,6 +1,6 @@
 [package]
 name = "praeco-common"
-version = "0.8.0"
+version = "0.8.1"
 edition.workspace = true
 rust-version.workspace = true
 description = "Standalone Zero-Trust networking, strict TLS/mTLS & PQC inspection, X.509/CRL validation, Ed25519 JWT, and HAProxy PROXY Protocol v2 toolkit for Rust"
@@ -28,6 +28,7 @@ jsonwebtoken = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
+socket2 = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { version = "1.49", default-features = false, features = ["io-util"], optional = true }
 tower = { version = "0.5", default-features = false, optional = true }
@@ -69,6 +70,9 @@ client = ["tls", "dep:hyper", "dep:hyper-rustls", "dep:hyper-util", "dep:tower",
 
 # Ephemeral runtime PKI (`TestPki` via `rcgen`) for self-contained integration tests without `openssl`.
 test-pki = ["dep:rcgen", "dep:tempfile", "dep:time"]
+
+# OS-level TCP socket tuning (`TCP_NODELAY` and `TCP_KEEPALIVE` via `socket2`, zero Tokio dependency).
+socket = ["dep:socket2"]
 
 [dev-dependencies]
 http-body-util = { workspace = true }

@@ -1990,12 +1990,12 @@ async fn run_tunnel_with_dynamic_state(
         }
     };
 
-    let sock_ref = socket2::SockRef::from(&tcp_stream);
-    let keepalive = socket2::TcpKeepalive::new()
-        .with_time(Duration::from_secs(30))
-        .with_interval(Duration::from_secs(10));
-    let _ = sock_ref.set_tcp_keepalive(&keepalive);
-    let _ = sock_ref.set_tcp_nodelay(true);
+    let _ = common::configure_tcp_socket(
+        &tcp_stream,
+        true,
+        Some(Duration::from_secs(30)),
+        Some(Duration::from_secs(10)),
+    );
 
     let domain = rustls::pki_types::ServerName::try_from(relay_host.to_string())
         .map_err(|e| SrvError::Other(format!("Invalid relay server hostname '{relay_host}': {e}")))?;

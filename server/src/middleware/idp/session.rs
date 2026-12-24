@@ -4,7 +4,7 @@
 //! with cryptographic browser binding (poll secret), user verification code (Quishing protection),
 //! per-IP rate limiting, and bounded storage.
 
-use common::Claims;
+use common::{Claims, constant_time_eq};
 use dashmap::DashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -18,18 +18,6 @@ const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const DEFAULT_MAX_ACTIVE_SESSIONS: usize = 5_000;
 const CLEANUP_THROTTLE_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_CONFIRM_ATTEMPTS: u8 = 3;
-
-/// Constant-time byte slice comparison to mitigate timing side-channels.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut res = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        res |= x ^ y;
-    }
-    res == 0
-}
 
 /// Generates a high-entropy 256-bit poll secret (URL-safe base64).
 fn generate_poll_secret() -> String {

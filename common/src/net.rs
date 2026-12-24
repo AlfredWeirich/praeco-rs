@@ -50,13 +50,26 @@ pub fn canonical_client_ip_with_prefix(ip: IpAddr, ipv6_prefix_len: u8) -> IpAdd
     }
 }
 
-/// Returns `true` for `0.0.0.0`, `::`, and IPv4-mapped unspecified `::ffff:0.0.0.0`
-/// (which `IpAddr::is_unspecified()` alone does not reject, yet `canonical_client_ip`
-/// unwraps to `0.0.0.0`).
+/// Unwraps IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to their canonical
+/// `IpAddr::V4` representation while preserving all 128 bits of native IPv6
+/// addresses and leaving IPv4 addresses unchanged.
 #[inline]
-fn is_effectively_unspecified(ip: IpAddr) -> bool {
-    ip.is_unspecified()
-        || matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified()))
+pub fn unwrap_ipv4_mapped(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    }
+}
+
+/// Returns `true` for `0.0.0.0`, `::`, and IPv4-mapped unspecified `::ffff:0.0.0.0`
+/// (which `IpAddr::is_unspecified()` alone does not reject, yet [`unwrap_ipv4_mapped`]
+/// and [`canonical_client_ip`] unwrap to `0.0.0.0`).
+#[inline]
+pub fn is_effectively_unspecified_ip(ip: IpAddr) -> bool {
+    unwrap_ipv4_mapped(ip).is_unspecified()
 }
 
 /// Parses an IP address or socket address (including bracketed IPv6 like `[2001:db8::1]`
@@ -106,7 +119,7 @@ pub fn client_ip_from_xff(header: &str, trusted_hops: usize) -> Option<IpAddr> {
             .trim()
             .parse::<IpAddr>()
             .ok()
-            .filter(|ip| !is_effectively_unspecified(*ip))?;
+            .filter(|ip| !is_effectively_unspecified_ip(*ip))?;
         selected = Some(ip);
         count += 1;
     }
@@ -128,7 +141,7 @@ pub fn client_ip_from_xff_with_port(header: &str, trusted_hops: usize) -> Option
     let mut selected = None;
     let mut count = 0usize;
     for raw in header.rsplit(',').take(trusted_hops) {
-        let ip = parse_ip_or_socket_addr(raw).filter(|ip| !is_effectively_unspecified(*ip))?;
+        let ip = parse_ip_or_socket_addr(raw).filter(|ip| !is_effectively_unspecified_ip(*ip))?;
         selected = Some(ip);
         count += 1;
     }
@@ -202,7 +215,7 @@ fn parse_forwarded_element_ip(element: &str) -> Option<IpAddr> {
         raw_for
     };
 
-    parse_ip_or_socket_addr(unquoted).filter(|ip| !is_effectively_unspecified(*ip))
+    parse_ip_or_socket_addr(unquoted).filter(|ip| !is_effectively_unspecified_ip(*ip))
 }
 
 /// Extracts the client IP address from an RFC 7239 `Forwarded` header value by
@@ -251,6 +264,124 @@ pub fn sanitize_control_chars(input: &str) -> Cow<'_, str> {
         .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
         .collect();
     Cow::Owned(sanitized)
+}
+
+/// Escapes Unicode control characters (including ASCII `0x00..=0x1F`, `0x7F`,
+/// ANSI/ESC sequences, and Unicode C1 control codes `U+0080..=U+009F`) into
+/// printable log-safe escape sequences (`\n`, `\r`, `\t`, or `\u{...}`).
+///
+/// Returns a zero-copy [`Cow::Borrowed`] slice whenever `input` contains no
+/// Unicode control characters.
+pub fn escape_control_chars(input: &str) -> Cow<'_, str> {
+    if !input.chars().any(char::is_control) {
+        return Cow::Borrowed(input);
+    }
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(&mut escaped, "\\u{{{:x}}}", c as u32);
+            }
+            c => escaped.push(c),
+        }
+    }
+    Cow::Owned(escaped)
+}
+
+/// Compares two byte slices in constant time with respect to their contents
+/// (when their lengths match) to mitigate timing side-channel leaks on tokens,
+/// confirmation codes, and shared secrets.
+#[inline]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Default maximum accepted `Bearer` token byte length (4 KiB), aligned with
+/// `jwt::MAX_JWT_TOKEN_LEN`.
+pub const MAX_BEARER_TOKEN_LEN: usize = 4096;
+
+/// Extracts a `Bearer` token from an HTTP `Authorization` header value using
+/// case-insensitive scheme matching per RFC 7235 with a caller-specified maximum
+/// token byte length (`max_len`).
+///
+/// Returns `None` if the scheme is not `Bearer`, if the token is empty, contains
+/// internal whitespace, or exceeds `max_len`.
+///
+/// For servers that distinguish between "no `Authorization` header" and "malformed
+/// `Authorization` header" (e.g. optional-JWT routes that must still return `401` on
+/// invalid credentials), check header presence before calling this helper.
+pub fn extract_bearer_token_with_max_len(
+    authorization_header: &str,
+    max_len: usize,
+) -> Option<&str> {
+    let trimmed = authorization_header.trim();
+    if trimmed.len() < 7 {
+        return None;
+    }
+    let (scheme, rest) = trimmed.split_at(6);
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    if !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let token = rest.trim();
+    if token.is_empty()
+        || token.len() > max_len
+        || token.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some(token)
+}
+
+/// Extracts a `Bearer` token from an HTTP `Authorization` header value using
+/// case-insensitive scheme matching per RFC 7235 and the default
+/// [`MAX_BEARER_TOKEN_LEN`] (4 KiB) cap.
+///
+/// Always available even with `default-features = false` (no `jsonwebtoken`
+/// dependency required).
+pub fn extract_bearer_token(authorization_header: &str) -> Option<&str> {
+    extract_bearer_token_with_max_len(authorization_header, MAX_BEARER_TOKEN_LEN)
+}
+
+/// Applies `TCP_NODELAY` and optional OS-level TCP keep-alive probes (`time` and
+/// optional `interval`) to any TCP socket convertible into a [`socket2::SockRef`]
+/// (including both `std::net::TcpStream` and `tokio::net::TcpStream`).
+///
+/// Requires the optional `socket` Cargo feature (`socket2`, zero Tokio dependency).
+///
+/// # Errors
+///
+/// Returns an [`std::io::Error`] if `setsockopt` fails.
+#[cfg(feature = "socket")]
+pub fn configure_tcp_socket<'s>(
+    socket: impl Into<socket2::SockRef<'s>>,
+    nodelay: bool,
+    keepalive_time: Option<std::time::Duration>,
+    keepalive_interval: Option<std::time::Duration>,
+) -> std::io::Result<()> {
+    let sock_ref: socket2::SockRef<'s> = socket.into();
+    sock_ref.set_tcp_nodelay(nodelay)?;
+    if let Some(time) = keepalive_time {
+        let mut keepalive = socket2::TcpKeepalive::new().with_time(time);
+        if let Some(interval) = keepalive_interval {
+            keepalive = keepalive.with_interval(interval);
+        }
+        sock_ref.set_tcp_keepalive(&keepalive)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -435,5 +566,67 @@ mod tests {
         let sanitized = sanitize_control_chars(malicious);
         assert!(matches!(sanitized, Cow::Owned(_)));
         assert_eq!(sanitized, "role\u{FFFD}[31m_admin\u{FFFD}\u{FFFD}\u{FFFD}");
+
+        // escape_control_chars: zero-copy on clean text, escapes ASCII & Unicode C1 controls
+        let clean_esc = escape_control_chars("api.example.test");
+        assert!(matches!(clean_esc, Cow::Borrowed(_)));
+        assert_eq!(clean_esc, "api.example.test");
+
+        let esc = escape_control_chars("a\nb\rc\td\x1b\u{0085}e");
+        assert!(matches!(esc, Cow::Owned(_)));
+        assert_eq!(esc, "a\\nb\\rc\\td\\u{1b}\\u{85}e");
+    }
+
+    #[test]
+    fn test_unwrap_ipv4_mapped_and_effective_unspecified() {
+        assert_eq!(
+            unwrap_ipv4_mapped("::ffff:198.51.100.7".parse().unwrap()),
+            "198.51.100.7".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            unwrap_ipv4_mapped("2001:db8::1234:5678".parse().unwrap()),
+            "2001:db8::1234:5678".parse::<IpAddr>().unwrap()
+        );
+        assert!(is_effectively_unspecified_ip("0.0.0.0".parse().unwrap()));
+        assert!(is_effectively_unspecified_ip("::".parse().unwrap()));
+        assert!(is_effectively_unspecified_ip("::ffff:0.0.0.0".parse().unwrap()));
+        assert!(!is_effectively_unspecified_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_effectively_unspecified_ip("::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_constant_time_eq_and_core_bearer_extraction() {
+        assert!(constant_time_eq(b"secret-123", b"secret-123"));
+        assert!(!constant_time_eq(b"secret-123", b"secret-124"));
+        assert!(!constant_time_eq(b"secret-123", b"secret-12"));
+        assert!(constant_time_eq(b"", b""));
+
+        assert_eq!(extract_bearer_token("Bearer tok.en.1"), Some("tok.en.1"));
+        assert_eq!(extract_bearer_token("  bearer\ttok.en.1  "), Some("tok.en.1"));
+        assert_eq!(extract_bearer_token("Basic abc"), None);
+        assert_eq!(extract_bearer_token("Bearer a b"), None);
+        assert_eq!(extract_bearer_token_with_max_len("Bearer 12345", 4), None);
+        assert_eq!(extract_bearer_token_with_max_len("Bearer 1234", 4), Some("1234"));
+    }
+
+    #[cfg(feature = "socket")]
+    #[test]
+    fn test_configure_tcp_socket_applies_nodelay_and_keepalive() {
+        use std::time::Duration;
+        let sock = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .expect("create TCP socket");
+        configure_tcp_socket(
+            &sock,
+            true,
+            Some(Duration::from_secs(30)),
+            Some(Duration::from_secs(10)),
+        )
+        .expect("configure_tcp_socket should succeed");
+        assert!(sock.tcp_nodelay().expect("query tcp_nodelay"));
+        assert!(sock.keepalive().expect("query keepalive"));
     }
 }

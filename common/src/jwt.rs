@@ -23,7 +23,7 @@ use thiserror::Error;
 
 /// Maximum allowed serialized JWT length in bytes (4 KiB) to reject oversized
 /// payloads before base64 decoding or Ed25519 signature verification.
-pub const MAX_JWT_TOKEN_LEN: usize = 4096;
+pub const MAX_JWT_TOKEN_LEN: usize = crate::net::MAX_BEARER_TOKEN_LEN;
 
 /// Default maximum allowed remaining JWT lifetime (`exp - now`) in seconds (30 days).
 pub const DEFAULT_MAX_JWT_LIFETIME_SECS: u64 = 30 * 24 * 3600;
@@ -354,49 +354,7 @@ pub fn load_encoding_key(path: impl AsRef<Path>) -> Result<EncodingKey, JwtError
     encoding_key_from_pem(&pem)
 }
 
-/// Extracts a `Bearer` token from an HTTP `Authorization` header value using
-/// case-insensitive scheme matching per RFC 7235 with a caller-specified maximum
-/// token byte length (`max_len`).
-///
-/// Returns `None` if the scheme is not `Bearer`, if the token is empty, contains
-/// internal whitespace, or exceeds `max_len`.
-///
-/// For servers that distinguish between "no `Authorization` header" and "malformed
-/// `Authorization` header" (e.g. optional-JWT routes that must still return `401` on
-/// invalid credentials), check header presence before calling this helper.
-pub fn extract_bearer_token_with_max_len(
-    authorization_header: &str,
-    max_len: usize,
-) -> Option<&str> {
-    let trimmed = authorization_header.trim();
-    if trimmed.len() < 7 {
-        return None;
-    }
-    let (scheme, rest) = trimmed.split_at(6);
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return None;
-    }
-    if !rest.starts_with([' ', '\t']) {
-        return None;
-    }
-    let token = rest.trim();
-    if token.is_empty()
-        || token.len() > max_len
-        || token.bytes().any(|b| b.is_ascii_whitespace())
-    {
-        return None;
-    }
-    Some(token)
-}
-
-/// Extracts a `Bearer` token from an HTTP `Authorization` header value using
-/// case-insensitive scheme matching per RFC 7235 and the default [`MAX_JWT_TOKEN_LEN`] cap.
-///
-/// To align the length bound with a custom [`JwtVerifyOptions::with_max_token_len`],
-/// use [`extract_bearer_token_with_max_len`].
-pub fn extract_bearer_token(authorization_header: &str) -> Option<&str> {
-    extract_bearer_token_with_max_len(authorization_header, MAX_JWT_TOKEN_LEN)
-}
+pub use crate::net::{extract_bearer_token, extract_bearer_token_with_max_len};
 
 #[derive(Deserialize)]
 struct StandardClaimBounds {

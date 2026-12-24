@@ -258,19 +258,7 @@ impl fmt::Display for IpCidr {
 
 /// Unwraps IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to their canonical
 /// `IpAddr::V4` representation while preserving all 128 bits of native IPv6 addresses.
-#[inline]
-pub fn unwrap_ipv4_mapped(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-                IpAddr::V4(mapped_v4)
-            } else {
-                IpAddr::V6(v6)
-            }
-        }
-    }
-}
+pub use common::unwrap_ipv4_mapped;
 
 // ============================================================================
 //  Client IP Extraction & Decision Logic

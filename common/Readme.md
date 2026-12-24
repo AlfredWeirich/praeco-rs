@@ -36,12 +36,13 @@ Originally extracted from the [praeco-rs](https://github.com/AlfredWeirich/praec
 
 | Feature | Implies | Dependencies Added | Modules & Key Items |
 |---|---|---|---|
-| *(none — `default-features = false`)* | — | `thiserror` *(zero async / zero Tokio)* | `net` (`canonical_client_ip*`, `client_ip_from_xff*`, `client_ip_from_forwarded`, `sanitize_control_chars`), `config_path` |
+| *(none — `default-features = false`)* | — | `thiserror` *(zero async / zero Tokio)* | `net` (`canonical_client_ip*`, `unwrap_ipv4_mapped`, `is_effectively_unspecified_ip`, `client_ip_from_xff*`, `client_ip_from_forwarded`, `sanitize_control_chars`, `escape_control_chars`, `constant_time_eq`, `extract_bearer_token*`), `config_path` |
+| **`socket`** | — | `socket2` *(zero Tokio)* | `net`: `configure_tcp_socket` (`TCP_NODELAY` & `TCP_KEEPALIVE` for `std` / `tokio` `TcpStream`) |
 | **`proxy-protocol`** *(default)* | — | `tokio` (`io-util` only) | `proxy_protocol`: `encode_proxy_v2*`, `read_proxy_v2*`, `accept_optional_proxy_v2`, `PrefixedStream` |
 | **`x509`** | — | `rustls-pki-types`, `x509-parser` | `x509`: `X509Error`, `LeafCertMetadata`, single-pass `inspect_leaf_cert`, `parse_oid_components`, `load_cert_ders_*`, `extract_dns_sans`, `extract_custom_oids`, `extract_custom_oid_utf8_values` (incl. 128-bit UUID OIDs `2.25.*`), `extract_cert_validity_and_serial`, `cert_expires_within` |
 | **`crl`** *(default)* | `x509` | *(via `x509`)* | `crl`: `CrlValidationError`, `load_crls_from_pem`, `load_crls_file`, `check_crl_not_expired`, `CrlSummary`, `inspect_crls`, `extract_revoked_serials_from_crls`, `is_cert_serial_revoked` |
 | **`tls-inspect`** | — | `rustls` | `tls`: zero-copy `TlsNegotiationSummary` (+ `Display`), `is_pqc_kx_group`, `sanitize_alpn_bytes`, `cert_sha256_fingerprint` |
-| **`tls`** *(default)* | `tls-inspect` | `rustls-pki-types`, `webpki-roots` | `tls`: `TlsError`, `load_certs*`, `load_single_key*`, `load_certified_key*`, `build_root_store*`, `build_root_store_with_webpki*`, `build_tls_client_config*` |
+| **`tls`** *(default)* | `tls-inspect` | `rustls-pki-types`, `webpki-roots` | `tls`: `TlsError`, `load_certs*`, `load_single_key*`, `load_certified_key*`, `build_root_store*`, `build_root_store_with_webpki*`, `build_tls_client_config*`, and *(with `crl`)* single-pass server mTLS `build_client_cert_verifier` (`ClientCaSpec`, `ClientVerifierOptions`, `BuiltClientVerifier`) |
 | **`jwt`** *(default)* | — | `jsonwebtoken`, `serde` | `jwt`: `JwtError`, `Claims` (+ builders), `JwtVerifyOptions`, `extract_bearer_token*`, `load_*_key*`, `*_key_from_pem`, `sign_jwt*`, `verify_jwt*`, generic `sign_jwt_claims` / `verify_jwt_claims<T>` |
 | **`client`** *(default)* | `tls` | `hyper`, `hyper-rustls`, `hyper-util`, `tower`, `tracing` | `client`: TLS-instrumented `HttpsConnector` (`praeco::tls`), `ClientPoolConfig` (`http2_grpc()`, `low_latency()`, `.with_*`), `build_hyper_client` |
 | **`test-pki`** | — | `rcgen`, `tempfile`, `time` | `test_pki::TestPki`: ephemeral runtime CAs, dynamic `issue_server_cert`, `issue_client_cert_with_oids`, `encode_der_utf8_string`, `issue_crl`, and `generate_ed25519_keypair_pem` (no `openssl` CLI needed) |
