@@ -21,7 +21,7 @@ workspace = true
 
 [dependencies]
 dashmap = { workspace = true }
-praeco-common = { package = "praeco-common", version = "0.8", path = "../common", default-features = false }
+praeco-common = { package = "praeco-common", version = "0.8.1", path = "../common", default-features = false }
 thiserror = { workspace = true }
 
 # Optional HTTP/gRPC outlier status classification (zero Tokio/Tower)

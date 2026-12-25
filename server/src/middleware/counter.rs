@@ -1,6 +1,6 @@
 //! # Request Counter Middleware
 //!
-//! Maintains a global [`AtomicU64`](std::sync::atomic::AtomicU64) counter that
+//! Maintains a global [`AtomicU64`] counter that
 //! is incremented for every completed request. A log line is emitted at `INFO`
 //! level every **500** requests (and the very first request) to keep the output manageable
 //! while still providing periodic throughput feedback.

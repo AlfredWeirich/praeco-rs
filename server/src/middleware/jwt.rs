@@ -1,7 +1,7 @@
 //! # JWT Authentication Middleware
 //!
 //! Validates incoming requests against one or more Ed25519 public keys,
-//! extracts the [`Claims`](common::Claims) payload, and maps the contained
+//! extracts the [`Claims`] payload, and maps the contained
 //! OID strings to internal [`UserRole`](crate::configuration::UserRole)
 //! values.
 //!
@@ -10,7 +10,7 @@
 //! 1. Extract the `Authorization: Bearer <token>` header.
 //! 2. Verify the JWT signature against a list of [`DecodingKey`]s (supports
 //!    key rotation / multiple issuers).
-//! 3. Map the custom `oids` claim entries to [`UserRole`] variants using the
+//! 3. Map the custom `oids` claim entries to [`UserRole`](crate::configuration::UserRole) variants using the
 //!    global configuration's OID→role table.
 //! 4. Inject both the raw [`Claims`] and the resolved `Vec<UserRole>` into
 //!    the request's [extensions](hyper::Request::extensions) for downstream

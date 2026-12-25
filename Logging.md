@@ -26,7 +26,7 @@ When **all three sinks are disabled** (`log_stdout = false`, `log_dir` omitted, 
 | # | Mechanism | Location | Applies To | Live `SIGHUP` Reload? |
 | :--- | :--- | :--- | :--- | :---: |
 | **1** | **`RUST_LOG`** env var | Shell / systemd | `stdout` & `file_layer` (`praeco-rs` + `praeco-relay-server`); **highest global ceiling** | No (startup) |
-| **2** | **`-l` / `--log-level <LEVEL>`** | `./start_praeco.sh`, `./start_relay.sh` | Wrapper that sets `RUST_LOG` (including `praeco::tls=<LEVEL>`) | No (startup) |
+| **2** | **`-l` / `--log-level <LEVEL>`** | `./start_praeco.sh`, `./start_relay.sh` | Wrapper that sets `RUST_LOG` for `praeco_rs` / `praeco_relay_server`, the extracted `praeco_*` workspace library targets, and `praeco::tls=<LEVEL>` | No (startup) |
 | **3** | **Global `log_level`** (`trace`\|`debug`\|`info`\|`warn`\|`warning`\|`error`\|`off`) | Root `Config.toml` (`praeco-rs`) | Global fallback for `stdout` & `file_layer` **when `RUST_LOG` is unset** (default `"info"`); also inherited by `[[Server]]` blocks without their own `log_level` | Partial *(per-server inheritance updates live; global `EnvFilter` is startup-only)* |
 | **4** | **Per-Server `[[Server]].log_level`** | `Config.toml` / `conf.d/*.toml` (`praeco-rs`) | All server-scoped events (access logs, `TraceLayer`, `praeco::tls` handshakes) for that server via `PerServerLogFilter` | **Yes** |
 | **5** | **Per-Layer `[Server.Layers.Logger].level`** *(alias `log_level`)* | `Config.toml` / `conf.d/*.toml` (`praeco-rs`) | HTTP access logs emitted by that server's `"Logger"` middleware layer only (overrides `[[Server]].log_level` for access logs; requires `"Logger"` in `enabled`) | **Yes** |

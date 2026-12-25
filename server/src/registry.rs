@@ -1,7 +1,7 @@
 //! # Named In-Process Service Registry (`ServiceRegistry`)
 //!
 //! Allows applications embedding `praeco-rs` to register named in-process Tower
-//! services ([`BoxedCloneService`]) or [`WebRouter`](crate::web::WebRouter) instances
+//! services ([`BoxedCloneService`]) or `crate::web::WebRouter` instances
 //! and reference them declaratively from `Config.toml` via `service = "Web"`
 //! (`web_handler = "<name>"`) or `backend_type = "web"` (`handler = "<name>"`).
 //!
@@ -67,7 +67,7 @@ pub(crate) fn validate_handler_name(name: &str) -> Result<(), ServiceRegistryErr
 ///
 /// Holds the type-erased [`BoxedCloneService`] alongside optional default
 /// `Inspection` WAF allowlist rules ([`AllowedPathes`]) and `Rbac` role mappings
-/// derived automatically when registered via [`ServiceRegistry::register_web`].
+/// derived automatically when registered via `ServiceRegistry::register_web` (`web` feature).
 #[derive(Clone)]
 pub struct RegisteredService {
     pub(crate) service: BoxedCloneService,
@@ -129,7 +129,7 @@ impl ServiceRegistry {
     }
 
     /// Registers a raw [`BoxedCloneService`] (such as a custom Tower service or
-    /// Tonic gRPC router wrapped via [`crate::wrap_tonic_routes`]) under `name`
+    /// Tonic gRPC router wrapped via `crate::wrap_tonic_routes`) under `name`
     /// without default WAF or RBAC rules.
     ///
     /// # Errors

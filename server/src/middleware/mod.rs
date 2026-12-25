@@ -15,7 +15,7 @@
 //! |--------|-------|---------|
 //! | [`alt_svc`] | [`AltSvcLayer`] | Injects the `Alt-Svc` header to advertise HTTP/3. |
 //! | [`cache`] | [`CacheLayer`] | Process-wide W-TinyLFU HTTP response cache with cancellation-safe [`Singleflight`] and optional Dragonfly L2 (`cache::l2`, `cache::dragonfly`). |
-//! | [`compression`] | [`SrvCompressionLayer`] / [`SrvDecompressionLayer`] | Gzip/Brotli response compression and request decompression with bomb protection. |
+//! | [`compression`] | [`SrvCompressionLayer`](compression::SrvCompressionLayer) / [`SrvDecompressionLayer`](compression::SrvDecompressionLayer) | Gzip/Brotli response compression and request decompression with bomb protection. |
 //! | [`counter`] | [`CountingLayer`] | Atomic request counter with periodic logging. |
 //! | [`delay`] | [`DelayLayer`] | Artificial latency injection (testing / simulation). |
 //! | [`echo`] | — | Simple echo service (no layer; used as a base service). |
@@ -32,44 +32,24 @@
 
 // ── Sub-module declarations ──────────────────────────────────────────────────
 
-/// Internal admin & telemetry status and Prometheus metrics service.
 pub mod admin;
-/// Injects the `Alt-Svc` HTTP header to advertise HTTP/3 support.
 pub mod alt_svc;
-/// Process-wide W-TinyLFU HTTP response cache, cancellation-safe Singleflight, and optional Dragonfly L2 backend.
 pub mod cache;
-/// Gzip / Brotli response compression and request decompression.
 pub mod compression;
-/// Atomic request counter with periodic log output.
 pub mod counter;
-/// Artificial request delay for testing / latency simulation.
 pub mod delay;
-/// Simple echo service used for diagnostics and load testing.
 pub mod echo;
-/// Identity Provider end-service.
 pub mod idp;
-
-/// Regex-based request path inspection (allow-list enforcement).
 pub mod inspection;
-/// IPv4 and IPv6 CIDR allowlist / blocklist middleware.
 pub mod ip_filter;
-/// JWT bearer-token authentication middleware.
 pub mod jwt;
-/// Maximum request payload size enforcement.
 pub mod limit;
-/// Request/response logging with client metadata.
 pub mod logger;
-/// Rate limiting (simple fixed-window and token-bucket algorithms).
 pub mod rate_limiter;
-/// Fail-closed path- and method-based Role-Based Access Control middleware.
 pub mod rbac;
-/// Reverse-proxy routing service with URI rewriting and upstream pooling.
 pub mod router;
-/// Request timing / duration measurement.
 pub mod timing;
-/// Trace ID injection for observability.
 pub mod trace_id;
-/// Strict path sanitization and canonicalization (RFC 3986).
 pub mod path_sanitizer;
 
 // ── Convenience re-exports ───────────────────────────────────────────────────

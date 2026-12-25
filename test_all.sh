@@ -159,7 +159,10 @@ RUSTDOCFLAGS="-D warnings" cargo doc -p praeco-cli-runtime --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc -p praeco-web --no-default-features --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc -p praeco-web --no-default-features --features "router" --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc -p praeco-web --all-features --no-deps
-RUSTDOCFLAGS="-D warnings" cargo doc -p praeco-relay-server -p praeco-client -p praeco-jwt-creator -p praeco-cert-decoder --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc -p praeco-rs --no-default-features --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc -p praeco-rs --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc -p praeco-rs --all-features --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc -p praeco-relay-server -p praeco-reflection -p praeco-client -p praeco-jwt-creator -p praeco-cert-decoder --no-deps
 
 if [[ "$WITH_DRAGONFLY" == "true" ]]; then
     step "12/12 Live-Dragonfly-E2E & Chaos-Tests (#[ignore])"

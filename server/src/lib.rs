@@ -1,4 +1,5 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 //! # Server Library Crate Root
 //!
 //! This module defines the **core types** and the [`ConnectionHandler`] that
@@ -10,7 +11,7 @@
 //! |------|---------|
 //! | [`SrvBody`] / [`ServiceRespBody`] | Unified, boxed HTTP body type used throughout the service stack. |
 //! | [`BoxedCloneService`] | A type-erased, cloneable Tower service – the fully assembled middleware pipeline. |
-//! | [`H3Body`] | Adapter that bridges an HTTP/3 (QUIC) receive stream into a [`http_body::Body`]. |
+//! | `H3Body` | Adapter that bridges an HTTP/3 (QUIC) receive stream into a [`http_body::Body`]. |
 //! | [`ConnectionHandler`] | Per-connection glue: injects client metadata (IP, roles) and security headers. |
 //!
 //! ## Module re-exports
@@ -24,7 +25,7 @@
 //! - [`runner`] – Transport listeners (HTTP/1.1, H2, H3/QUIC), health checks, and tunnel client.
 //! - [`stack`] – Service stack assembly, TLS configuration builders, and stream runners.
 //! - [`tls_conf`] – TLS acceptor construction for `rustls`.
-//! - [`web`] *(feature `web`)* – Composable HTTP router, typed extractors, and WAF rule sync.
+//! - `web` *(feature `web`)* – Composable HTTP router, typed extractors, and WAF rule sync.
 
 #[cfg(feature = "http3")]
 use bytes::Buf;
@@ -45,23 +46,14 @@ use tower::Service;
 
 // ── Public Modules ───────────────────────────────────────────────────────────
 
-/// Server configuration, route parsing, and role definitions.
 pub mod configuration;
-/// Connection tracking and limits (global and per-IP).
 pub mod connection_tracker;
-/// Unified error type ([`SrvError`]) used across all layers.
 pub mod error;
-/// Tower middleware layers (logging, Alt-Svc header injection, routing, …).
 pub mod middleware;
-/// Named in-process service registry for hybrid `Config.toml` + embedded Rust handlers.
 pub mod registry;
-/// Transport listeners, active upstream health checks, and outbound relay tunnel runner.
 pub mod runner;
-/// Service stack assembly, TLS configuration builders, and stream runners.
 pub mod stack;
-/// TLS acceptor and `rustls` configuration helpers.
 pub mod tls_conf;
-/// Composable HTTP endpoint router and typed extractors (enabled via the `web` feature).
 #[cfg(feature = "web")]
 pub mod web;
 pub use common::Claims;
@@ -472,9 +464,9 @@ impl ConnectionHandler {
     ///
     /// # Role resolution logic
     ///
-    /// 1. Map every OID to a [`UserRole`] using [`Config::map_oid_to_role`].
-    /// 2. Filter out [`UserRole::Guest`] (the default/fallback role).
-    /// 3. If no meaningful roles remain, fall back to `[UserRole::Guest]`.
+    /// 1. Map every OID to a [`UserRole`] using [`ServerConfig::map_oid_to_role`](crate::configuration::ServerConfig::map_oid_to_role).
+    /// 2. Filter out [`UserRole::guest()`] (the default/fallback role).
+    /// 3. If no meaningful roles remain, fall back to `[UserRole::guest()]`.
     pub fn new(
         service: BoxedCloneService,
         addr: SocketAddr,
@@ -1085,7 +1077,7 @@ impl hyper::service::Service<Request<Incoming>> for ConnectionHandler {
 /// Manual [`Clone`] implementation for [`ConnectionHandler`].
 ///
 /// All fields are cheaply cloneable:
-/// - `inner_service` – [`BoxCloneService`] clones via an internal `Arc`.
+/// - `inner_service` – [`BoxedCloneService`] clones via an internal `Arc`.
 /// - `client_addr` – [`SocketAddr`] is `Copy`.
 /// - `client_roles` – [`Arc<Vec<UserRole>>`] is a pointer bump.
 impl Clone for ConnectionHandler {

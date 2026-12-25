@@ -8,7 +8,7 @@
 //! ## Policy Semantics (Fail-Closed)
 //!
 //! 1. Semicolon matrix parameters (`;` / `%3b`) are rejected immediately (`403 Forbidden`).
-//! 2. Paths are canonicalized with [`sanitize_and_normalize_path_cow`](crate::middleware::path_sanitizer::sanitize_and_normalize_path_cow)
+//! 2. Paths are canonicalized with [`sanitize_and_normalize_path_cow`]
 //!    before rule lookup.
 //! 3. Rules are matched in order: `"METHOD /exact"`, `"/exact"`, then longest prefix across
 //!    `"METHOD /prefix*"` and `"/prefix*"` (method-specific wins ties at equal prefix length).

@@ -173,7 +173,7 @@ if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
 fi
 
 LOG_LEVEL_UPPER=$(echo "$LOG_LEVEL" | tr '[:lower:]' '[:upper:]')
-export RUST_LOG="warn,praeco_rs=${LOG_LEVEL},praeco_rs::middleware::logger=${LOG_LEVEL_UPPER},praeco::tls=${LOG_LEVEL}"
+export RUST_LOG="warn,praeco_rs=${LOG_LEVEL},praeco_rs::middleware::logger=${LOG_LEVEL_UPPER},praeco_cli_runtime=${LOG_LEVEL},praeco_shield=${LOG_LEVEL},praeco_limits=${LOG_LEVEL},praeco_grpc_json=${LOG_LEVEL},praeco_cache=${LOG_LEVEL},praeco_web=${LOG_LEVEL},praeco_common=${LOG_LEVEL},praeco::tls=${LOG_LEVEL}"
 export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native}"
 
 cd "$ROOT_DIR"

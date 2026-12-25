@@ -2,7 +2,7 @@
 //!
 //! This module implements a lock-free, atomic **3-State Circuit Breaker**
 //! (`Closed` → `Open` → `HalfOpen`) and **Outlier Detection**
-//! for reverse-proxy upstream backends ([`UpstreamNode`](crate::configuration::UpstreamNode)).
+//! for reverse-proxy upstream backends ([`UpstreamNode`]).
 //!
 //! ## State Machine
 //!
@@ -37,7 +37,7 @@
 //!    probe request proves the backend has recovered.
 //! 3. **Fail-Safe Probe Guard**:
 //!    If a `HalfOpen` probe request is aborted before receiving a response (e.g.,
-//!    client disconnect), [`ProbeGuard`](crate::middleware::router::circuit_breaker::ProbeGuard)
+//!    client disconnect), [`ProbeGuard`]
 //!    automatically reverts the circuit back to `Open` on drop so the node can never
 //!    become permanently wedged in `HalfOpen`.
 //! 4. **Bounded Retry Buffering (`max_retry_buffer_bytes`)**:

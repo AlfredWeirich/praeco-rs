@@ -84,7 +84,7 @@ impl DynamicCertResolver {
     }
 
     /// Creates a [`DynamicCertResolver`] that prefers the hot-reloaded key from
-    /// the O(1) [`CERTIFIED_KEY_INDEX`] populated by
+    /// the O(1) `CERTIFIED_KEY_INDEX` populated by
     /// [`Config::update_global`](crate::configuration::Config::update_global) and falls
     /// back to `fallback_key` when no entry exists for `server_name`.
     pub fn with_fallback(server_name: &'static str, fallback_key: Arc<CertifiedKey>) -> Self {
@@ -403,7 +403,7 @@ pub fn warn_if_crl_expired(server_name: &str, crl_path: &str, crl_der: &[u8]) ->
 }
 
 /// Extracts custom PKI OIDs from a DER-encoded X.509 certificate using the
-/// globally configured `pki_base_oid` in [`Config::try_global`].
+/// globally configured `pki_base_oid` in [`Config::try_global`](crate::configuration::Config::try_global).
 ///
 /// Prefer [`extract_oids_from_cert_with_base`] when a per-server
 /// [`ServerConfig::parsed_pki_base_oid`](crate::configuration::ServerConfig::parsed_pki_base_oid)

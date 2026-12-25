@@ -5,7 +5,7 @@
 //! 1. [`Singleflight`] – A cancellation-safe async request coalescer. Concurrent callers
 //!    for the same key share a single decoupled worker task; dropping a single caller's
 //!    future does not cancel the work for remaining waiters, while dropping **all**
-//!    waiters cancels the worker via a [`CancellationToken`].
+//!    waiters cancels the worker via a `CancellationToken`.
 //! 2. [`SharedResponseCache`] + [`CacheLayer`] / [`CacheService`] – A process-wide,
 //!    byte-bounded W-TinyLFU HTTP response cache (`moka::sync::Cache`) shared across
 //!    every `[[Server]]` instance in the running `praeco-rs` process.
@@ -25,10 +25,8 @@
 //!   containing `_errors`), `Set-Cookie`, `Cache-Control: no-store`, `Vary: *`, uncovered
 //!   `Vary` headers, or payloads larger than `max_entry_bytes` are never stored in the cache.
 
-/// Optional L2 response cache backend abstractions, `PRC2` wire codec, and test cluster.
 #[cfg(feature = "cache-l2-dragonfly")]
 pub mod l2;
-/// Supervised Dragonfly/Redis L2 backend powered by `otp-actor`.
 #[cfg(feature = "cache-l2-dragonfly")]
 pub mod dragonfly;
 

@@ -910,7 +910,7 @@ pub struct L2StatusSnapshot {
     pub actor_health: &'static str,
 }
 
-/// Object-safe async backend trait decoupling [`SharedResponseCache`] from Dragonfly transport.
+/// Object-safe async backend trait decoupling [`crate::SharedResponseCache`] from Dragonfly transport.
 pub trait L2CacheBackend: Send + Sync + 'static {
     /// Looks up `key` in L2, verifies canonical remote generations and size bounds, and
     /// decodes the `PRC2` frame into a local [`CachedResponse`].

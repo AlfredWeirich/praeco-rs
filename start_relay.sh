@@ -175,7 +175,7 @@ if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
     RUN_ARGS+=("${EXTRA_ARGS[@]}")
 fi
 
-export RUST_LOG="warn,praeco_relay_server=${LOG_LEVEL},relay::data_plane=${LOG_LEVEL},relay::control_plane=${LOG_LEVEL},praeco::tls=${LOG_LEVEL}"
+export RUST_LOG="warn,praeco_relay_server=${LOG_LEVEL},relay::data_plane=${LOG_LEVEL},relay::control_plane=${LOG_LEVEL},praeco_cli_runtime=${LOG_LEVEL},praeco_limits=${LOG_LEVEL},praeco_common=${LOG_LEVEL},praeco::tls=${LOG_LEVEL}"
 export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native}"
 
 # Unter Linux (z.B. Ubuntu) erfordern Ports < 1024 (wie 443) Privilegien.

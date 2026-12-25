@@ -20,9 +20,9 @@
 //! 3. **OpenTelemetry Parent Context Attachment**:
 //!    - Extracts the W3C `TraceContext` from the request headers via the global
 //!      [`TextMapPropagator`](opentelemetry::propagation::TextMapPropagator) and
-//!      [`HeaderExtractor`](opentelemetry_http::HeaderExtractor).
+//!      [`HeaderExtractor`].
 //!    - Creates a dedicated [`tracing::Span`] and attaches the extracted context as its parent
-//!      via [`OpenTelemetrySpanExt::set_parent`](tracing_opentelemetry::OpenTelemetrySpanExt::set_parent)
+//!      via [`OpenTelemetrySpanExt::set_parent`]
 //!      **before** entering the span (as required by `tracing-opentelemetry`, which rejects
 //!      `set_parent` with `SetParentError::AlreadyStarted` once a span has been entered).
 //!    - Instruments the inner service future with this span (`Instrumented<S::Future>`, zero

@@ -5,7 +5,7 @@
 //! configuring TLS ([`build_rustls_config`], [`build_tunnel_tls_connector`]),
 //! and serving HTTP/1.1, HTTP/2, and Yamux-tunneled connections over arbitrary
 //! asynchronous streams ([`serve_http_connection`], [`serve_tls_connection`],
-//! [`run_tunnel_over_stream`]).
+//! `run_tunnel_over_stream` (`relay` feature)).
 //!
 //! Keeping these functions in the library crate decouples protocol and
 //! middleware orchestration from listener/signal management (`src/runner.rs`,
@@ -203,7 +203,7 @@ pub fn wrap_tonic_routes(routes: tonic::service::Routes) -> BoxedCloneService {
     .boxed_clone_sync()
 }
 
-/// Wraps an arbitrary custom `base_service` (e.g. a [`wrap_tonic_routes`]-adapted `tonic`
+/// Wraps an arbitrary custom `base_service` (e.g. a `wrap_tonic_routes`-adapted `tonic`
 /// server) with Praeco's complete middleware pipeline: configured [`apply_layers`],
 /// mandatory [`PathSanitizerLayer`], OpenTelemetry parent-context `TraceLayer`, and
 /// [`ServerMetrics`] request/response telemetry.

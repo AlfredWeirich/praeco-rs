@@ -111,7 +111,7 @@ pub struct AdminL2WriterQueueStatus {
     pub len: usize,
     /// Maximum configured mailbox capacity (`write_queue_capacity`).
     pub capacity: usize,
-    /// Currently reserved bytes in [`L2WriteBudget`].
+    /// Currently reserved bytes in `L2WriteBudget`.
     pub bytes_used: usize,
     /// Configured maximum byte budget (`max_write_queue_bytes`).
     pub max_bytes: usize,
@@ -123,7 +123,7 @@ pub struct AdminL2WriterQueueStatus {
 #[cfg(feature = "cache-l2-dragonfly")]
 #[derive(Debug, Clone, Serialize)]
 pub struct AdminCacheL2Status {
-    /// Whether an L2 cache backend is currently active on [`SharedResponseCache`].
+    /// Whether an L2 cache backend is currently active on [`crate::SharedResponseCache`].
     pub enabled: bool,
     /// Credential- and query-redacted Dragonfly/Redis endpoint URI.
     pub endpoint_redacted: Option<String>,
