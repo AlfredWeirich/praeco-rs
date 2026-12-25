@@ -18,7 +18,7 @@ In the `praeco-rs` ecosystem, this tool is essential for the zero-trust RBAC (Ro
 
 ```toml
 [dependencies]
-praeco-cert-decoder = "0.1.0"
+praeco-cert-decoder = "0.2.0"
 ```
 
 ## Example (CLI)

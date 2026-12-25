@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [0.1.0] - 2026-12-24
+## [0.2.0] - 2026-12-24
 
 Initial standalone release extracted from `praeco-rs` and `praeco-relay-server`.
 

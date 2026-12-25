@@ -20,12 +20,12 @@ Modular workspace decomposition into standalone crates (`praeco-limits`, `praeco
   * Added opt-in/default Cargo features `grpc`, `http3`, and `relay` alongside `cli`, `web`, `cache-l2-dragonfly`, and `cache-l2-chaos` (`default = ["cli", "grpc", "http3", "relay"]`). Library consumers and hybrid web apps using `default-features = false, features = ["cli", "web"]` (see `examples/hybrid_web_portal`) now compile with zero `tonic`, `prost`, `quinn`, `h3`, `yamux`, or `praeco-grpc-json` dependencies.
   * Added fail-closed `ServerConfig::finalize()` validation rejecting `grpc_passthrough` / `grpc_transcoding` / gRPC `aggregate` routes without `feature = "grpc"` and `[Server.tunnel]` without `feature = "relay"`.
 * **Standalone Ecosystem Crates Integrated into `praeco-rs`:**
-  * `praeco-limits 0.1.0`: Float-free `u64`-nanosecond GCRA & fixed-window rate limiters, RAII `ConnectionTracker`, body-aware `ConcurrencyLimitLayer`, and 3-state `CircuitState` / outlier helpers.
-  * `praeco-shield 0.1.0`: RFC 3986 `PathSanitizerLayer`, IPv4/IPv6 CIDR `IpFilterLayer`, streaming `MaxPayload` (`LimitedBody`), gzip/brotli decompression bomb guard, precomputed `SecurityHeadersLayer`, and W3C `traceparent` helpers.
-  * `praeco-grpc-json 0.1.0`: Dynamic JSON↔Protobuf codec, gRPC status mapping, and dual-version `v1`/`v1alpha` Server Reflection schema cache (`ReflectionSchemaCache`).
-  * `praeco-cache 0.1.0`: Cancellation-safe `Singleflight` request coalescer and O(1) lock-free `GenerationFences` with cardinality-capped namespace invalidation.
-  * `praeco-web 0.1.0`: Standalone, zero-proxy-runtime `WebRouter<S>`, typed extractors (`State`, `FromRef`, `Path`, `Query`, `Json`, `UserRoles`, `ClientOids`, `ClientSan`, `JwtClaims`, `TraceId`), identity extension types, `AllowedPathes`, and `BoxCloneSyncService`.
-  * `praeco-cli-runtime 0.1.0`: Shared collision-free dual stdout/file tracing (`FileFormatFields`), OTLP gRPC export, silent `NoSubscriber` mode, and `SIGINT`/`SIGTERM` bootstrap.
+  * `praeco-limits 0.2.0`: Float-free `u64`-nanosecond GCRA & fixed-window rate limiters, RAII `ConnectionTracker`, body-aware `ConcurrencyLimitLayer`, and 3-state `CircuitState` / outlier helpers.
+  * `praeco-shield 0.2.0`: RFC 3986 `PathSanitizerLayer`, IPv4/IPv6 CIDR `IpFilterLayer`, streaming `MaxPayload` (`LimitedBody`), gzip/brotli decompression bomb guard, precomputed `SecurityHeadersLayer`, and W3C `traceparent` helpers.
+  * `praeco-grpc-json 0.2.0`: Dynamic JSON↔Protobuf codec, gRPC status mapping, and dual-version `v1`/`v1alpha` Server Reflection schema cache (`ReflectionSchemaCache`).
+  * `praeco-cache 0.2.0`: Cancellation-safe `Singleflight` request coalescer and O(1) lock-free `GenerationFences` with cardinality-capped namespace invalidation.
+  * `praeco-web 0.2.0`: Standalone, zero-proxy-runtime `WebRouter<S>`, typed extractors (`State`, `FromRef`, `Path`, `Query`, `Json`, `UserRoles`, `ClientOids`, `ClientSan`, `JwtClaims`, `TraceId`), identity extension types, `AllowedPathes`, and `BoxCloneSyncService`.
+  * `praeco-cli-runtime 0.2.0`: Shared collision-free dual stdout/file tracing (`FileFormatFields`), OTLP gRPC export, silent `NoSubscriber` mode, and `SIGINT`/`SIGTERM` bootstrap.
 
 ### Fixed
 * **IPv4-Mapped Unspecified Socket Check in `rate_limiter.rs` (`D5`):** Replaced `ip.is_unspecified()` with `common::is_effectively_unspecified_ip(ip)` so `[::ffff:0.0.0.0]:0` peers with `trust_forwarded_headers = true` resolve `X-Forwarded-For` consistently with `IpFilter`.
