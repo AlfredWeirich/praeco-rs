@@ -34,12 +34,12 @@ categories = ["network-programming", "web-programming", "cryptography", "authent
 [workspace.dependencies]
 # Internal workspace crates
 common = { package = "praeco-common", version = "0.8.1", path = "common" }
-praeco-limits = { version = "0.1", path = "limits" }
-praeco-shield = { version = "0.1", path = "shield" }
-praeco-grpc-json = { version = "0.1", path = "grpc-json" }
-praeco-cli-runtime = { version = "0.1", path = "cli-runtime" }
-praeco-cache = { version = "0.1", path = "cache" }
-praeco-web = { version = "0.1", path = "web" }
+praeco-limits = { version = "0.2", path = "limits" }
+praeco-shield = { version = "0.2", path = "shield" }
+praeco-grpc-json = { version = "0.2", path = "grpc-json" }
+praeco-cli-runtime = { version = "0.2", path = "cli-runtime" }
+praeco-cache = { version = "0.2", path = "cache" }
+praeco-web = { version = "0.2", path = "web" }
 
 # Async runtime & core utilities
 tokio = { version = "1.49", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }

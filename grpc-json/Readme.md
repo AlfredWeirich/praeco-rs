@@ -38,11 +38,11 @@ Originally extracted from [praeco-rs](https://github.com/AlfredWeirich/praeco-rs
 ```toml
 # 1. Full default stack (codec + status mapping + dual v1/v1alpha reflection & TTL cache)
 [dependencies]
-praeco-grpc-json = "0.1"
+praeco-grpc-json = "0.2"
 
 # 2. Pure synchronous JSON <-> Protobuf gRPC codec only (zero Tokio / zero Tonic)
 [dependencies]
-praeco-grpc-json = { version = "0.1", default-features = false }
+praeco-grpc-json = { version = "0.2", default-features = false }
 ```
 
 ---

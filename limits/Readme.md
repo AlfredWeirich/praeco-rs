@@ -40,15 +40,15 @@ Originally extracted from [praeco-rs](https://github.com/AlfredWeirich/praeco-rs
 ```toml
 # 1. Full default stack (core + HTTP/gRPC outlier detection + Tower concurrency limiter)
 [dependencies]
-praeco-limits = "0.1"
+praeco-limits = "0.2"
 
 # 2. Pure synchronous core for L4 proxies / relays / custom servers (zero Tokio / zero Tower!)
 [dependencies]
-praeco-limits = { version = "0.1", default-features = false }
+praeco-limits = { version = "0.2", default-features = false }
 
 # 3. Core + HTTP/gRPC outlier classification without Tower
 [dependencies]
-praeco-limits = { version = "0.1", default-features = false, features = ["http-outlier"] }
+praeco-limits = { version = "0.2", default-features = false, features = ["http-outlier"] }
 ```
 
 ---
