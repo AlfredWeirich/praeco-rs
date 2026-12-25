@@ -11,6 +11,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.6.0] - 2026-12-25
+
+Migrated core limits, mTLS verifier, socket tuning, and CLI observability/shutdown bootstrap onto the shared modular Praeco library crates (`praeco-limits`, `praeco-cli-runtime`, `praeco-common 0.8.1`) and removed the legacy float `TokenBucket`.
+
+### Changed (Breaking Changes for `0.6.0`)
+* **Float-Free `u64` GCRA Rate Limiting & `ConnectionTracker` via `praeco-limits 0.1.0` (`src/limits.rs`, `src/lib.rs`, `Cargo.toml`):**
+  * Replaced the hand-rolled `f32` rate-limit table and connection tracker with `praeco_limits::KeyedGcraStore` (`SaturationPolicy::SharedOverflowBucket`) and `praeco_limits::ConnectionTracker` (`UnspecifiedIpPolicy::CountPerIp`), fixing the `max_per_ip == 0` empty-entry map growth bug.
+  * **Breaking:** Removed the legacy `f32` `TokenBucket` type from `praeco_relay_server`'s public API.
+* **Shared CLI Observability & Signal Bootstrap via `praeco-cli-runtime 0.1.0` (`src/main.rs`, `Cargo.toml`):**
+  * Delegated `FileFormatFields`, daily rolling file logging, OTLP gRPC export, silent `NoSubscriber` mode, and `SIGINT`/`SIGTERM` shutdown waiting to `praeco-cli-runtime`, removing 6 direct OpenTelemetry/tracing-subscriber dependencies from `relay-server/Cargo.toml`.
+* **Deduplicated mTLS Verifier, Log Escaping & Socket Options via `praeco-common 0.8.1` (`src/tls.rs`, `src/protocol.rs`, `src/lib.rs`):**
+  * Migrated `setup_mtls_acceptor*` to `common::tls::build_client_cert_verifier`, `sanitize_log_str` to `common::escape_control_chars`, and `TCP_NODELAY` / `TCP_KEEPALIVE` configuration to `common::configure_tcp_socket` (removing the direct `socket2` dependency).
+
+---
+
 ## [0.5.3] - 2026-12-22
 
 ### Added

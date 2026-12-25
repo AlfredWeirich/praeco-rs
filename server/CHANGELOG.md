@@ -11,6 +11,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.11.0] - 2026-12-25
+
+Modular workspace decomposition into standalone crates (`praeco-limits`, `praeco-shield`, `praeco-grpc-json`, `praeco-cache`, `praeco-web`, `praeco-cli-runtime`), granular Cargo feature flags (`grpc`, `http3`, `relay`, `web`, `cli`), and removal of legacy compatibility wrappers.
+
+### Added
+* **Granular Cargo Features (`Cargo.toml`, `src/configuration/mod.rs`, `src/stack.rs`, `src/runner.rs`, `src/middleware/router/`):**
+  * Added opt-in/default Cargo features `grpc`, `http3`, and `relay` alongside `cli`, `web`, `cache-l2-dragonfly`, and `cache-l2-chaos` (`default = ["cli", "grpc", "http3", "relay"]`). Library consumers and hybrid web apps using `default-features = false, features = ["cli", "web"]` (see `examples/hybrid_web_portal`) now compile with zero `tonic`, `prost`, `quinn`, `h3`, `yamux`, or `praeco-grpc-json` dependencies.
+  * Added fail-closed `ServerConfig::finalize()` validation rejecting `grpc_passthrough` / `grpc_transcoding` / gRPC `aggregate` routes without `feature = "grpc"` and `[Server.tunnel]` without `feature = "relay"`.
+* **Standalone Ecosystem Crates Integrated into `praeco-rs`:**
+  * `praeco-limits 0.1.0`: Float-free `u64`-nanosecond GCRA & fixed-window rate limiters, RAII `ConnectionTracker`, body-aware `ConcurrencyLimitLayer`, and 3-state `CircuitState` / outlier helpers.
+  * `praeco-shield 0.1.0`: RFC 3986 `PathSanitizerLayer`, IPv4/IPv6 CIDR `IpFilterLayer`, streaming `MaxPayload` (`LimitedBody`), gzip/brotli decompression bomb guard, precomputed `SecurityHeadersLayer`, and W3C `traceparent` helpers.
+  * `praeco-grpc-json 0.1.0`: Dynamic JSON↔Protobuf codec, gRPC status mapping, and dual-version `v1`/`v1alpha` Server Reflection schema cache (`ReflectionSchemaCache`).
+  * `praeco-cache 0.1.0`: Cancellation-safe `Singleflight` request coalescer and O(1) lock-free `GenerationFences` with cardinality-capped namespace invalidation.
+  * `praeco-web 0.1.0`: Standalone, zero-proxy-runtime `WebRouter<S>`, typed extractors (`State`, `FromRef`, `Path`, `Query`, `Json`, `UserRoles`, `ClientOids`, `ClientSan`, `JwtClaims`, `TraceId`), identity extension types, `AllowedPathes`, and `BoxCloneSyncService`.
+  * `praeco-cli-runtime 0.1.0`: Shared collision-free dual stdout/file tracing (`FileFormatFields`), OTLP gRPC export, silent `NoSubscriber` mode, and `SIGINT`/`SIGTERM` bootstrap.
+
+### Fixed
+* **IPv4-Mapped Unspecified Socket Check in `rate_limiter.rs` (`D5`):** Replaced `ip.is_unspecified()` with `common::is_effectively_unspecified_ip(ip)` so `[::ffff:0.0.0.0]:0` peers with `trust_forwarded_headers = true` resolve `X-Forwarded-For` consistently with `IpFilter`.
+
+### Changed (Breaking Library API Changes for `0.11.0`)
+* **`default-features = false` Minimal Surface:** Library consumers using `default-features = false` must explicitly enable `grpc`, `http3`, or `relay` when using gRPC routing/Tonic wrapping, HTTP/3 QUIC listeners, or outbound relay tunnels.
+* **`praeco_rs::web` Backed by `praeco-web` (`src/web.rs`, `src/error.rs`, `src/registry.rs`):**
+  * Re-exports `praeco_web::WebRouter` (operating on `WebBody` / `WebError`) directly so external business-logic crates can build routers depending solely on `praeco-web` and register them directly via `ServiceRegistry::register_web(...)`.
+  * Raw request extractors in `WebRouter` handlers now take `Request<praeco_rs::web::WebBody>` instead of `Request<SrvBody>`; callers mounting a `WebRouter` directly into `build_service_stack_with_base` use `router.into_srv_service()` (`WebRouterExt`) or `praeco_rs::web::into_srv_service(router)`.
+* **`praeco_rs::connection_tracker` Simplified (`src/connection_tracker.rs`):** Directly re-exports `praeco_limits::{AcquireError, ConnectionGuard, ConnectionTracker}` (`#[non_exhaustive] AcquireError`, `connections_for_ip(IpAddr) -> usize`) and replaces `ConnectionTracker::with_server_name(...)` with `praeco_rs::connection_tracker::for_server(...)`.
+* **Removed `praeco_rs::middleware::security_headers` Submodule & `middleware::limit::build_503_response`:** `SecurityHeadersLayer`, `SecurityHeadersService`, and `SecurityHeadersFuture` are now re-exported directly from `praeco_rs::middleware` via `praeco-shield`.
+* Upgraded to `praeco-common 0.8.1` (`build_client_cert_verifier`, `configure_tcp_socket`, `constant_time_eq`, `is_effectively_unspecified_ip`).
+
+---
+
 ## [0.10.0] - 2026-12-22
 
 Upgrade to `praeco-common 0.8.0` (with typed `thiserror` TLS/JWT/X.509 APIs and deduplicated certificate/CRL/Bearer parsing), plus HTTP/2 & HTTP/3 reverse-proxy interoperability fixes, per-server `log_level` / `log_stdout` controls, and `SecurityHeaders.preserve_upstream`.

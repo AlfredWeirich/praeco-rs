@@ -393,7 +393,8 @@ let router = WebRouter::new()
 //    cfg.allowed_pathes = Some(router.allowed_pathes());
 //    cfg.rbac           = Some(router.rbac_rules());
 // 2. Wrap the router (as Tower base service) in Praeco's hardened middleware pipeline:
-//    let stack = praeco_rs::build_service_stack_with_base(&cfg, router.into_service())?;
+//    use praeco_rs::web::WebRouterExt;
+//    let stack = praeco_rs::build_service_stack_with_base(&cfg, router.into_srv_service())?;
 // 3. Start HTTPS (HTTP/1.1 + HTTP/2) + HTTP/3 (QUIC) listener (see examples/https_web_server/src/bootstrap.rs):
 //    praeco_rs::start_single_server(cfg, cancel_token, Arc::new(ArcSwap::from_pointee(stack))).await?;
 ```
@@ -740,15 +741,26 @@ log_dir = "logs"
 
 ## 10. Workspace Crates
 
-This repository is organized as a Cargo workspace containing `praeco-rs` and companion crates/tools:
+This repository is organized as a modular Cargo workspace containing `praeco-rs`, the SNI Relay Server, and reusable standalone library crates:
 
-* [`server/` (`praeco-rs`)](server/Cargo.toml) – Core Zero-Trust API Gateway, library crate (`runner` + `stack` + optional `web` router), and CLI binary.
+### Core Gateway & Runtime Binaries
+* [`server/` (`praeco-rs`)](server/Cargo.toml) – Core Zero-Trust API Gateway, library crate (`runner` + `stack` + optional `web` router), and CLI binary with granular Cargo features (`default = ["cli", "grpc", "http3", "relay"]`, plus opt-in `web`, `cache-l2-dragonfly`, `cache-l2-chaos`).
 * [`relay-server/` (`praeco-relay-server`)](relay-server/README.md) – Standalone Layer-4 SNI Relay Server for outbound zero-trust reverse tunnels (`yamux` + `PROXY v2`).
-* [`common/` (`praeco-common`)](common/Readme.md) – Standalone Zero-Trust Rust toolkit with typed `thiserror` errors (zero `anyhow`): pure synchronous networking core (`net`, `config_path`), optional `proxy-protocol` (HAProxy v2), `x509` (single-pass leaf inspection & 128-bit UUID OIDs), `crl`, `tls-inspect` / `tls` (file & in-memory PEM + PQC), `client` (Hyper 1.x pool), `jwt` (Ed25519 + key rotation), and `test-pki` ephemeral runtime PKI.
+
+### Standalone Reusable Library Crates
+* [`common/` (`praeco-common`)](common/Readme.md) – Zero-Trust networking, TLS/PQC, X.509/CRL, Ed25519 JWT, OS socket tuning (`socket`), HAProxy PROXY Protocol v2, and ephemeral `test-pki` toolkit with typed `thiserror` errors (zero `anyhow`).
+* [`limits/` (`praeco-limits`)](limits/Readme.md) – Float-free `u64`-nanosecond GCRA & fixed-window rate limiters, RAII global/per-IP `ConnectionTracker`, 3-state lock-free `CircuitBreaker` + EMA latency, and body-aware Tower `ConcurrencyLimitLayer`.
+* [`shield/` (`praeco-shield`)](shield/Readme.md) – Edge HTTP security primitives and Tower middleware: RFC 3986 path sanitizer, IPv4/IPv6 CIDR filter, streaming `MaxPayload`, gzip/brotli decompression bomb guard, precomputed `SecurityHeadersLayer`, and W3C `traceparent` helpers.
+* [`grpc-json/` (`praeco-grpc-json`)](grpc-json/Readme.md) – Dynamic JSON↔Protobuf gRPC framing codec, gRPC-to-HTTP status mapping, and dual-version `v1`/`v1alpha` Server Reflection schema cache (`ReflectionSchemaCache`).
+* [`cache/` (`praeco-cache`)](cache/Readme.md) – Zero-HTTP async caching primitives: cancellation-safe `Singleflight` request coalescing and O(1) lock-free `GenerationFences` with bounded-memory namespace invalidation.
+* [`web/` (`praeco-web`)](web/Readme.md) – Lightweight, zero-proxy-runtime HTTP handler SDK (`WebRouter<S>`, `State<S>`, `FromRef`, `Path`, `Query`, `Json`, mTLS/JWT/RBAC extractors, `AllowedPathes`, `BoxCloneSyncService`) usable directly inside `praeco_rs::ServiceRegistry`.
+* [`cli-runtime/` (`praeco-cli-runtime`)](cli-runtime/Readme.md) – Shared CLI observability and lifecycle bootstrap (`FileFormatFields`, daily rolling file logs, OTLP gRPC export, silent `NoSubscriber` mode, and `SIGINT`/`SIGTERM` shutdown).
+
+### Tools & Examples
 * [`client/` (`praeco-client`)](client/Readme.md) – High-performance HTTP/2, HTTP/3 (QUIC), and gRPC load/test client with mTLS support.
 * [`jwt_creator/`](jwt_creator/Readme.md) – CLI utility for generating Ed25519 keys and signing test JWTs.
 * [`cert_decoder/`](cert_decoder/Readme.md) – Helper tool to inspect X.509 certificates and custom PKI OIDs.
 * [`grpc_reflection/`](grpc_reflection/Readme.md) – Example gRPC backend with Server Reflection for testing JSON-to-gRPC transcoding.
-* [`examples/https_web_server/`](examples/https_web_server/README.md) – Standalone embedded HTTPS + HTTP/3 web server example using `praeco-rs` with `features = ["web"]`, `RbacLayer` (mTLS / `OptionalJwt`), and no `Config.toml`.
-* [`examples/hybrid_web_portal/`](examples/hybrid_web_portal/src/main.rs) – Hybrid `Config.toml` + in-process `WebRouter` portal example combining `static_files`, `redirect`, `mock`, `web` (`State<OrderStore>`), and `/_admin` (see also [ReadmeWeb.md](ReadmeWeb.md)).
+* [`examples/https_web_server/`](examples/https_web_server/README.md) – Standalone embedded HTTPS + HTTP/3 web server example using `praeco-rs` with `default-features = false, features = ["web"]`, `RbacLayer` (mTLS / `OptionalJwt`), and no `Config.toml`.
+* [`examples/hybrid_web_portal/`](examples/hybrid_web_portal/src/main.rs) – Hybrid `Config.toml` + in-process `WebRouter` portal example (`default-features = false, features = ["cli", "web"]`) combining `static_files`, `redirect`, `mock`, `web` (`State<OrderStore>`), and `/_admin` (see also [ReadmeWeb.md](ReadmeWeb.md)).
 * [`server/examples/aggregate_fanout/`](server/examples/aggregate_fanout/README.md) – Standalone `backend_type = "aggregate"` fan-out gateway example combining gRPC-transcoding (via Reflection) and REST sub-targets.

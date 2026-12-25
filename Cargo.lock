@@ -2172,7 +2172,7 @@ dependencies = [
 
 [[package]]
 name = "praeco-reflection"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "bytes",
  "clap",
@@ -2197,7 +2197,7 @@ dependencies = [
 
 [[package]]
 name = "praeco-relay-server"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "dashmap",
@@ -2219,7 +2219,7 @@ dependencies = [
 
 [[package]]
 name = "praeco-rs"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "arc-swap",

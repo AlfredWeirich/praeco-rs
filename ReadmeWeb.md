@@ -362,7 +362,7 @@ Und im laufenden Betrieb prüft `kill -HUP <pid>` zuerst per **Dry-Run** alle `C
 `WebRouter<S = ()>` verankert den State-Typ `S` direkt im Typ-System:
 
 1. **Zero-Lookup pro Request:** `State<S>` macht kein `HashMap<TypeId, ...>`-Lookup in `req.extensions()`. Stattdessen wird `state.clone()` direkt an die Handler-Closure gereicht — bei `Arc<T>` ist das genau **ein atomares Refcount-Inkrement (`O(1)`)**.
-2. **Kein vergessenes `.with_state(...)` in Produktion:** Sowohl [`WebRouter::into_service()`](server/src/web.rs) als auch [`ServiceRegistry::register_web(...)`](server/src/registry.rs) akzeptieren **ausschließlich `WebRouter<()>`**. Verlangt auch nur ein Handler `State<MyState>` und du vergisst `.with_state(my_state)`, schlägt bereits `cargo build` fehl — nicht erst der produktive Request mit `500 Internal Server Error`.
+2. **Kein vergessenes `.with_state(...)` in Produktion:** Sowohl [`WebRouter::into_service()`](web/src/router.rs) / [`WebRouterExt::into_srv_service()`](server/src/web.rs) als auch [`ServiceRegistry::register_web(...)`](server/src/registry.rs) akzeptieren **ausschließlich `WebRouter<()>`**. Verlangt auch nur ein Handler `State<MyState>` und du vergisst `.with_state(my_state)`, schlägt bereits `cargo build` fehl — nicht erst der produktive Request mit `500 Internal Server Error`.
 3. **Radix-Trees bleiben unberührt:** Intern speichert `WebRouter<S>` in `matchit::Router<usize>` nur Handler-Indizes. Der Aufruf `.with_state(state)` verschiebt `routes`, `waf_rules` und `rbac_rules` ohne Neuaufbau in `WebRouter<()>`.
 4. **Thread-sichere Architektur-Muster für `S`:**
    - **Nur lesend / Pools:** `#[derive(Clone)] struct AppState { pool: PgPool, issuer: Arc<str> }` direkt übergeben (oder `Arc<AppState>`).
@@ -758,7 +758,7 @@ sequenceDiagram
 | `ClientSan` | `FromRequestParts` + `FromRequest` | mTLS Subject Alternative Name aus `Extensions` | Vor Body-Extraktor oder allein/hinten |
 | `ClientOids` | `FromRequestParts` + `FromRequest` | Rohe X.509-OIDs (mTLS oder JWT) aus `Extensions` | Vor Body-Extraktor oder allein/hinten |
 | `Json<T>` | `FromRequest` *(+ `IntoResponse`)* | Request-Body als JSON via `serde_json` | **Zwingend letztes Argument** |
-| `Request<SrvBody>` | `FromRequest` | Roher Hyper-Request inkl. Body | **Zwingend letztes Argument** |
+| `Request<WebBody>` | `FromRequest` | Roher HTTP-Request inkl. Body (`praeco_web::WebBody`) | **Zwingend letztes Argument** |
 
 ### B. `WebRouter<S = ()>` & `ServiceRegistry`-APIs
 
@@ -771,7 +771,8 @@ sequenceDiagram
 | `.get_with_waf_and_roles`, `.post_with_waf_and_roles`, `.route_with_waf_and_roles` | Registriert Route + explizite WAF-Regex + RBAC-Rollen. |
 | `.with_state(state: S) -> WebRouter<()>` | Bindet gemeinsamen State compile-time-sicher an alle Routen dieses Routers. |
 | `.allowed_pathes(&self)` / `.rbac_rules(&self)` | Exportiert abgeleitete `[Server.AllowedPathes]` bzw. `[Server.rbac]`. |
-| `.into_service(self) -> BoxedCloneService` | Wandelt `WebRouter<()>` in einen `BoxedCloneService` um (z. B. für `build_service_stack_with_base`). |
+| `.into_service(self) -> BoxedWebService` | Wandelt `WebRouter<()>` in einen eigenständigen Tower-`BoxedWebService` (`praeco-web`) um. |
+| `.into_srv_service(self) -> BoxedCloneService` *(via `praeco_rs::web::WebRouterExt`)* | Wandelt `WebRouter<()>` in einen `praeco_rs::BoxedCloneService` um (z. B. für `build_service_stack_with_base`). |
 | `ServiceRegistry::register_web(&mut self, name, router: WebRouter)` | Registriert `WebRouter<()>` inkl. Standard-WAF/-RBAC-Regeln unter `name`. |
 | `ServiceRegistry::register_service(&mut self, name, svc)` / `register_service_with_rules(...)` | Registriert beliebigen Tower- oder Tonic-gRPC-`BoxedCloneService`. |
 | `run_cli_with_registry(registry)` *(Feature `cli`)* | Komplette CLI-/Logging-/Listener-/Shutdown- & `SIGHUP`-Dry-Run-Orchestrierung. |
