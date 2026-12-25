@@ -1,4 +1,5 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 //! # `praeco-cli-runtime` — Shared CLI Observability & Lifecycle Bootstrap
 //!
 //! Shared CLI process bootstrap used by `praeco-rs` and `praeco-relay-server`:
@@ -596,5 +597,15 @@ mod tests {
 
         assert!(matches!(build_sampler(1.0), Sampler::AlwaysOn));
         assert!(matches!(build_sampler(0.5), Sampler::ParentBased(_)));
+    }
+}
+
+#[cfg(test)]
+mod error_trait_tests {
+    fn assert_error_bounds<E: std::error::Error + Send + Sync + 'static>() {}
+
+    #[test]
+    fn all_domain_errors_are_std_error_send_sync_static() {
+        assert_error_bounds::<crate::CliRuntimeError>();
     }
 }

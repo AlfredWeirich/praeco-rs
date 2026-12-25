@@ -1076,61 +1076,64 @@ impl<S> WebRouter<S> {
     }
 }
 
+async fn dispatch_raw(
+    routes: &HashMap<Method, matchit::Router<usize>>,
+    handlers: &[BoxedStatefulHandler<()>],
+    mut req: Request<WebBody>,
+) -> Result<Response<WebBody>, WebError> {
+    let matched_route = routes
+        .get(req.method())
+        .and_then(|router| router.at(req.uri().path()).ok())
+        .map(|matched| {
+            let params: HashMap<String, String> = matched
+                .params
+                .iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            (*matched.value, params)
+        });
+
+    if let Some((route_id, params)) = matched_route {
+        let Some(handler) = handlers.get(route_id).cloned() else {
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error\n");
+        };
+        req.extensions_mut().insert(PathParams(params));
+        return handler(req, ()).await;
+    }
+
+    // Check if another HTTP method matches the same path -> 405 Method Not Allowed
+    let method = req.method();
+    let path = req.uri().path();
+    let mut allowed: Vec<&str> = routes
+        .iter()
+        .filter(|(m, _)| *m != method)
+        .filter_map(|(m, router)| router.at(path).ok().map(|_| m.as_str()))
+        .collect();
+
+    if !allowed.is_empty() {
+        allowed.sort_unstable();
+        let allow_header = allowed.join(", ");
+        return build_text_response_with_header(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Method Not Allowed\n",
+            header::ALLOW,
+            &allow_header,
+        );
+    }
+
+    text_response(StatusCode::NOT_FOUND, "Not Found\n")
+}
+
 impl WebRouter<()> {
     /// Converts this router into a standalone [`BoxedWebService`].
     #[must_use]
     pub fn into_service(self) -> BoxedWebService {
         let routes = Arc::new(self.routes);
         let handlers = Arc::new(self.handlers);
-        tower::service_fn(move |mut req: Request<WebBody>| {
+        crate::service::service_fn(move |req: Request<WebBody>| {
             let routes = Arc::clone(&routes);
             let handlers = Arc::clone(&handlers);
-            async move {
-                let matched_route = routes
-                    .get(req.method())
-                    .and_then(|router| router.at(req.uri().path()).ok())
-                    .map(|matched| {
-                        let params: HashMap<String, String> = matched
-                            .params
-                            .iter()
-                            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                            .collect();
-                        (*matched.value, params)
-                    });
-
-                if let Some((route_id, params)) = matched_route {
-                    let Some(handler) = handlers.get(route_id).cloned() else {
-                        return text_response(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "Internal Server Error\n",
-                        );
-                    };
-                    req.extensions_mut().insert(PathParams(params));
-                    return handler(req, ()).await;
-                }
-
-                // Check if another HTTP method matches the same path -> 405 Method Not Allowed
-                let method = req.method();
-                let path = req.uri().path();
-                let mut allowed: Vec<&str> = routes
-                    .iter()
-                    .filter(|(m, _)| *m != method)
-                    .filter_map(|(m, router)| router.at(path).ok().map(|_| m.as_str()))
-                    .collect();
-
-                if !allowed.is_empty() {
-                    allowed.sort_unstable();
-                    let allow_header = allowed.join(", ");
-                    return build_text_response_with_header(
-                        StatusCode::METHOD_NOT_ALLOWED,
-                        "Method Not Allowed\n",
-                        header::ALLOW,
-                        &allow_header,
-                    );
-                }
-
-                text_response(StatusCode::NOT_FOUND, "Not Found\n")
-            }
+            async move { dispatch_raw(&routes, &handlers, req).await }
         })
         .boxed_clone_sync()
     }
@@ -1149,14 +1152,16 @@ impl WebRouter<()> {
         FIn: Fn(E) -> WebError + Copy + Send + Sync + 'static,
         FOut: Fn(WebError) -> E + Copy + Send + Sync + 'static,
     {
-        use tower::ServiceExt as _;
-
-        let inner = self.into_service();
-        tower::service_fn(move |req: Request<BoxBody<Bytes, E>>| {
-            let svc = inner.clone();
+        let routes = Arc::new(self.routes);
+        let handlers = Arc::new(self.handlers);
+        crate::service::service_fn(move |req: Request<BoxBody<Bytes, E>>| {
+            let routes = Arc::clone(&routes);
+            let handlers = Arc::clone(&handlers);
             async move {
                 let mapped_req = req.map(move |body| body.map_err(map_in).boxed());
-                let resp = svc.oneshot(mapped_req).await.map_err(map_out)?;
+                let resp = dispatch_raw(&routes, &handlers, mapped_req)
+                    .await
+                    .map_err(map_out)?;
                 Ok(resp.map(move |body| body.map_err(map_out).boxed()))
             }
         })

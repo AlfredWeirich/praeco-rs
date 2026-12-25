@@ -52,7 +52,7 @@ pub use circuit_breaker::{is_grpc_outlier_response, is_outlier_status};
 #[cfg(feature = "tower")]
 pub use concurrency::{
     ConcurrencyLimitFuture, ConcurrencyLimitLayer, ConcurrencyLimitService, ConcurrencyMetrics,
-    PermitBody,
+    ConcurrencyRespBody, PermitBody,
 };
 
 pub use conn_tracker::{

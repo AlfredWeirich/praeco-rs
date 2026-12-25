@@ -142,6 +142,9 @@ pub fn encode_json_to_grpc_frame(
         .input()
         .deserialize(&mut deserializer)
         .map_err(|e| TranscodeError::InvalidJson(e.to_string()))?;
+    deserializer
+        .end()
+        .map_err(|e| TranscodeError::InvalidJson(e.to_string()))?;
 
     let encoded_len = dynamic_msg.encoded_len();
     let payload_len_u32 = u32::try_from(encoded_len)
@@ -285,6 +288,16 @@ mod tests {
         let json = decode_grpc_frame_to_json_by_name(&pool, svc, method, &frame).unwrap();
         let val: serde_json::Value = serde_json::from_slice(&json).unwrap();
         assert_eq!(val["text"], "hello");
+
+        // Trailing garbage / smuggled extra JSON objects must fail closed.
+        assert!(matches!(
+            encode_json_to_grpc_frame_by_name(&pool, svc, method, br#"{"text":"hi"} trailing"#),
+            Err(TranscodeError::InvalidJson(_))
+        ));
+        assert!(matches!(
+            encode_json_to_grpc_frame_by_name(&pool, svc, method, br#"{"text":"a"}{"text":"b"}"#),
+            Err(TranscodeError::InvalidJson(_))
+        ));
     }
 
     #[test]

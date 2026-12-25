@@ -2,7 +2,7 @@
 
 [![Crates.io](https://img.shields.io/crates/v/praeco-cache.svg)](https://crates.io/crates/praeco-cache)
 [![Docs.rs](https://docs.rs/praeco-cache/badge.svg)](https://docs.rs/praeco-cache)
-[![License](https://img.shields.io/crates/l/praeco-cache.svg)](../LICENSE)
+[![License](https://img.shields.io/crates/l/praeco-cache.svg)](https://github.com/AlfredWeirich/praeco-rs/blob/main/LICENSE-MIT)
 
 Protocol-agnostic, zero-HTTP async caching primitives extracted from [`praeco-rs`](https://github.com/AlfredWeirich/praeco-rs): cancellation-safe [`Singleflight`] request coalescing and O(1) lock-free [`GenerationFences`] for bounded-memory cache invalidation.
 
@@ -21,7 +21,7 @@ Protocol-agnostic, zero-HTTP async caching primitives extracted from [`praeco-rs
 
 ## Design Principles
 
-- **Zero HTTP/framework coupling** — Depends only on `dashmap`, `thiserror`, `tokio` (`rt`, `sync`), and `tokio-util`.
+- **Zero HTTP/framework coupling** — Depends only on `dashmap`, `thiserror`, `tokio` (`macros`, `rt`, `sync`), and `tokio-util`.
 - **Zero-copy follower fallback (`work_with_input`)** — Only the leader consumes its `input`; followers receive their original `input` back in `CoalescedResult::Follower(result, input)` in case the leader's result turns out not to be shareable (e.g. `Cache-Control: no-store`).
 - **Fail-safe concurrency** — No `DashMap` guard is ever held across `.await`; panic-safe RAII drop guards guarantee keys never leak.
 

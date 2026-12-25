@@ -37,7 +37,7 @@ pub use identity::{
     extract_user_roles_from_extensions,
 };
 pub use policy::AllowedPathes;
-pub use service::{BoxCloneSyncService, BoxCloneSyncServiceExt, CloneSyncService};
+pub use service::{BoxCloneSyncService, BoxCloneSyncServiceExt, CloneSyncService, ServiceFn, service_fn};
 
 #[cfg(feature = "jwt")]
 #[cfg_attr(docsrs, doc(cfg(feature = "jwt")))]
@@ -54,3 +54,15 @@ pub use router::{
 #[cfg(all(feature = "router", feature = "jwt"))]
 #[cfg_attr(docsrs, doc(cfg(all(feature = "router", feature = "jwt"))))]
 pub use router::JwtClaims;
+
+#[cfg(test)]
+mod error_trait_tests {
+    fn assert_error_bounds<E: std::error::Error + Send + Sync + 'static>() {}
+
+    #[test]
+    fn all_domain_errors_are_std_error_send_sync_static() {
+        assert_error_bounds::<crate::WebError>();
+        #[cfg(feature = "router")]
+        assert_error_bounds::<crate::WebRouterError>();
+    }
+}

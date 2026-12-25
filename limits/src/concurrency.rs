@@ -289,6 +289,15 @@ pub enum ConcurrencyLimitFuture<F, S, ReqBody, RespBody> {
         /// Optional rejection metrics hook.
         metrics: Option<Arc<dyn ConcurrencyMetrics>>,
     },
+    /// Permit acquired; polling the cloned inner service for readiness before `call`.
+    ReadyToCall {
+        /// Cloned inner service being polled ready.
+        inner: S,
+        /// Deferred request to dispatch once `inner.poll_ready` succeeds.
+        req: Option<Request<ReqBody>>,
+        /// Active concurrency permit transferred to `Processing` on dispatch.
+        permit: Option<OwnedSemaphorePermit>,
+    },
     /// Request was immediately rejected with `503 Service Unavailable`.
     Immediate {
         /// Ready `503` response.
@@ -393,7 +402,7 @@ where
 impl<F, S, ReqBody, RespBody, E> Future for ConcurrencyLimitFuture<F, S, ReqBody, RespBody>
 where
     F: Future<Output = Result<Response<RespBody>, E>>,
-    S: Service<Request<ReqBody>, Response = Response<RespBody>, Future = F> + Clone,
+    S: Service<Request<ReqBody>, Response = Response<RespBody>, Future = F, Error = E> + Clone,
     RespBody: Body<Data = Bytes>,
 {
     type Output = Result<Response<ConcurrencyRespBody<RespBody>>, E>;
@@ -416,11 +425,13 @@ where
                 } => match acquire_task.poll(cx) {
                     Poll::Ready(Ok(permit)) => {
                         let Some(request) = req.take() else {
+                            drop(permit);
                             return Poll::Ready(Ok(build_503_response()));
                         };
-                        let fut = inner.call(request);
-                        self.set(ConcurrencyLimitFuture::Processing {
-                            inner: fut,
+                        let svc = inner.clone();
+                        self.set(ConcurrencyLimitFuture::ReadyToCall {
+                            inner: svc,
+                            req: Some(request),
                             permit: Some(permit),
                         });
                     }
@@ -433,6 +444,27 @@ where
                     }
                     Poll::Pending => return Poll::Pending,
                 },
+                ConcurrencyLimitFutureProj::ReadyToCall { inner, req, permit } => {
+                    match inner.poll_ready(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(err)) => {
+                            drop(permit.take());
+                            return Poll::Ready(Err(err));
+                        }
+                        Poll::Ready(Ok(())) => {
+                            let Some(request) = req.take() else {
+                                drop(permit.take());
+                                return Poll::Ready(Ok(build_503_response()));
+                            };
+                            let fut = inner.call(request);
+                            let active_permit = permit.take();
+                            self.set(ConcurrencyLimitFuture::Processing {
+                                inner: fut,
+                                permit: active_permit,
+                            });
+                        }
+                    }
+                }
                 ConcurrencyLimitFutureProj::Processing { inner, permit } => {
                     return match inner.poll(cx) {
                         Poll::Ready(Ok(resp)) => {
@@ -506,5 +538,66 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp3.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_queued_request_polls_cloned_service_ready_before_call() {
+        struct StrictReadyService {
+            ready: bool,
+        }
+
+        impl Clone for StrictReadyService {
+            fn clone(&self) -> Self {
+                Self { ready: false }
+            }
+        }
+
+        impl Service<Request<Full<Bytes>>> for StrictReadyService {
+            type Response = Response<Full<Bytes>>;
+            type Error = Infallible;
+            type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                self.ready = true;
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, _req: Request<Full<Bytes>>) -> Self::Future {
+                assert!(
+                    self.ready,
+                    "Tower contract violated: poll_ready must be called on clone before call"
+                );
+                self.ready = false;
+                std::future::ready(Ok(Response::new(Full::new(Bytes::from_static(b"ok")))))
+            }
+        }
+
+        let layer = ConcurrencyLimitLayer::new(1).with_load_shed(false);
+        let mut svc = layer.layer(StrictReadyService { ready: false });
+
+        // Hold the sole permit via resp1's body.
+        let resp1 = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(Request::new(Full::new(Bytes::new())))
+            .await
+            .unwrap();
+
+        // Dispatch a second request that enters the `Waiting` queue.
+        let mut svc2 = svc.clone();
+        let queued = tokio::spawn(async move {
+            svc2.ready()
+                .await
+                .unwrap()
+                .call(Request::new(Full::new(Bytes::new())))
+                .await
+                .unwrap()
+        });
+
+        tokio::task::yield_now().await;
+        drop(resp1);
+        let resp2 = queued.await.expect("queued task must not panic");
+        assert_eq!(resp2.status(), StatusCode::OK);
     }
 }

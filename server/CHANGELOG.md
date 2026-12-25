@@ -29,6 +29,7 @@ Modular workspace decomposition into standalone crates (`praeco-limits`, `praeco
 
 ### Fixed
 * **IPv4-Mapped Unspecified Socket Check in `rate_limiter.rs` (`D5`):** Replaced `ip.is_unspecified()` with `common::is_effectively_unspecified_ip(ip)` so `[::ffff:0.0.0.0]:0` peers with `trust_forwarded_headers = true` resolve `X-Forwarded-For` consistently with `IpFilter`.
+* **Edge Hardening in `TraceIdMiddleware` & `SrvDecompressionService` (`src/middleware/trace_id.rs`, `src/middleware/compression.rs`):** Overwrite malformed incoming `traceparent` headers with the synthesized valid W3C `traceparent` (matching `req.extensions()`), and reject unsupported, malformed, or stacked/multi-header `Content-Encoding` values (`deflate`, `zstd`, `gzip, br`, dual `identity` + `gzip`) fail-closed with `415 Unsupported Media Type` via `praeco_shield::classify_request_content_encoding` while stripping single `identity`.
 
 ### Changed (Breaking Library API Changes for `0.11.0`)
 * **`default-features = false` Minimal Surface:** Library consumers using `default-features = false` must explicitly enable `grpc`, `http3`, or `relay` when using gRPC routing/Tonic wrapping, HTTP/3 QUIC listeners, or outbound relay tunnels.

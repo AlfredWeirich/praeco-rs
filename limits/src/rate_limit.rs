@@ -26,6 +26,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
+use praeco_common::canonical_client_ip;
 
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 const PERIODIC_CLEANUP_INTERVAL: Duration = Duration::from_secs(10);
@@ -139,29 +141,42 @@ impl<V> ShardedKeyMap<V> {
                 self.certs.get_mut(c.as_ref()).map(|mut e| f(&mut *e))
             }
             RateLimitKeyRef::ClientCertStr(c) => self.certs.get_mut(c).map(|mut e| f(&mut *e)),
-            RateLimitKeyRef::Ip(ip) => self.ips.get_mut(&ip).map(|mut e| f(&mut *e)),
+            RateLimitKeyRef::Ip(ip) => {
+                let canonical = canonical_client_ip(ip);
+                self.ips.get_mut(&canonical).map(|mut e| f(&mut *e))
+            }
             RateLimitKeyRef::Global => self.global.get_mut(&()).map(|mut e| f(&mut *e)),
         }
     }
 
     #[inline]
-    fn insert(&self, key: RateLimitKeyRef<'_>, value: V) {
+    fn update_or_insert<R>(
+        &self,
+        key: RateLimitKeyRef<'_>,
+        on_occupied: impl FnOnce(&mut V) -> R,
+        on_vacant: impl FnOnce() -> Result<(V, R), R>,
+    ) -> R {
+        macro_rules! apply_entry {
+            ($map:expr, $owned_key:expr) => {
+                match $map.entry($owned_key) {
+                    Entry::Occupied(mut occ) => on_occupied(occ.get_mut()),
+                    Entry::Vacant(vac) => match on_vacant() {
+                        Ok((val, out)) => {
+                            vac.insert(val);
+                            out
+                        }
+                        Err(out) => out,
+                    },
+                }
+            };
+        }
+
         match key {
-            RateLimitKeyRef::User(u) => {
-                self.users.insert(Arc::from(u), value);
-            }
-            RateLimitKeyRef::ClientCertArc(c) => {
-                self.certs.insert(Arc::clone(c), value);
-            }
-            RateLimitKeyRef::ClientCertStr(c) => {
-                self.certs.insert(Arc::from(c), value);
-            }
-            RateLimitKeyRef::Ip(ip) => {
-                self.ips.insert(ip, value);
-            }
-            RateLimitKeyRef::Global => {
-                self.global.insert((), value);
-            }
+            RateLimitKeyRef::User(u) => apply_entry!(self.users, Arc::from(u)),
+            RateLimitKeyRef::ClientCertArc(c) => apply_entry!(self.certs, Arc::clone(c)),
+            RateLimitKeyRef::ClientCertStr(c) => apply_entry!(self.certs, Arc::from(c)),
+            RateLimitKeyRef::Ip(ip) => apply_entry!(self.ips, canonical_client_ip(ip)),
+            RateLimitKeyRef::Global => apply_entry!(self.global, ()),
         }
     }
 
@@ -187,7 +202,7 @@ impl<V> ShardedKeyMap<V> {
 
     #[inline]
     fn contains_ip(&self, ip: &IpAddr) -> bool {
-        self.ips.contains_key(ip)
+        self.ips.contains_key(&canonical_client_ip(*ip))
     }
 }
 
@@ -502,9 +517,15 @@ impl KeyedGcraStore {
             }
         }
 
-        let entry = GcraEntry::new_consumed(now_ns, config)?;
-        self.inner.entries.insert(key, entry);
-        Ok(())
+        self.inner.entries.update_or_insert(
+            key,
+            |existing| existing.try_consume(now_ns, config),
+            || {
+                GcraEntry::new_consumed(now_ns, config)
+                    .map(|entry| (entry, Ok(())))
+                    .map_err(Err)
+            },
+        )
     }
 
     /// Explicitly purges all entries idle for at least `self.ttl` relative to `now`.
@@ -624,7 +645,7 @@ impl KeyedFixedWindowStore {
         let now = Instant::now();
         self.maybe_cleanup(now);
 
-        if let Some(res) = self.entries.with_existing_mut(key, |entry| {
+        let check_existing = |entry: &mut FixedWindowEntry| -> Result<(), u64> {
             if now < entry.next_allowed {
                 let wait_ns = entry
                     .next_allowed
@@ -638,7 +659,9 @@ impl KeyedFixedWindowStore {
                 entry.next_allowed = now + limit_duration;
                 Ok(())
             }
-        }) {
+        };
+
+        if let Some(res) = self.entries.with_existing_mut(key, check_existing) {
             return res;
         }
 
@@ -649,14 +672,19 @@ impl KeyedFixedWindowStore {
             }
         }
 
-        self.entries.insert(
+        self.entries.update_or_insert(
             key,
-            FixedWindowEntry {
-                next_allowed: now + limit_duration,
-                last_seen: now,
+            check_existing,
+            || {
+                Ok((
+                    FixedWindowEntry {
+                        next_allowed: now + limit_duration,
+                        last_seen: now,
+                    },
+                    Ok(()),
+                ))
             },
-        );
-        Ok(())
+        )
     }
 
     /// Explicitly purges entries inactive for at least `self.ttl` relative to `now`.
@@ -813,5 +841,84 @@ mod tests {
         assert!(store.check_and_record(&k1, Duration::from_secs(5)).is_err());
         assert_eq!(store.check_and_record(&k2, Duration::from_secs(5)), Err(1));
         assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn test_ip_canonicalization_ipv6_subnet_and_ipv4_mapped() {
+        let v6_a: IpAddr = "2001:db8:abcd:ef12::1".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:abcd:ef12::9999".parse().unwrap();
+        let v4: IpAddr = "198.51.100.7".parse().unwrap();
+        let v4_mapped: IpAddr = "::ffff:198.51.100.7".parse().unwrap();
+
+        let gcra = KeyedGcraStore::new(16, Duration::from_secs(60));
+        let cfg = GcraConfig::new(1, 1, Duration::from_secs(60));
+
+        assert!(gcra.try_consume_ip(v6_a, cfg).is_ok());
+        assert!(gcra.contains_ip(&v6_b));
+        assert!(gcra.try_consume_ip(v6_b, cfg).is_err());
+
+        assert!(gcra.try_consume_ip(v4, cfg).is_ok());
+        assert!(gcra.contains_ip(&v4_mapped));
+        assert!(gcra.try_consume_ip(v4_mapped, cfg).is_err());
+        assert_eq!(gcra.len(), 2);
+
+        let fw = KeyedFixedWindowStore::new(16, Duration::from_secs(60));
+        assert!(
+            fw.check_and_record(&RateLimitKey::Ip(v6_a), Duration::from_secs(60))
+                .is_ok()
+        );
+        assert!(
+            fw.check_and_record(&RateLimitKey::Ip(v6_b), Duration::from_secs(60))
+                .is_err()
+        );
+        assert!(
+            fw.check_and_record(&RateLimitKey::Ip(v4_mapped), Duration::from_secs(60))
+                .is_ok()
+        );
+        assert!(
+            fw.check_and_record(&RateLimitKey::Ip(v4), Duration::from_secs(60))
+                .is_err()
+        );
+        assert_eq!(fw.len(), 2);
+    }
+
+    #[test]
+    fn test_concurrent_first_hit_never_exceeds_capacity_one() {
+        use std::sync::Barrier;
+
+        let gcra = KeyedGcraStore::new(16, Duration::from_secs(60));
+        let cfg = GcraConfig::new(1, 1, Duration::from_secs(60));
+        let barrier_g = Arc::new(Barrier::new(16));
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let store = gcra.clone();
+            let b = Arc::clone(&barrier_g);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                store.try_consume_ref(RateLimitKeyRef::User("race-user"), cfg)
+            }));
+        }
+        let ok_gcra = handles
+            .into_iter()
+            .filter_map(|h| h.join().expect("thread joined").ok())
+            .count();
+        assert_eq!(ok_gcra, 1, "GCRA capacity=1 must allow exactly 1 concurrent first hit");
+
+        let fw = KeyedFixedWindowStore::new(16, Duration::from_secs(60));
+        let barrier_f = Arc::new(Barrier::new(16));
+        let mut fw_handles = Vec::new();
+        for _ in 0..16 {
+            let store = fw.clone();
+            let b = Arc::clone(&barrier_f);
+            fw_handles.push(std::thread::spawn(move || {
+                b.wait();
+                store.check_and_record_ref(RateLimitKeyRef::User("race-fw"), Duration::from_secs(60))
+            }));
+        }
+        let ok_fw = fw_handles
+            .into_iter()
+            .filter_map(|h| h.join().expect("thread joined").ok())
+            .count();
+        assert_eq!(ok_fw, 1, "FixedWindow must allow exactly 1 concurrent first hit");
     }
 }

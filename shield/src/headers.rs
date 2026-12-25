@@ -308,10 +308,17 @@ mod tower_layers {
     /// Generates a fresh W3C TraceContext `traceparent` string using random UUID v4 values:
     /// `00-<32-hex-trace-id>-<16-hex-span-id>-01`.
     pub fn generate_w3c_traceparent() -> String {
-        let trace = Uuid::new_v4().simple().to_string();
-        let span_full = Uuid::new_v4().simple().to_string();
-        let span = &span_full[..16];
-        format!("00-{trace}-{span}-01")
+        let mut trace_buf = [0u8; 32];
+        let mut span_buf = [0u8; 32];
+        let trace = Uuid::new_v4().simple().encode_lower(&mut trace_buf);
+        let span_full = Uuid::new_v4().simple().encode_lower(&mut span_buf);
+        let mut out = String::with_capacity(55);
+        out.push_str("00-");
+        out.push_str(trace);
+        out.push('-');
+        out.push_str(&span_full[..16]);
+        out.push_str("-01");
+        out
     }
 
     /// Standalone Tower [`Layer`] that validates or generates a W3C `traceparent` header,
@@ -363,7 +370,12 @@ mod tower_layers {
 
             req.extensions_mut().insert(trace_id.clone());
 
-            if !req.headers().contains_key("traceparent")
+            let has_valid_traceparent = req
+                .headers()
+                .get("traceparent")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(super::is_valid_w3c_traceparent);
+            if !has_valid_traceparent
                 && let Ok(value) = HeaderValue::from_str(&trace_id)
             {
                 req.headers_mut().insert("traceparent", value);
@@ -459,5 +471,25 @@ mod tests {
         }));
         let t_resp = trace_svc.oneshot(Request::new(Full::new(Bytes::new()))).await.unwrap();
         assert_eq!(t_resp.status(), http::StatusCode::OK);
+
+        // Malformed incoming `traceparent` must be overwritten with the synthesized valid header.
+        let overwrite_svc = TraceIdLayer::new().layer(service_fn(|req: Request<Full<Bytes>>| async move {
+            let ext = req.extensions().get::<String>().cloned().unwrap();
+            let hdr = req
+                .headers()
+                .get("traceparent")
+                .and_then(|v| v.to_str().ok())
+                .unwrap()
+                .to_string();
+            assert!(is_valid_w3c_traceparent(&ext));
+            assert_eq!(hdr, ext);
+            Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(hdr))))
+        }));
+        let bad_req = Request::builder()
+            .header("traceparent", "invalid-header")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let o_resp = overwrite_svc.oneshot(bad_req).await.unwrap();
+        assert_eq!(o_resp.status(), http::StatusCode::OK);
     }
 }

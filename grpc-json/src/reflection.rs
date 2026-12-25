@@ -228,7 +228,11 @@ async fn connect_reflection_channel(
     }
 
     if scheme == "https" {
-        let domain = config.domain_name.as_deref().unwrap_or(host);
+        let default_domain = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        let domain = config.domain_name.as_deref().unwrap_or(default_domain);
         let mut tls = ClientTlsConfig::new().domain_name(domain);
 
         if let Some(ca_input) = &config.root_ca {
@@ -273,22 +277,33 @@ async fn fetch_via_v1(
     let mut services = Vec::new();
     let mut seen_services = HashSet::new();
 
-    if let Some(res) = response_stream.message().await?
-        && let Some(
-            refl_v1::server_reflection_response::MessageResponse::ListServicesResponse(list_res),
-        ) = res.message_response
-    {
-        if list_res.service.len() > max_services {
-            return Err(ReflectionError::TooManyServices {
-                count: list_res.service.len(),
-                max: max_services,
-            });
-        }
-        for svc in list_res.service {
-            if !svc.name.starts_with("grpc.reflection") && seen_services.insert(svc.name.clone()) {
-                services.push(svc.name);
+    let Some(res) = response_stream.message().await? else {
+        return Err(ReflectionError::StreamClosed);
+    };
+    match res.message_response {
+        Some(refl_v1::server_reflection_response::MessageResponse::ListServicesResponse(
+            list_res,
+        )) => {
+            if list_res.service.len() > max_services {
+                return Err(ReflectionError::TooManyServices {
+                    count: list_res.service.len(),
+                    max: max_services,
+                });
+            }
+            for svc in list_res.service {
+                if !svc.name.starts_with("grpc.reflection") && seen_services.insert(svc.name.clone())
+                {
+                    services.push(svc.name);
+                }
             }
         }
+        Some(refl_v1::server_reflection_response::MessageResponse::ErrorResponse(err)) => {
+            return Err(ReflectionError::RpcStatus(tonic::Status::new(
+                tonic::Code::from_i32(err.error_code),
+                err.error_message,
+            )));
+        }
+        _ => return Err(ReflectionError::StreamClosed),
     }
 
     let mut pool = DescriptorPool::new();
@@ -306,27 +321,38 @@ async fn fetch_via_v1(
         .await
         .map_err(|_| ReflectionError::StreamClosed)?;
 
-        if let Some(res) = response_stream.message().await?
-            && let Some(
+        let Some(res) = response_stream.message().await? else {
+            return Err(ReflectionError::StreamClosed);
+        };
+        match res.message_response {
+            Some(
                 refl_v1::server_reflection_response::MessageResponse::FileDescriptorResponse(
                     fd_res,
                 ),
-            ) = res.message_response
-        {
-            for fd_bytes in fd_res.file_descriptor_proto {
-                let raw_slice: &[u8] = fd_bytes.as_ref();
-                if seen_files.contains(raw_slice) {
-                    continue;
+            ) => {
+                for fd_bytes in fd_res.file_descriptor_proto {
+                    let raw_slice: &[u8] = fd_bytes.as_ref();
+                    if seen_files.contains(raw_slice) {
+                        continue;
+                    }
+                    if seen_files.len() >= max_descriptor_files {
+                        return Err(ReflectionError::TooManyDescriptorFiles {
+                            max: max_descriptor_files,
+                        });
+                    }
+                    seen_files.insert(raw_slice.to_vec());
+                    let fd_proto =
+                        prost_reflect::prost_types::FileDescriptorProto::decode(raw_slice)?;
+                    pool.add_file_descriptor_proto(fd_proto)?;
                 }
-                if seen_files.len() >= max_descriptor_files {
-                    return Err(ReflectionError::TooManyDescriptorFiles {
-                        max: max_descriptor_files,
-                    });
-                }
-                seen_files.insert(raw_slice.to_vec());
-                let fd_proto = prost_reflect::prost_types::FileDescriptorProto::decode(raw_slice)?;
-                pool.add_file_descriptor_proto(fd_proto)?;
             }
+            Some(refl_v1::server_reflection_response::MessageResponse::ErrorResponse(err)) => {
+                return Err(ReflectionError::RpcStatus(tonic::Status::new(
+                    tonic::Code::from_i32(err.error_code),
+                    err.error_message,
+                )));
+            }
+            _ => return Err(ReflectionError::StreamClosed),
         }
     }
     drop(tx);
@@ -359,24 +385,35 @@ async fn fetch_via_v1alpha(
     let mut services = Vec::new();
     let mut seen_services = HashSet::new();
 
-    if let Some(res) = response_stream.message().await?
-        && let Some(
+    let Some(res) = response_stream.message().await? else {
+        return Err(ReflectionError::StreamClosed);
+    };
+    match res.message_response {
+        Some(
             refl_v1alpha::server_reflection_response::MessageResponse::ListServicesResponse(
                 list_res,
             ),
-        ) = res.message_response
-    {
-        if list_res.service.len() > max_services {
-            return Err(ReflectionError::TooManyServices {
-                count: list_res.service.len(),
-                max: max_services,
-            });
-        }
-        for svc in list_res.service {
-            if !svc.name.starts_with("grpc.reflection") && seen_services.insert(svc.name.clone()) {
-                services.push(svc.name);
+        ) => {
+            if list_res.service.len() > max_services {
+                return Err(ReflectionError::TooManyServices {
+                    count: list_res.service.len(),
+                    max: max_services,
+                });
+            }
+            for svc in list_res.service {
+                if !svc.name.starts_with("grpc.reflection") && seen_services.insert(svc.name.clone())
+                {
+                    services.push(svc.name);
+                }
             }
         }
+        Some(refl_v1alpha::server_reflection_response::MessageResponse::ErrorResponse(err)) => {
+            return Err(ReflectionError::RpcStatus(tonic::Status::new(
+                tonic::Code::from_i32(err.error_code),
+                err.error_message,
+            )));
+        }
+        _ => return Err(ReflectionError::StreamClosed),
     }
 
     let mut pool = DescriptorPool::new();
@@ -394,27 +431,40 @@ async fn fetch_via_v1alpha(
         .await
         .map_err(|_| ReflectionError::StreamClosed)?;
 
-        if let Some(res) = response_stream.message().await?
-            && let Some(
+        let Some(res) = response_stream.message().await? else {
+            return Err(ReflectionError::StreamClosed);
+        };
+        match res.message_response {
+            Some(
                 refl_v1alpha::server_reflection_response::MessageResponse::FileDescriptorResponse(
                     fd_res,
                 ),
-            ) = res.message_response
-        {
-            for fd_bytes in fd_res.file_descriptor_proto {
-                let raw_slice: &[u8] = fd_bytes.as_ref();
-                if seen_files.contains(raw_slice) {
-                    continue;
+            ) => {
+                for fd_bytes in fd_res.file_descriptor_proto {
+                    let raw_slice: &[u8] = fd_bytes.as_ref();
+                    if seen_files.contains(raw_slice) {
+                        continue;
+                    }
+                    if seen_files.len() >= max_descriptor_files {
+                        return Err(ReflectionError::TooManyDescriptorFiles {
+                            max: max_descriptor_files,
+                        });
+                    }
+                    seen_files.insert(raw_slice.to_vec());
+                    let fd_proto =
+                        prost_reflect::prost_types::FileDescriptorProto::decode(raw_slice)?;
+                    pool.add_file_descriptor_proto(fd_proto)?;
                 }
-                if seen_files.len() >= max_descriptor_files {
-                    return Err(ReflectionError::TooManyDescriptorFiles {
-                        max: max_descriptor_files,
-                    });
-                }
-                seen_files.insert(raw_slice.to_vec());
-                let fd_proto = prost_reflect::prost_types::FileDescriptorProto::decode(raw_slice)?;
-                pool.add_file_descriptor_proto(fd_proto)?;
             }
+            Some(
+                refl_v1alpha::server_reflection_response::MessageResponse::ErrorResponse(err),
+            ) => {
+                return Err(ReflectionError::RpcStatus(tonic::Status::new(
+                    tonic::Code::from_i32(err.error_code),
+                    err.error_message,
+                )));
+            }
+            _ => return Err(ReflectionError::StreamClosed),
         }
     }
     drop(tx);
@@ -628,5 +678,138 @@ mod tests {
         let stale_cache = ReflectionSchemaCache::with_seed(Duration::ZERO, Arc::clone(&seed));
         let fallback = stale_cache.get_or_refresh(&uri, &cfg).await.unwrap();
         assert!(Arc::ptr_eq(&fallback, &seed));
+    }
+
+    #[tokio::test]
+    async fn test_reflection_error_response_triggers_v1_to_v1alpha_fallback() {
+        use tokio_stream::StreamExt;
+        use tonic::transport::Server;
+
+        struct V1UnimplementedError;
+        #[tonic::async_trait]
+        impl refl_v1::server_reflection_server::ServerReflection for V1UnimplementedError {
+            type ServerReflectionInfoStream = tokio_stream::wrappers::ReceiverStream<
+                Result<refl_v1::ServerReflectionResponse, tonic::Status>,
+            >;
+
+            async fn server_reflection_info(
+                &self,
+                request: tonic::Request<tonic::Streaming<refl_v1::ServerReflectionRequest>>,
+            ) -> Result<tonic::Response<Self::ServerReflectionInfoStream>, tonic::Status> {
+                let mut inbound = request.into_inner();
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                tokio::spawn(async move {
+                    if inbound.next().await.is_some() {
+                        let _ = tx
+                            .send(Ok(refl_v1::ServerReflectionResponse {
+                                valid_host: String::new(),
+                                original_request: None,
+                                message_response: Some(
+                                    refl_v1::server_reflection_response::MessageResponse::ErrorResponse(
+                                        refl_v1::ErrorResponse {
+                                            error_code: tonic::Code::Unimplemented as i32,
+                                            error_message: "v1 disabled".to_string(),
+                                        },
+                                    ),
+                                ),
+                            }))
+                            .await;
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+        }
+
+        struct V1AlphaOk;
+        #[tonic::async_trait]
+        impl refl_v1alpha::server_reflection_server::ServerReflection for V1AlphaOk {
+            type ServerReflectionInfoStream = tokio_stream::wrappers::ReceiverStream<
+                Result<refl_v1alpha::ServerReflectionResponse, tonic::Status>,
+            >;
+
+            async fn server_reflection_info(
+                &self,
+                request: tonic::Request<tonic::Streaming<refl_v1alpha::ServerReflectionRequest>>,
+            ) -> Result<tonic::Response<Self::ServerReflectionInfoStream>, tonic::Status> {
+                let mut inbound = request.into_inner();
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                tokio::spawn(async move {
+                    if let Some(Ok(req)) = inbound.next().await {
+                        let msg = match req.message_request {
+                            Some(refl_v1alpha::server_reflection_request::MessageRequest::ListServices(_)) => {
+                                refl_v1alpha::server_reflection_response::MessageResponse::ListServicesResponse(
+                                    refl_v1alpha::ListServiceResponse {
+                                        service: vec![refl_v1alpha::ServiceResponse {
+                                            name: "demo.AlphaSvc".to_string(),
+                                        }],
+                                    },
+                                )
+                            }
+                            _ => return,
+                        };
+                        let _ = tx
+                            .send(Ok(refl_v1alpha::ServerReflectionResponse {
+                                valid_host: String::new(),
+                                original_request: None,
+                                message_response: Some(msg),
+                            }))
+                            .await;
+                    }
+                    if inbound.next().await.is_some() {
+                        let file = prost_reflect::prost_types::FileDescriptorProto {
+                            name: Some("alpha.proto".into()),
+                            package: Some("demo".into()),
+                            syntax: Some("proto3".into()),
+                            service: vec![prost_reflect::prost_types::ServiceDescriptorProto {
+                                name: Some("AlphaSvc".into()),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        };
+                        let _ = tx
+                            .send(Ok(refl_v1alpha::ServerReflectionResponse {
+                                valid_host: String::new(),
+                                original_request: None,
+                                message_response: Some(
+                                    refl_v1alpha::server_reflection_response::MessageResponse::FileDescriptorResponse(
+                                        refl_v1alpha::FileDescriptorResponse {
+                                            file_descriptor_proto: vec![file.encode_to_vec()],
+                                        },
+                                    ),
+                                ),
+                            }))
+                            .await;
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let server = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(
+                    refl_v1::server_reflection_server::ServerReflectionServer::new(
+                        V1UnimplementedError,
+                    ),
+                )
+                .add_service(
+                    refl_v1alpha::server_reflection_server::ServerReflectionServer::new(V1AlphaOk),
+                )
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let uri: Uri = format!("http://{addr}").parse().unwrap();
+        let cfg = ReflectionClientConfig {
+            connect_timeout: Duration::from_secs(2),
+            request_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let pool = fetch_descriptor_pool(&uri, &cfg).await.unwrap();
+        assert!(pool.get_service_by_name("demo.AlphaSvc").is_some());
+        server.abort();
     }
 }

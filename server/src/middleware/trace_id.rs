@@ -35,9 +35,7 @@ use std::task::{Context, Poll};
 use hyper::{Request, Response};
 use opentelemetry::trace::TraceContextExt;
 use opentelemetry_http::HeaderExtractor;
-use praeco_shield::{extract_valid_traceparent, generate_w3c_traceparent};
-#[cfg(test)]
-use praeco_shield::is_valid_w3c_traceparent;
+use praeco_shield::{extract_valid_traceparent, generate_w3c_traceparent, is_valid_w3c_traceparent};
 use tower::{Layer, Service};
 use tracing::{Instrument, info_span};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -126,10 +124,16 @@ where
 
         // 3. Inject `traceparent` and `x-trace-id` into request headers if not already present
         //    so that both the OpenTelemetry HeaderExtractor below and non-OTel handlers see them.
-        if !req.headers().contains_key("traceparent")
-            && let Ok(value) = hyper::header::HeaderValue::from_str(&trace_id) {
-                req.headers_mut().insert("traceparent", value);
-            }
+        let has_valid_traceparent = req
+            .headers()
+            .get("traceparent")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(is_valid_w3c_traceparent);
+        if !has_valid_traceparent
+            && let Ok(value) = hyper::header::HeaderValue::from_str(&trace_id)
+        {
+            req.headers_mut().insert("traceparent", value);
+        }
         if !req.headers().contains_key("x-trace-id")
             && let Ok(value) = hyper::header::HeaderValue::from_str(&trace_id) {
                 req.headers_mut().insert("x-trace-id", value);
@@ -353,6 +357,35 @@ mod tests {
         let req = Request::builder()
             .uri("/test")
             .header("x-trace-id", "custom-client-correlation-id")
+            .body(empty_body())
+            .unwrap();
+        let resp = svc.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_malformed_traceparent_header_is_overwritten_with_valid_w3c() {
+        let svc = TraceIdLayer::new().layer(tower::service_fn(|req: Request<SrvBody>| async move {
+            let ext_tp = req.extensions().get::<String>().cloned().unwrap();
+            let hdr_tp = req
+                .headers()
+                .get("traceparent")
+                .and_then(|h| h.to_str().ok())
+                .expect("traceparent must exist")
+                .to_string();
+            assert!(is_valid_w3c_traceparent(&ext_tp));
+            assert_eq!(hdr_tp, ext_tp);
+            Ok::<_, crate::SrvError>(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(empty_body())
+                    .unwrap(),
+            )
+        }));
+
+        let req = Request::builder()
+            .uri("/test")
+            .header("traceparent", "not-a-valid-traceparent")
             .body(empty_body())
             .unwrap();
         let resp = svc.oneshot(req).await.unwrap();

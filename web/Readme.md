@@ -2,7 +2,7 @@
 
 [![Crates.io](https://img.shields.io/crates/v/praeco-web.svg)](https://crates.io/crates/praeco-web)
 [![Docs.rs](https://docs.rs/praeco-web/badge.svg)](https://docs.rs/praeco-web)
-[![License](https://img.shields.io/crates/l/praeco-web.svg)](../LICENSE)
+[![License](https://img.shields.io/crates/l/praeco-web.svg)](https://github.com/AlfredWeirich/praeco-rs/blob/main/LICENSE-MIT)
 
 Lightweight, zero-proxy-runtime HTTP handler SDK extracted from [`praeco-rs`](https://github.com/AlfredWeirich/praeco-rs): `matchit` radix [`WebRouter`], Axum-style typed extractors (`State`, `FromRef`, `Path`, `Query`, `Json`, `UserRoles`, `ClientOids`, `ClientSan`, `JwtClaims`), and single-source-of-truth WAF & RBAC rule generation.
 

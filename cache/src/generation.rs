@@ -13,9 +13,10 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 
 /// Default cap on distinct namespaces tracked in [`GenerationFences`].
 ///
@@ -36,6 +37,7 @@ pub type GenerationToken = (u64, u64);
 pub struct GenerationFences {
     global_generation: Arc<AtomicU64>,
     namespace_generations: Arc<DashMap<String, AtomicU64>>,
+    tracked_count: Arc<AtomicUsize>,
     max_tracked_namespaces: usize,
 }
 
@@ -73,6 +75,7 @@ impl GenerationFences {
         Self {
             global_generation: Arc::new(AtomicU64::new(0)),
             namespace_generations: Arc::new(DashMap::new()),
+            tracked_count: Arc::new(AtomicUsize::new(0)),
             max_tracked_namespaces,
         }
     }
@@ -108,13 +111,34 @@ impl GenerationFences {
             counter.fetch_add(1, Ordering::AcqRel);
             return;
         }
-        if self.namespace_generations.len() < self.max_tracked_namespaces {
-            self.namespace_generations
-                .entry(namespace.to_owned())
-                .or_insert_with(|| AtomicU64::new(0))
-                .fetch_add(1, Ordering::AcqRel);
-        } else {
-            self.global_generation.fetch_add(1, Ordering::AcqRel);
+
+        // Atomically reserve a capacity slot before inserting into the DashMap so
+        // concurrent bursts can never overshoot `max_tracked_namespaces`.
+        let mut cur = self.tracked_count.load(Ordering::Acquire);
+        loop {
+            if cur >= self.max_tracked_namespaces {
+                self.global_generation.fetch_add(1, Ordering::AcqRel);
+                return;
+            }
+            match self.tracked_count.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+
+        match self.namespace_generations.entry(namespace.to_owned()) {
+            Entry::Occupied(occ) => {
+                self.tracked_count.fetch_sub(1, Ordering::AcqRel);
+                occ.get().fetch_add(1, Ordering::AcqRel);
+            }
+            Entry::Vacant(vac) => {
+                vac.insert(AtomicU64::new(1));
+            }
         }
     }
 
@@ -171,6 +195,29 @@ mod tests {
         fences.invalidate_namespace("overflow_ns");
         assert_eq!(fences.tracked_namespaces(), 3);
         assert_eq!(fences.current("ns_1"), (1, 1));
+    }
+
+    #[test]
+    fn test_concurrent_invalidation_never_exceeds_max_tracked_namespaces() {
+        use std::sync::Barrier;
+
+        let fences = GenerationFences::with_max_tracked_namespaces(8);
+        let barrier = Arc::new(Barrier::new(32));
+        let mut handles = Vec::new();
+        for tid in 0..32usize {
+            let f = fences.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for i in 0..200usize {
+                    f.invalidate_namespace(&format!("ns_{tid}_{i}"));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread joined");
+        }
+        assert_eq!(fences.tracked_namespaces(), 8);
     }
 }
 

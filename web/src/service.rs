@@ -91,3 +91,32 @@ impl<R, S: Service<R>> BoxCloneSyncServiceExt<R> for S {
     }
 }
 
+/// Minimal zero-dependency `tower::Service` adapter wrapping an async closure
+/// (avoiding `tower/util`, which pulls in `tokio` and `tracing`).
+#[derive(Clone, Copy, Debug)]
+pub struct ServiceFn<T>(T);
+
+/// Returns a new [`ServiceFn`] wrapping the given closure.
+#[must_use]
+pub const fn service_fn<T>(f: T) -> ServiceFn<T> {
+    ServiceFn(f)
+}
+
+impl<T, F, Request, R, E> Service<Request> for ServiceFn<T>
+where
+    T: FnMut(Request) -> F,
+    F: Future<Output = Result<R, E>>,
+{
+    type Response = R;
+    type Error = E;
+    type Future = F;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: Request) -> Self::Future {
+        (self.0)(req)
+    }
+}
+

@@ -60,7 +60,8 @@ use hyper::{
 };
 use pin_project::pin_project;
 use praeco_shield::{
-    LimitedReader, is_decompression_limit_error,
+    LimitedReader, RequestContentEncoding, classify_request_content_encoding,
+    is_decompression_limit_error,
 };
 pub(crate) use praeco_shield::{accepts_coding, append_vary_accept_encoding};
 use tokio::io::AsyncRead;
@@ -347,10 +348,15 @@ pub struct SrvDecompressionService<S> {
     max_decompressed_bytes: usize,
 }
 
-#[pin_project]
-pub struct SrvDecompressionFuture<F> {
-    #[pin]
-    inner: F,
+#[pin_project(project = SrvDecompressionFutureProj)]
+pub enum SrvDecompressionFuture<F> {
+    Allowed {
+        #[pin]
+        inner: F,
+    },
+    Rejected {
+        response: Option<Response<SrvBody>>,
+    },
 }
 
 impl<F, E> Future for SrvDecompressionFuture<F>
@@ -361,10 +367,23 @@ where
     type Output = Result<Response<SrvBody>, SrvError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.project();
-        let result = std::task::ready!(this.inner.poll(cx));
-        Poll::Ready(result.map_err(Into::into))
+        match self.project() {
+            SrvDecompressionFutureProj::Allowed { inner } => {
+                let result = std::task::ready!(inner.poll(cx));
+                Poll::Ready(result.map_err(Into::into))
+            }
+            SrvDecompressionFutureProj::Rejected { response } => {
+                crate::poll_ready_response(response)
+            }
+        }
     }
+}
+
+fn build_415_response() -> Response<SrvBody> {
+    let body = http_body_util::Full::new(bytes::Bytes::from_static(b"Unsupported Content-Encoding"))
+        .map_err(|e| match e {})
+        .boxed();
+    crate::build_infallible_response(hyper::StatusCode::UNSUPPORTED_MEDIA_TYPE, None, body)
 }
 
 impl<S> Service<Request<SrvBody>> for SrvDecompressionService<S>
@@ -398,13 +417,6 @@ where
     /// The [`LimitedReader`] wrapper aborts with an `io::Error` if the
     /// decompressed output exceeds `max_decompressed_bytes`.
     fn call(&mut self, mut req: Request<SrvBody>) -> Self::Future {
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum RequestEncoding {
-            None,
-            Gzip,
-            Brotli,
-        }
-
         let server_name = self.server_name;
         let max_bytes = self.max_decompressed_bytes;
 
@@ -414,28 +426,33 @@ where
             .and_then(|v| v.to_str().ok())
             .is_some_and(crate::is_grpc_content_type);
 
-        // Inspect the Content-Encoding header without allocating unless decompression applies.
         let encoding = if is_grpc {
-            RequestEncoding::None
+            None
         } else {
-            match req
-                .headers()
-                .get(CONTENT_ENCODING)
-                .and_then(|h| h.to_str().ok())
-                .map(str::trim)
-            {
-                Some(s) if s.eq_ignore_ascii_case("gzip") => RequestEncoding::Gzip,
-                Some(s) if s.eq_ignore_ascii_case("br") => RequestEncoding::Brotli,
-                _ => RequestEncoding::None,
+            match classify_request_content_encoding(req.headers()) {
+                Ok(enc) => enc,
+                Err(_) => {
+                    tracing::warn!(
+                        "{}: Rejecting unsupported or stacked Content-Encoding header",
+                        server_name
+                    );
+                    return SrvDecompressionFuture::Rejected {
+                        response: Some(build_415_response()),
+                    };
+                }
             }
         };
 
-        if encoding != RequestEncoding::None {
+        if let Some(RequestContentEncoding::Identity) = encoding {
+            req.headers_mut().remove(CONTENT_ENCODING);
+        } else if let Some(enc @ (RequestContentEncoding::Gzip | RequestContentEncoding::Brotli)) =
+            encoding
+        {
             let (parts, body) = req.into_parts();
-            let encoding_label = match encoding {
-                RequestEncoding::Gzip => "gzip",
-                RequestEncoding::Brotli => "br",
-                RequestEncoding::None => unreachable!(),
+            let encoding_label = match enc {
+                RequestContentEncoding::Gzip => "gzip",
+                RequestContentEncoding::Brotli => "br",
+                RequestContentEncoding::Identity => unreachable!(),
             };
             tracing::trace!(
                 "{}: Decompressing body: {} (max {} bytes)",
@@ -455,7 +472,7 @@ where
             let body_reader = StreamReader::new(data_stream);
 
             // 2. Decompress & Wrap in LimitedReader for bomb protection
-            let new_body: SrvBody = if encoding == RequestEncoding::Gzip {
+            let new_body: SrvBody = if enc == RequestContentEncoding::Gzip {
                 wrap_decompressed_reader(GzipDecoder::new(body_reader), max_bytes, server_name)
             } else {
                 wrap_decompressed_reader(BrotliDecoder::new(body_reader), max_bytes, server_name)
@@ -471,7 +488,7 @@ where
         }
 
         let fut = self.inner.call(req);
-        SrvDecompressionFuture { inner: fut }
+        SrvDecompressionFuture::Allowed { inner: fut }
     }
 }
 
@@ -804,6 +821,45 @@ mod tests {
         let svc = SrvDecompressionLayer::new("test_grpc_bypass", 64).layer(inner);
         let resp = svc.oneshot(req).await?;
         assert_eq!(resp.status(), hyper::StatusCode::OK);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_decompression_rejects_smuggled_and_unsupported_content_encoding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let svc = SrvDecompressionLayer::new("test_ce_smuggle", 64).layer(service_fn(
+            |req: Request<SrvBody>| async move {
+                assert!(req.headers().get(CONTENT_ENCODING).is_none());
+                Ok::<Response<SrvBody>, SrvError>(Response::new(full_body(b"OK")))
+            },
+        ));
+
+        for raw in ["deflate", "gzip, br", "zstd"] {
+            let req = Request::builder()
+                .header(CONTENT_ENCODING, raw)
+                .body(full_body(b"body"))?;
+            let resp = svc.clone().oneshot(req).await?;
+            assert_eq!(resp.status(), hyper::StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        }
+
+        // Dual header smuggling (`identity` + `gzip`) must fail closed with 415.
+        let mut smuggled = Request::builder().body(full_body(b"body"))?;
+        smuggled
+            .headers_mut()
+            .append(CONTENT_ENCODING, HeaderValue::from_static("identity"));
+        smuggled
+            .headers_mut()
+            .append(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        assert_eq!(
+            svc.clone().oneshot(smuggled).await?.status(),
+            hyper::StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+
+        // Single `identity` passes through cleanly with header stripped.
+        let id_req = Request::builder()
+            .header(CONTENT_ENCODING, "identity")
+            .body(full_body(b"plain"))?;
+        assert_eq!(svc.oneshot(id_req).await?.status(), hyper::StatusCode::OK);
         Ok(())
     }
 }

@@ -25,3 +25,13 @@ pub mod singleflight;
 pub use generation::{DEFAULT_MAX_TRACKED_NAMESPACES, GenerationFences, GenerationToken};
 pub use singleflight::{CoalescedResult, FlightAborted, Singleflight};
 
+#[cfg(test)]
+mod error_trait_tests {
+    fn assert_error_bounds<E: std::error::Error + Send + Sync + 'static>() {}
+
+    #[test]
+    fn all_domain_errors_are_std_error_send_sync_static() {
+        assert_error_bounds::<crate::FlightAborted>();
+    }
+}
+

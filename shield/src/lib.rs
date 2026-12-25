@@ -83,9 +83,10 @@ pub use payload::{
 #[cfg(feature = "decompression")]
 #[cfg_attr(docsrs, doc(cfg(feature = "decompression")))]
 pub use decompression::{
-    BoundedDecompressionLayer, BoundedDecompressionService, DecompressedReqBody,
-    DecompressionBodyError, DecompressionLimitExceeded, LimitedReader, accepts_coding,
-    append_vary_accept_encoding, is_decompression_limit_error,
+    BoundedDecompressionFuture, BoundedDecompressionLayer, BoundedDecompressionService,
+    DecompressedReqBody, DecompressionBodyError, DecompressionLimitExceeded, LimitedReader,
+    RequestContentEncoding, UnsupportedContentEncoding, accepts_coding,
+    append_vary_accept_encoding, classify_request_content_encoding, is_decompression_limit_error,
 };
 
 #[cfg(feature = "tower")]
@@ -102,6 +103,7 @@ mod resp_body {
     ///
     /// Passes the inner service's body `B` through unchanged on allowed requests while
     /// returning a lightweight static or text body on short-circuit rejections (`400`, `403`, `413`).
+    #[derive(Debug)]
     #[pin_project(project = ShieldRespBodyProj)]
     pub enum ShieldRespBody<B> {
         /// Allowed request passed through to the inner service.

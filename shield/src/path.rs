@@ -129,6 +129,7 @@ pub fn sanitize_and_normalize_path_cow(raw_path: &str) -> Result<Cow<'_, str>, P
             || contains_ascii_ignore_case(bytes, b"%252f")
             || contains_ascii_ignore_case(bytes, b"%2500")
             || contains_ascii_ignore_case(bytes, b"%255c")
+            || contains_ascii_ignore_case(bytes, b"%253b")
         {
             return Err(PathSanitizeError::DoubleEncoding);
         }
@@ -562,6 +563,7 @@ mod tests {
         assert_eq!(&body[..], b"/api/v1");
 
         let bad_resp = svc
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/public/%2e%2e/secret")
@@ -572,5 +574,10 @@ mod tests {
             .unwrap();
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(obs.0.load(Ordering::Relaxed), 1);
+
+        assert_eq!(
+            sanitize_and_normalize_path("/admin%253bjsessionid=1"),
+            Err(PathSanitizeError::DoubleEncoding)
+        );
     }
 }

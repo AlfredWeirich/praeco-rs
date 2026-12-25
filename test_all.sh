@@ -136,8 +136,13 @@ cargo clippy -p praeco-grpc-json --all-features --all-targets -- -D warnings
 cargo clippy -p praeco-cache --all-targets -- -D warnings
 cargo clippy -p praeco-cli-runtime --all-targets -- -D warnings
 cargo clippy -p praeco-web --no-default-features --all-targets -- -D warnings
+cargo clippy -p praeco-web --no-default-features --features "router" --all-targets -- -D warnings
+cargo clippy -p praeco-web --no-default-features --features "jwt" --all-targets -- -D warnings
 cargo clippy -p praeco-web --all-features --all-targets -- -D warnings
 cargo clippy -p praeco-rs --no-default-features --all-targets -- -D warnings
+for feat in cli web grpc http3 relay cache-l2-dragonfly; do
+    cargo clippy -p praeco-rs --no-default-features --features "$feat" --all-targets -- -D warnings
+done
 RUSTDOCFLAGS="-D warnings" cargo doc -p praeco-common --no-default-features --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc -p praeco-common --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc -p praeco-common --all-features --no-deps

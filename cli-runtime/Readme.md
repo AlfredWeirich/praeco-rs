@@ -1,6 +1,6 @@
 # `praeco-cli-runtime`
 
-Shared CLI observability and graceful shutdown bootstrap for [`praeco-rs`](../server) and [`praeco-relay-server`](../relay-server) binaries.
+Shared CLI observability and graceful shutdown bootstrap for [`praeco-rs`](https://github.com/AlfredWeirich/praeco-rs) and `praeco-relay-server` binaries.
 
 ### Who Should Use This — and What For?
 
