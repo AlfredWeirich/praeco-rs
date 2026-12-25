@@ -1,6 +1,6 @@
 [package]
 name = "praeco-cache"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Protocol-agnostic async caching primitives: cancellation-safe Singleflight request coalescing (thundering-herd prevention) and O(1) lock-free GenerationFences for bounded-memory namespace invalidation"

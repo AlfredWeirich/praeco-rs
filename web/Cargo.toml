@@ -1,6 +1,6 @@
 [package]
 name = "praeco-web"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Lightweight, zero-proxy-runtime HTTP handler SDK for Rust & Praeco: matchit radix WebRouter, Axum-style typed extractors (State, FromRef, Path, Query, Json, UserRoles, mTLS/JWT identity), and automatic WAF/RBAC rule derivation"

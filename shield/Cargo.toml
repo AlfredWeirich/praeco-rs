@@ -1,6 +1,6 @@
 [package]
 name = "praeco-shield"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Zero-Trust HTTP edge security primitives and Tower middleware: RFC 3986 path canonicalization, dual-stack CIDR allow/deny filtering, streaming HTTP/gRPC payload caps, zip-bomb decompression guards, security headers, and W3C traceparent"

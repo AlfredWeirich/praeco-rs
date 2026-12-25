@@ -60,7 +60,7 @@ Dein Projekt bindet `praeco-rs` als Library ein. Für volle `Config.toml`-CLI- u
 ```toml
 [package]
 name = "mein-portal"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]

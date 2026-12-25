@@ -1,6 +1,6 @@
 [package]
 name = "praeco-limits"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Fail-closed DoS protection, float-free u64 GCRA & fixed-window rate limiters, RAII per-IP connection tracker, lock-free 3-state circuit breaker, and body-aware Tower concurrency limiting for Rust"

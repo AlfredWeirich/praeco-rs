@@ -1,6 +1,6 @@
 [package]
 name = "praeco-cli-runtime"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Shared CLI observability and lifecycle bootstrap for Praeco binaries: collision-free dual stdout/file tracing, OpenTelemetry OTLP export, zero-overhead silent NoSubscriber mode, and graceful OS shutdown signals"
