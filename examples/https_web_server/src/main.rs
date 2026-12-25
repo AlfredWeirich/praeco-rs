@@ -13,6 +13,8 @@ mod bootstrap;
 mod endpoints;
 
 use praeco_rs::web::WebRouter;
+#[cfg(test)]
+use praeco_rs::web::WebRouterExt;
 
 /// Builds the endpoint router (single source of truth for WAF and RBAC rules).
 fn build_app_router() -> anyhow::Result<WebRouter> {
@@ -89,7 +91,7 @@ mod tests {
         // Verify TLS/QUIC rustls ServerConfig builds cleanly from the ephemeral TestPki certs.
         let _tls = build_rustls_config(&cfg)?;
 
-        let stack = build_service_stack_with_base(&cfg, router.into_service())?;
+        let stack = build_service_stack_with_base(&cfg, router.into_srv_service())?;
 
         // 1. GET / -> 200 OK + Alt-Svc + SecurityHeaders + TraceId in handler
         let res = stack.clone().oneshot(make_req(Method::GET, "/", None)).await?;
@@ -182,7 +184,7 @@ mod tests {
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
 
         // 7. Router 400 Bad Request when Query<GreetQuery> is missing (direct on WebRouter)
-        let raw_router = build_app_router()?.into_service();
+        let raw_router = build_app_router()?.into_srv_service();
         let res = raw_router
             .clone()
             .oneshot(make_req(Method::GET, "/greet", None))
@@ -294,7 +296,7 @@ mod tests {
             None,
             Some(jwt_cfg),
         )?;
-        let stack = build_service_stack_with_base(&cfg, router.into_service())?;
+        let stack = build_service_stack_with_base(&cfg, router.into_srv_service())?;
 
         // 1. Missing token passes OptionalJwt with Guest role and reaches public /whoami -> 200 OK
         let res = stack

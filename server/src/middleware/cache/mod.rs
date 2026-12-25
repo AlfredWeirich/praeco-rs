@@ -38,10 +38,7 @@ use std::{
     future::Future,
     hash::Hash,
     pin::Pin,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-    },
+    sync::{Arc, OnceLock},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -49,7 +46,6 @@ use std::{
 use arc_swap::ArcSwap;
 use async_compression::tokio::bufread::{BrotliEncoder, GzipEncoder};
 use bytes::{Bytes, BytesMut};
-use dashmap::DashMap;
 use http_body::{Body as _, Frame};
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::{
@@ -62,10 +58,11 @@ use sha2::{Digest, Sha256};
 use smallvec::SmallVec;
 use tokio::{
     io::AsyncReadExt as _,
-    sync::{OnceCell, oneshot, watch},
+    sync::{OnceCell, oneshot},
 };
-use tokio_util::sync::CancellationToken;
 use tower::{Layer, Service};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{
     Claims, SanCertExtension, ServiceRespBody, SrvBody, SrvError,
@@ -81,264 +78,10 @@ use crate::{
 };
 
 // ============================================================================
-//  Cancellation-Safe Singleflight
+//  Cancellation-Safe Singleflight & Generation Fences (re-exported from praeco-cache)
 // ============================================================================
 
-/// Error returned when an in-flight [`Singleflight`] operation was aborted
-/// unexpectedly (for example, due to a panic in the worker task).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FlightAborted;
-
-impl std::fmt::Display for FlightAborted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "in-flight operation panicked or was unexpectedly dropped")
-    }
-}
-
-impl std::error::Error for FlightAborted {}
-
-/// Internal shared state of a single in-flight [`Singleflight`] execution.
-struct Flight<T> {
-    rx: watch::Receiver<Option<Result<T, FlightAborted>>>,
-    waiters: AtomicUsize,
-    cancel_token: CancellationToken,
-}
-
-impl<T> Flight<T> {
-    /// Atomically attaches a new waiter unless the flight is already cancelled or drained.
-    #[inline]
-    fn try_acquire_waiter(&self) -> bool {
-        if self.cancel_token.is_cancelled() {
-            return false;
-        }
-        let mut w = self.waiters.load(Ordering::Acquire);
-        while w > 0 {
-            match self.waiters.compare_exchange_weak(
-                w,
-                w + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(next) => w = next,
-            }
-        }
-        false
-    }
-}
-
-/// Result of [`Singleflight::work_with_input`], returning unused input to followers.
-enum CoalescedResult<T, I> {
-    Leader(T),
-    Follower(T, I),
-}
-
-/// Coordinates concurrent async computations for identical keys `K` so the
-/// underlying operation executes only once across concurrent callers.
-///
-/// Cheaply cloneable (`Arc`-backed), shard-locked via [`DashMap`], and thread-safe.
-pub struct Singleflight<K, T> {
-    flights: Arc<DashMap<K, Arc<Flight<T>>>>,
-}
-
-impl<K, T> Clone for Singleflight<K, T> {
-    fn clone(&self) -> Self {
-        Self {
-            flights: Arc::clone(&self.flights),
-        }
-    }
-}
-
-impl<K, T> Default for Singleflight<K, T>
-where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    T: Clone + Send + Sync + 'static,
-{
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<K, T> Singleflight<K, T>
-where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    T: Clone + Send + Sync + 'static,
-{
-    /// Creates a new, empty [`Singleflight`] registry.
-    pub fn new() -> Self {
-        Self {
-            flights: Arc::new(DashMap::new()),
-        }
-    }
-
-    /// Executes `make_fut()` once for `key` across concurrent callers and returns
-    /// `(value, shared)` where `shared` is `false` for the leader caller that
-    /// initiated the work and `true` for coalesced follower callers.
-    ///
-    /// # Cancellation Safety
-    ///
-    /// - Dropping one caller's future does not cancel the work while other callers
-    ///   remain attached.
-    /// - Dropping **all** callers triggers cancellation of the decoupled worker task
-    ///   and cleans up the key.
-    pub async fn work<F, Fut>(&self, key: K, make_fut: F) -> Result<(T, bool), FlightAborted>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = T> + Send + 'static,
-    {
-        match self.work_with_input(key, (), |()| make_fut()).await? {
-            CoalescedResult::Leader(val) => Ok((val, false)),
-            CoalescedResult::Follower(val, ()) => Ok((val, true)),
-        }
-    }
-
-    /// Coalesces concurrent work while preserving `input` for followers that may
-    /// need it as a fallback if the leader outcome cannot be shared.
-    async fn work_with_input<I, F, Fut>(
-        &self,
-        key: K,
-        input: I,
-        make_fut: F,
-    ) -> Result<CoalescedResult<T, I>, FlightAborted>
-    where
-        F: FnOnce(I) -> Fut,
-        Fut: Future<Output = T> + Send + 'static,
-    {
-        // 1. Look up an active, non-cancelled flight or register a new leader flight.
-        //    DashMap shard guards are scoped strictly inside this block and dropped before `.await`.
-        let (flight, leader_handle) = if let Some(existing) = self.flights.get(&key)
-            && existing.try_acquire_waiter()
-        {
-            (Arc::clone(&*existing), None)
-        } else {
-            match self.flights.entry(key.clone()) {
-                dashmap::mapref::entry::Entry::Occupied(mut occ) => {
-                    if occ.get().try_acquire_waiter() {
-                        (Arc::clone(occ.get()), None)
-                    } else {
-                        let (tx, rx) = watch::channel(None);
-                        let cancel_token = CancellationToken::new();
-
-                        let flight = Arc::new(Flight {
-                            rx,
-                            waiters: AtomicUsize::new(1),
-                            cancel_token: cancel_token.clone(),
-                        });
-
-                        occ.insert(Arc::clone(&flight));
-                        (flight, Some((tx, cancel_token)))
-                    }
-                }
-                dashmap::mapref::entry::Entry::Vacant(vac) => {
-                    let (tx, rx) = watch::channel(None);
-                    let cancel_token = CancellationToken::new();
-
-                    let flight = Arc::new(Flight {
-                        rx,
-                        waiters: AtomicUsize::new(1),
-                        cancel_token: cancel_token.clone(),
-                    });
-
-                    vac.insert(Arc::clone(&flight));
-                    (flight, Some((tx, cancel_token)))
-                }
-            }
-        };
-
-        let is_leader = leader_handle.is_some();
-        let follower_input = if let Some((tx, cancel_token)) = leader_handle {
-            let flights_ref = Arc::clone(&self.flights);
-            let flight_ref = Arc::clone(&flight);
-            let key_clone = key;
-            let fut = make_fut(input);
-
-            tokio::spawn(async move {
-                let _cleanup = MapCleanupGuard {
-                    flights: flights_ref,
-                    key: key_clone,
-                    flight: flight_ref,
-                };
-
-                let outcome = tokio::select! {
-                    biased;
-                    _ = cancel_token.cancelled() => Err(FlightAborted),
-                    res = fut => Ok(res),
-                };
-
-                let _ = tx.send(Some(outcome));
-            });
-            None
-        } else {
-            Some(input)
-        };
-
-        // 2. Register this caller as an active waiter.
-        let mut waiter_guard = WaiterGuard {
-            flight: Arc::clone(&flight),
-            completed: false,
-        };
-
-        // 3. Await the result from the watch channel without losing wakeups.
-        let mut rx = flight.rx.clone();
-        loop {
-            if let Some(result) = rx.borrow_and_update().clone() {
-                waiter_guard.completed = true;
-                return match result {
-                    Ok(val) => {
-                        if is_leader {
-                            Ok(CoalescedResult::Leader(val))
-                        } else if let Some(inp) = follower_input {
-                            Ok(CoalescedResult::Follower(val, inp))
-                        } else {
-                            Err(FlightAborted)
-                        }
-                    }
-                    Err(e) => Err(e),
-                };
-            }
-
-            if rx.changed().await.is_err() {
-                waiter_guard.completed = true;
-                return Err(FlightAborted);
-            }
-        }
-    }
-}
-
-/// RAII guard decrementing the waiter count on cancellation and cancelling the
-/// worker task if the last waiter is dropped before completion.
-struct WaiterGuard<T> {
-    flight: Arc<Flight<T>>,
-    completed: bool,
-}
-
-impl<T> Drop for WaiterGuard<T> {
-    fn drop(&mut self) {
-        if self.completed {
-            return;
-        }
-        if self.flight.waiters.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.flight.cancel_token.cancel();
-        }
-    }
-}
-
-/// RAII guard ensuring the flight key is removed from the registry even if the
-/// worker future panics, checking `Arc::ptr_eq` so an older cancelled flight
-/// never evicts a newer replacement flight for the same key.
-struct MapCleanupGuard<K: Eq + Hash, T> {
-    flights: Arc<DashMap<K, Arc<Flight<T>>>>,
-    key: K,
-    flight: Arc<Flight<T>>,
-}
-
-impl<K: Eq + Hash, T> Drop for MapCleanupGuard<K, T> {
-    fn drop(&mut self) {
-        let _ = self
-            .flights
-            .remove_if(&self.key, |_, current| Arc::ptr_eq(current, &self.flight));
-    }
-}
+pub use praeco_cache::{CoalescedResult, FlightAborted, GenerationFences, Singleflight};
 
 // ============================================================================
 //  Cache Key, Stored Response & Process-Wide Moka Cache
@@ -655,37 +398,15 @@ enum SingleflightOutcome {
     UpstreamError(String),
 }
 
-/// Maximum number of distinct namespaces tracked in [`SharedResponseCache::namespace_generations`].
-/// Unknown namespaces beyond this cap fall back to advancing `global_generation` to prevent
-/// unbounded `DashMap` growth from arbitrary admin `?namespace=...` queries.
-const MAX_TRACKED_NAMESPACES: usize = 4096;
-
-#[inline]
-fn invalidate_namespace_in_maps(
-    namespace: &str,
-    namespace_generations: &DashMap<String, AtomicU64>,
-    global_generation: &AtomicU64,
-) {
-    if let Some(counter) = namespace_generations.get(namespace) {
-        counter.fetch_add(1, Ordering::AcqRel);
-        return;
-    }
-    if namespace_generations.len() < MAX_TRACKED_NAMESPACES {
-        namespace_generations
-            .entry(namespace.to_string())
-            .or_insert_with(|| AtomicU64::new(0))
-            .fetch_add(1, Ordering::AcqRel);
-    } else {
-        global_generation.fetch_add(1, Ordering::AcqRel);
-    }
-}
+/// Maximum number of distinct namespaces tracked in [`GenerationFences`].
+#[cfg(test)]
+const MAX_TRACKED_NAMESPACES: usize = praeco_cache::DEFAULT_MAX_TRACKED_NAMESPACES;
 
 /// Process-wide W-TinyLFU HTTP & gRPC response cache shared across all `[[Server]]` instances.
 pub struct SharedResponseCache {
     store: Cache<CacheKey, Arc<CachedResponse>>,
     singleflight: Singleflight<CacheKey, SingleflightOutcome>,
-    global_generation: Arc<AtomicU64>,
-    namespace_generations: Arc<DashMap<String, AtomicU64>>,
+    fences: GenerationFences,
     config: GlobalCacheConfig,
     #[cfg(feature = "cache-l2-dragonfly")]
     l2: Option<Arc<dyn l2::L2CacheBackend>>,
@@ -698,8 +419,7 @@ impl SharedResponseCache {
         Arc::new(Self {
             store,
             singleflight: Singleflight::new(),
-            global_generation: Arc::new(AtomicU64::new(0)),
-            namespace_generations: Arc::new(DashMap::new()),
+            fences: GenerationFences::new(),
             config,
             #[cfg(feature = "cache-l2-dragonfly")]
             l2: None,
@@ -718,21 +438,19 @@ impl SharedResponseCache {
         ) -> Arc<dyn l2::L2CacheBackend>,
     {
         let store = Self::build_store(config.max_bytes);
-        let global_generation = Arc::new(AtomicU64::new(0));
-        let namespace_generations = Arc::new(DashMap::new());
+        let fences = GenerationFences::new();
 
         let store_cb = store.clone();
-        let global_cb = Arc::clone(&global_generation);
-        let ns_cb = Arc::clone(&namespace_generations);
+        let fences_cb = fences.clone();
         let on_invalidation: Arc<
             dyn Fn(l2::L2InvalidationEvent) + Send + Sync,
         > = Arc::new(move |ev| match ev {
             l2::L2InvalidationEvent::All => {
-                global_cb.fetch_add(1, Ordering::AcqRel);
+                fences_cb.invalidate_all();
                 store_cb.invalidate_all();
             }
             l2::L2InvalidationEvent::Namespace(ns) => {
-                invalidate_namespace_in_maps(&ns, &ns_cb, &global_cb);
+                fences_cb.invalidate_namespace(&ns);
             }
         });
 
@@ -740,8 +458,7 @@ impl SharedResponseCache {
         Arc::new(Self {
             store,
             singleflight: Singleflight::new(),
-            global_generation,
-            namespace_generations,
+            fences,
             config,
             l2: Some(l2),
         })
@@ -757,8 +474,7 @@ impl SharedResponseCache {
         Arc::new(Self {
             store: self.store.clone(),
             singleflight: self.singleflight.clone(),
-            global_generation: Arc::clone(&self.global_generation),
-            namespace_generations: Arc::clone(&self.namespace_generations),
+            fences: self.fences.clone(),
             config: self.config.clone(),
             l2,
         })
@@ -784,21 +500,19 @@ impl SharedResponseCache {
         dragonfly::DragonflyL2Error,
     > {
         let store = Self::build_store(config.max_bytes);
-        let global_generation = Arc::new(AtomicU64::new(0));
-        let namespace_generations = Arc::new(DashMap::new());
+        let fences = GenerationFences::new();
 
         let store_cb = store.clone();
-        let global_cb = Arc::clone(&global_generation);
-        let ns_cb = Arc::clone(&namespace_generations);
+        let fences_cb = fences.clone();
         let on_invalidation: Arc<
             dyn Fn(l2::L2InvalidationEvent) + Send + Sync,
         > = Arc::new(move |ev| match ev {
             l2::L2InvalidationEvent::All => {
-                global_cb.fetch_add(1, Ordering::AcqRel);
+                fences_cb.invalidate_all();
                 store_cb.invalidate_all();
             }
             l2::L2InvalidationEvent::Namespace(ns) => {
-                invalidate_namespace_in_maps(&ns, &ns_cb, &global_cb);
+                fences_cb.invalidate_namespace(&ns);
             }
         });
 
@@ -813,8 +527,7 @@ impl SharedResponseCache {
         let cache = Arc::new(Self {
             store,
             singleflight: Singleflight::new(),
-            global_generation,
-            namespace_generations,
+            fences,
             config,
             l2: Some(l2_dyn),
         });
@@ -843,12 +556,7 @@ impl SharedResponseCache {
 
     /// Returns the current `(global_generation, namespace_generation)` fence token for `namespace`.
     pub fn current_generation(&self, namespace: &str) -> (u64, u64) {
-        let global_gen = self.global_generation.load(Ordering::Acquire);
-        let ns_gen = self
-            .namespace_generations
-            .get(namespace)
-            .map_or(0, |entry| entry.load(Ordering::Acquire));
-        (global_gen, ns_gen)
+        self.fences.current(namespace)
     }
 
     /// Looks up an unexpired [`CachedResponse`] by `key`.
@@ -897,24 +605,20 @@ impl SharedResponseCache {
     /// Discards all local L1 cached entries without broadcasting to L2.
     #[cfg(feature = "cache-l2-dragonfly")]
     pub fn invalidate_all_local(&self) {
-        self.global_generation.fetch_add(1, Ordering::AcqRel);
+        self.fences.invalidate_all();
         self.store.invalidate_all();
     }
 
     /// Discards local L1 cached entries for `namespace` without broadcasting to L2.
     #[cfg(feature = "cache-l2-dragonfly")]
     pub fn invalidate_namespace_local(&self, namespace: &str) {
-        invalidate_namespace_in_maps(
-            namespace,
-            &self.namespace_generations,
-            &self.global_generation,
-        );
+        self.fences.invalidate_namespace(namespace);
     }
 
     /// Discards all cached entries across all namespaces and advances the global generation fence
     /// (propagating cluster-wide when L2 is attached).
     pub fn invalidate_all(&self) {
-        self.global_generation.fetch_add(1, Ordering::AcqRel);
+        self.fences.invalidate_all();
         self.store.invalidate_all();
         #[cfg(feature = "cache-l2-dragonfly")]
         if let Some(ref l2) = self.l2 {
@@ -928,13 +632,9 @@ impl SharedResponseCache {
     /// Because `(global_generation, namespace_generation)` is embedded directly in [`CacheKey`],
     /// bumping the atomic counter immediately obsoletes all cached keys for `namespace` without
     /// registering a Moka predicate closure on reads. Caps tracked namespaces at
-    /// [`MAX_TRACKED_NAMESPACES`]; overflow namespaces bump `global_generation` instead.
+    /// [`praeco_cache::DEFAULT_MAX_TRACKED_NAMESPACES`]; overflow namespaces bump `global_generation` instead.
     pub fn invalidate_namespace(&self, namespace: &str) {
-        invalidate_namespace_in_maps(
-            namespace,
-            &self.namespace_generations,
-            &self.global_generation,
-        );
+        self.fences.invalidate_namespace(namespace);
         #[cfg(feature = "cache-l2-dragonfly")]
         if let Some(ref l2) = self.l2 {
             l2.enqueue_invalidate_namespace(namespace);
@@ -984,7 +684,7 @@ pub fn configure_global_response_cache(cfg: Option<&GlobalCacheConfig>) {
     let current = holder.load_full();
 
     if !next_cfg.enabled {
-        current.global_generation.fetch_add(1, Ordering::AcqRel);
+        current.fences.invalidate_all();
         current.store.invalidate_all();
         holder.store(SharedResponseCache::new(next_cfg));
         return;
@@ -1004,8 +704,7 @@ pub fn configure_global_response_cache(cfg: Option<&GlobalCacheConfig>) {
         let preserved = Arc::new(SharedResponseCache {
             store: current.store.clone(),
             singleflight: current.singleflight.clone(),
-            global_generation: Arc::clone(&current.global_generation),
-            namespace_generations: Arc::clone(&current.namespace_generations),
+            fences: current.fences.clone(),
             config: next_cfg,
             #[cfg(feature = "cache-l2-dragonfly")]
             l2: preserved_l2,
@@ -4778,11 +4477,11 @@ mod tests {
         for i in 0..MAX_TRACKED_NAMESPACES {
             cache.invalidate_namespace(&format!("cap_ns_{i}"));
         }
-        let len_at_cap = cache.namespace_generations.len();
+        let len_at_cap = cache.fences.tracked_namespaces();
         assert!(len_at_cap <= MAX_TRACKED_NAMESPACES);
         let global_before = cache.current_generation("ns_b").0;
         cache.invalidate_namespace("unbounded_overflow_ns");
-        assert_eq!(cache.namespace_generations.len(), len_at_cap);
+        assert_eq!(cache.fences.tracked_namespaces(), len_at_cap);
         assert_eq!(cache.current_generation("ns_b").0, global_before + 1);
 
         // Global generation advance also invalidates ns_b immediately
@@ -5656,7 +5355,7 @@ mod tests {
         }
         assert_eq!(execs.load(Ordering::SeqCst), 8);
         assert!(
-            sf.flights.is_empty(),
+            sf.is_empty(),
             "all sharded Singleflight entries must be cleaned up after completion"
         );
 

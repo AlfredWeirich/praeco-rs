@@ -3357,7 +3357,7 @@ async fn test_router_strangler_fig_web_backend_longest_prefix_strip_prefix_and_e
         })?
         .get(
             "/{sku}",
-            |req: Request<SrvBody>| async move {
+            |req: Request<praeco_rs::web::WebBody>| async move {
                 // Verify original headers and Praeco Extensions were NOT stripped by proxy header sanitization
                 let auth = req
                     .headers()

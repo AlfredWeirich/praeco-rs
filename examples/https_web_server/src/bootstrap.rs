@@ -18,7 +18,7 @@ use praeco_rs::{
         TokenBucketRateLimiterConfig, UserRole,
     },
     start_single_server,
-    web::WebRouter,
+    web::{WebRouter, WebRouterExt},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -204,7 +204,7 @@ pub async fn run_https_server(router: WebRouter) -> anyhow::Result<()> {
         .unwrap_or(8443);
 
     let server_cfg = build_server_config(port, router.allowed_pathes(), router.rbac_rules())?;
-    let hardened_stack = build_service_stack_with_base(&server_cfg, router.into_service())?;
+    let hardened_stack = build_service_stack_with_base(&server_cfg, router.into_srv_service())?;
     let dynamic_stack = Arc::new(ArcSwap::from_pointee(hardened_stack));
 
     let cancel = CancellationToken::new();

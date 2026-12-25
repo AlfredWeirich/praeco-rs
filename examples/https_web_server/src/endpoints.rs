@@ -1,10 +1,7 @@
 //! HTTP endpoint handlers and request/response DTOs for the embedded HTTPS web server.
 
 use hyper::Request;
-use praeco_rs::{
-    SrvBody,
-    web::{ClientOids, ClientSan, Json, JwtClaims, Path, Query, TraceId, UserRoles},
-};
+use praeco_rs::web::{ClientOids, ClientSan, Json, JwtClaims, Path, Query, TraceId, UserRoles, WebBody};
 use serde::{Deserialize, Serialize};
 
 // ============================================================================
@@ -71,7 +68,7 @@ pub struct AdminStatsPayload {
 // ============================================================================
 
 /// `GET /` — Welcome response showing HTTP version and Trace ID.
-pub async fn index(TraceId(trace_id): TraceId, req: Request<SrvBody>) -> String {
+pub async fn index(TraceId(trace_id): TraceId, req: Request<WebBody>) -> String {
     let version = req.version();
     let trace = trace_id.as_deref().unwrap_or("<none>");
     format!("Hallo von praeco-rs ({version:?}, x-trace-id={trace})!\n")

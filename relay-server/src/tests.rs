@@ -294,23 +294,6 @@ use std::net::IpAddr;
     }
 
     #[test]
-    fn test_token_bucket_burst_refill_and_cap() {
-        let mut bucket = TokenBucket::new(2.0);
-        // Initial burst of 2 tokens should succeed
-        assert!(bucket.consume(100.0, 2.0));
-        assert!(bucket.consume(100.0, 2.0));
-        // Immediately consuming a 3rd token should fail
-        assert!(!bucket.consume(100.0, 2.0));
-
-        // Wait enough time to refill >= 2 tokens at 100/sec, verify capped at burst=2.0
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(bucket.consume(100.0, 2.0));
-        assert!(bucket.consume(100.0, 2.0));
-        assert!(!bucket.consume(100.0, 2.0));
-        let _ = bucket.last_update();
-    }
-
-    #[test]
     fn test_is_valid_sni() {
         assert!(is_valid_sni("example.com"));
         assert!(is_valid_sni("api-1.sub.example.eu"));
@@ -1072,19 +1055,4 @@ use std::net::IpAddr;
 
         cancel.cancel();
         let _ = std::fs::remove_file(&working_crl);
-    }
-
-    #[test]
-    fn test_token_bucket_rejected_consume_does_not_refresh_last_update() {
-        let mut bucket = TokenBucket::new(1.0);
-        assert!(bucket.consume(0.0, 1.0));
-        let ts_after_consume = bucket.last_update();
-
-        std::thread::sleep(Duration::from_millis(15));
-        assert!(!bucket.consume(0.0, 1.0));
-        assert_eq!(
-            bucket.last_update(),
-            ts_after_consume,
-            "rejected consume must not advance last_update and pin exhausted entries"
-        );
     }

@@ -32,7 +32,7 @@ use tracing::{error, info, trace, warn};
 use crate::H3Body;
 #[cfg(feature = "grpc")]
 use crate::configuration::CachedDescriptorPool;
-#[cfg(any(feature = "http3", feature = "relay"))]
+#[cfg(any(feature = "cli", feature = "http3", feature = "relay"))]
 use crate::configuration::ServerMetrics;
 #[cfg(feature = "relay")]
 use crate::configuration::TunnelConfig;
@@ -410,7 +410,7 @@ async fn serve_listeners(
     let live_pki_base_oid: Arc<ArcSwap<Option<Arc<[u64]>>>> = Arc::new(ArcSwap::from_pointee(
         server_config.parsed_pki_base_oid.as_deref().map(Arc::from),
     ));
-    let connection_tracker = Arc::new(ConnectionTracker::with_server_name(
+    let connection_tracker = Arc::new(crate::connection_tracker::for_server(
         server_config.connection_limits.max_connections,
         server_config.connection_limits.max_connections_per_ip,
         &server_config.name,
@@ -654,6 +654,14 @@ async fn serve_listeners(
                                     warn!(
                                         "{}: Per-IP connection limit reached for {} ({} >= {}), dropping HTTP connection",
                                         static_name, ip, current, max
+                                    );
+                                    drop(stream);
+                                    continue;
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        "{}: Connection rejected for {}: {}",
+                                        static_name, peer_addr, e
                                     );
                                     drop(stream);
                                     continue;
@@ -1486,6 +1494,11 @@ async fn run_tcp_accept_loop(
                                 drop(stream);
                                 continue;
                             }
+                            Err(e) => {
+                                warn!("{}: TCP connection rejected for {}: {}", server_name, peer_addr, e);
+                                drop(stream);
+                                continue;
+                            }
                         };
                         let _ = stream.set_nodelay(true);
                         let acceptor = (**live_acceptor.load()).clone();
@@ -1615,6 +1628,11 @@ async fn run_udp_accept_loop(
                     }
                     Err(AcquireError::IpLimitReached { ip, current, max }) => {
                         warn!("{}: Per-IP connection limit reached for {} ({} >= {}), dropping QUIC connection", server_name, ip, current, max);
+                        conn.refuse();
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!("{}: QUIC connection rejected for {}: {}", server_name, conn.remote_address(), e);
                         conn.refuse();
                         continue;
                     }
@@ -2512,24 +2530,8 @@ pub async fn run_with_config_and_registry(
     .await
 }
 
-/// Distinct `FormatFields` newtype for the file `fmt::Layer` so its `FormattedFields<N>`
-/// span extension does not collide with `stdout_layer`'s `FormattedFields<DefaultFields>`
-/// (which otherwise causes `on_record` to append recorded fields like `traceparent` twice
-/// and leaks ANSI escapes into the file log).
-#[cfg(feature = "cli")]
-#[derive(Default)]
-struct FileFormatFields(tracing_subscriber::fmt::format::DefaultFields);
-
-#[cfg(feature = "cli")]
-impl<'writer> tracing_subscriber::fmt::FormatFields<'writer> for FileFormatFields {
-    fn format_fields<R: tracing_subscriber::field::RecordFields>(
-        &self,
-        writer: tracing_subscriber::fmt::format::Writer<'writer>,
-        fields: R,
-    ) -> std::fmt::Result {
-        self.0.format_fields(writer, fields)
-    }
-}
+#[cfg(all(test, feature = "cli"))]
+use praeco_cli_runtime::FileFormatFields;
 
 /// Returns the default `EnvFilter` directive when `RUST_LOG` is unset.
 #[cfg(feature = "cli")]
@@ -2670,110 +2672,24 @@ pub fn setup_tracing(
     ),
     anyhow::Error,
 > {
-    use anyhow::Context as _;
-    use opentelemetry::trace::TracerProvider as _;
-    use opentelemetry_otlp::WithExportConfig as _;
-    use opentelemetry_sdk::Resource;
-    use opentelemetry_sdk::trace::SdkTracerProvider;
-    use tracing_appender::rolling::RollingFileAppender;
-    use tracing_subscriber::{
-        EnvFilter, Layer as _, Registry, filter::FilterExt as _, fmt, layer::SubscriberExt as _,
-    };
+    let bootstrap = praeco_cli_runtime::TracingBootstrapConfig::new("praeco-rs", "praeco")
+        .with_log_dir(config.log_dir.as_deref())
+        .with_log_stdout(config.log_stdout_enabled())
+        .with_default_directive(default_env_filter_directive(config))
+        .with_otlp(
+            config.enable_opentelemetry.unwrap_or(false),
+            config
+                .jaeger_endpoint
+                .as_deref()
+                .unwrap_or("http://localhost:4317"),
+            config.otel_log_level.as_deref().unwrap_or("info"),
+            config.otel_sample_ratio.unwrap_or(1.0),
+        )
+        .with_w3c_propagator(true);
 
-    let log_dir = config.log_dir.as_deref();
-    let log_stdout = config.log_stdout_enabled();
-    let enable_otlp = config.enable_opentelemetry.unwrap_or(false);
-    let jaeger_endpoint = config
-        .jaeger_endpoint
-        .as_deref()
-        .unwrap_or("http://localhost:4317");
-    let otel_log_level = config.otel_log_level.as_deref().unwrap_or("info");
-    let otel_sample_ratio = config.otel_sample_ratio.unwrap_or(1.0);
-
-    let default_directive = default_env_filter_directive(config);
-    let stdout_layer = log_stdout.then(|| {
-        let console_filter = EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| EnvFilter::new(default_directive))
-            .and(PerServerLogFilter);
-        fmt::layer().with_ansi(true).with_filter(console_filter)
-    });
-
-    let (telemetry_layer, tracer_provider) = if enable_otlp {
-        let telemetry_filter = EnvFilter::new(otel_log_level);
-        let sampler = if (otel_sample_ratio - 1.0).abs() < f64::EPSILON {
-            opentelemetry_sdk::trace::Sampler::AlwaysOn
-        } else {
-            opentelemetry_sdk::trace::Sampler::ParentBased(Box::new(
-                opentelemetry_sdk::trace::Sampler::TraceIdRatioBased(otel_sample_ratio),
-            ))
-        };
-
-        let exporter = opentelemetry_otlp::SpanExporter::builder()
-            .with_tonic()
-            .with_endpoint(jaeger_endpoint)
-            .build()
-            .context("Failed to initialize OTLP exporter")?;
-
-        let resource = Resource::builder().with_service_name("praeco-rs").build();
-
-        let provider = SdkTracerProvider::builder()
-            .with_batch_exporter(exporter)
-            .with_sampler(sampler)
-            .with_resource(resource)
-            .build();
-
-        opentelemetry::global::set_tracer_provider(provider.clone());
-        opentelemetry::global::set_text_map_propagator(
-            opentelemetry_sdk::propagation::TraceContextPropagator::new(),
-        );
-
-        let tracer = provider.tracer("praeco-rs");
-        let layer = tracing_opentelemetry::layer()
-            .with_tracer(tracer)
-            .with_filter(telemetry_filter);
-        (Some(layer), Some(provider))
-    } else {
-        (None, None)
-    };
-
-    let (file_layer, guard) = if let Some(dir) = log_dir {
-        let file_appender = RollingFileAppender::builder()
-            .rotation(tracing_appender::rolling::Rotation::DAILY)
-            .filename_prefix("praeco")
-            .filename_suffix("log")
-            .build(dir)?;
-
-        let (non_blocking_appender, guard) = tracing_appender::non_blocking(file_appender);
-
-        let file_filter = EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| EnvFilter::new(default_directive))
-            .and(PerServerLogFilter);
-        let file_layer = fmt::layer()
-            .fmt_fields(FileFormatFields::default())
-            .with_ansi(false)
-            .with_writer(non_blocking_appender)
-            .with_filter(file_filter);
-        (Some(file_layer), Some(guard))
-    } else {
-        (None, None)
-    };
-
-    // When every sink is disabled (`log_stdout = false`, no `log_dir`, no OTLP),
-    // install `NoSubscriber` rather than an unfiltered empty `Registry` so all
-    // callsites cache `Interest::never()` with zero span-slab allocations.
-    if telemetry_layer.is_none() && stdout_layer.is_none() && file_layer.is_none() {
-        tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::default())?;
-        return Ok((None, None));
-    }
-
-    let subscriber = Registry::default()
-        .with(telemetry_layer)
-        .with(stdout_layer)
-        .with(file_layer);
-
-    tracing::subscriber::set_global_default(subscriber)?;
-
-    Ok((guard, tracer_provider))
+    let guards = praeco_cli_runtime::init_tracing_with_filter(&bootstrap, PerServerLogFilter)
+        .map_err(anyhow::Error::from)?;
+    Ok(guards.into_parts())
 }
 
 /// Resolves the Praeco configuration file path from process CLI arguments,

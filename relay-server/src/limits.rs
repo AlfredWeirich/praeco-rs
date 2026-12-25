@@ -10,7 +10,7 @@ use praeco_limits::{
 };
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Maximum entries retained in the data-plane per-IP rate-limit table before
 /// throttled expiry sweeps and shared `overflow_bucket` saturation fallback.
@@ -78,64 +78,6 @@ impl RateLimitTable {
     #[cfg(test)]
     pub(crate) fn contains_ip(&self, ip: &IpAddr) -> bool {
         self.store.contains_ip(ip)
-    }
-}
-
-/// Basic token bucket rate limiter tracking connection capacity per canonical IP.
-///
-/// Retained as a standalone public type for backwards compatibility; the relay's
-/// internal data-plane table uses the float-free [`praeco_limits::KeyedGcraStore`].
-pub struct TokenBucket {
-    tokens: f32,
-    last_update: Instant,
-}
-
-impl TokenBucket {
-    /// Creates a new `TokenBucket` initialized with the maximum burst capacity.
-    ///
-    /// # Arguments
-    ///
-    /// * `burst` - The maximum number of tokens this bucket can hold.
-    pub fn new(burst: f32) -> Self {
-        Self {
-            tokens: burst,
-            last_update: Instant::now(),
-        }
-    }
-
-    /// Attempts to consume a single token from the bucket.
-    ///
-    /// The bucket is refilled based on the elapsed time since the last update
-    /// multiplied by the refill `rate`.
-    ///
-    /// # Arguments
-    ///
-    /// * `rate` - The number of tokens added per second.
-    /// * `burst` - The maximum capacity of the bucket.
-    ///
-    /// # Returns
-    ///
-    /// Returns `true` if a token was successfully consumed, or `false` if the bucket is empty
-    /// (indicating the rate limit has been exceeded).
-    pub fn consume(&mut self, rate: f32, burst: f32) -> bool {
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.last_update).as_secs_f32();
-
-        // Refill tokens based on elapsed time and rate
-        let new_tokens = (self.tokens + elapsed * rate).min(burst);
-
-        if new_tokens >= 1.0 {
-            self.tokens = new_tokens - 1.0;
-            self.last_update = now;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Returns the timestamp of the last bucket update.
-    pub fn last_update(&self) -> Instant {
-        self.last_update
     }
 }
 

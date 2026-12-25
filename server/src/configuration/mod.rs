@@ -46,24 +46,7 @@ static CONFIG: OnceLock<ArcSwap<Config>> = OnceLock::new();
 //  Core Enums
 // ============================================================================
 
-/// Represents the different authorization levels for a user based on their
-/// mTLS certificate OIDs or JWT token claims.
-///
-/// The variant names match the TOML configuration (PascalCase) thanks to
-/// `#[serde(rename_all = "PascalCase")]`.
-#[derive(Debug, Deserialize, Clone, PartialEq, Eq, Hash)]
-#[serde(transparent)]
-pub struct UserRole(pub String);
-
-impl UserRole {
-    /// Default role for unidentified or low-privileged clients.
-    pub fn guest() -> Self {
-        Self("Guest".to_string())
-    }
-}
-
-/// Stack-allocated role vector: holds up to `N` (default 6) roles on the stack without heap allocation.
-pub type RoleVec<const N: usize = 6> = smallvec::SmallVec<[UserRole; N]>;
+pub use praeco_web::{AllowedPathes, RoleVec, UserRole};
 
 /// The transport protocol for a server instance.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
@@ -2877,32 +2860,6 @@ impl CompiledCacheConfig {
 
 /// Raw deserialized allowed-path rules (per HTTP method).
 ///
-/// Each method maps a base path (e.g. `"/api"`) to a list of regex pattern
-/// strings. These are compiled into [`CompiledAllowedPathes`] during
-/// [`ServerConfig::finalize`].
-#[derive(Debug, Deserialize, Clone, Default)]
-#[serde(deny_unknown_fields)]
-pub struct AllowedPathes {
-    /// Allowed GET path patterns.
-    #[serde(rename = "GET")]
-    pub get: Option<HashMap<String, Vec<String>>>,
-    /// Allowed POST path patterns.
-    #[serde(rename = "POST")]
-    pub post: Option<HashMap<String, Vec<String>>>,
-    /// Allowed PUT path patterns.
-    #[serde(rename = "PUT")]
-    pub put: Option<HashMap<String, Vec<String>>>,
-    /// Allowed DELETE path patterns.
-    #[serde(rename = "DELETE")]
-    pub delete: Option<HashMap<String, Vec<String>>>,
-    /// Allowed PATCH path patterns.
-    #[serde(rename = "PATCH")]
-    pub patch: Option<HashMap<String, Vec<String>>>,
-    /// Allowed HEAD path patterns.
-    #[serde(rename = "HEAD")]
-    pub head: Option<HashMap<String, Vec<String>>>,
-}
-
 /// Pre-compiled regex patterns for path inspection for a specific HTTP method.
 ///
 /// Supports exact path matching (fast `O(1)` HashMap lookup) and prefix matching

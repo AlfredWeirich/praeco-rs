@@ -357,20 +357,6 @@ where
     }
 }
 
-/// Builds a **503 Service Unavailable** response with `Retry-After: 1` header.
-pub fn build_503_response() -> Response<SrvBody> {
-    let body = Full::new(Bytes::from_static(b"Service Overloaded (Concurrency Limit Exceeded)"))
-        .map_err(|e| match e {})
-        .boxed();
-
-    let mut resp = crate::build_infallible_response(StatusCode::SERVICE_UNAVAILABLE, None, body);
-    resp.headers_mut().insert(
-        hyper::header::RETRY_AFTER,
-        hyper::header::HeaderValue::from_static("1"),
-    );
-    resp
-}
-
 // ============================================================================
 //  UNIT TESTS
 // ============================================================================

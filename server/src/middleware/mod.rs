@@ -65,8 +65,6 @@ pub mod rate_limiter;
 pub mod rbac;
 /// Reverse-proxy routing service with URI rewriting and upstream pooling.
 pub mod router;
-/// Security Headers injection layer.
-pub mod security_headers;
 /// Request timing / duration measurement.
 pub mod timing;
 /// Trace ID injection for observability.
@@ -106,6 +104,6 @@ pub use path_sanitizer::PathSanitizerLayer;
 pub use rate_limiter::{RateLimitKey, RateLimitKeyStrategy, SimpleRateLimiterLayer, TokenBucketRateLimiterLayer};
 pub use rbac::RbacLayer;
 pub use router::RouterService;
-pub use security_headers::SecurityHeadersLayer;
+pub use praeco_shield::{SecurityHeadersFuture, SecurityHeadersLayer, SecurityHeadersService};
 pub use timing::TimingLayer;
 pub use trace_id::TraceIdLayer;

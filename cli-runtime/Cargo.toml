@@ -1,0 +1,30 @@
+[package]
+name = "praeco-cli-runtime"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Shared CLI observability and lifecycle bootstrap for Praeco binaries: collision-free dual stdout/file tracing, OpenTelemetry OTLP export, zero-overhead silent NoSubscriber mode, and graceful OS shutdown signals"
+readme = "Readme.md"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+keywords = ["tracing", "opentelemetry", "otlp", "logging", "cli"]
+categories = ["development-tools::debugging", "command-line-utilities", "asynchronous"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[dependencies]
+opentelemetry = { workspace = true }
+opentelemetry-otlp = { workspace = true }
+opentelemetry_sdk = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-appender = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+tracing-subscriber = { workspace = true }

@@ -63,17 +63,6 @@ pub(crate) fn validate_handler_name(name: &str) -> Result<(), ServiceRegistryErr
     Ok(())
 }
 
-/// Checks whether an [`AllowedPathes`] structure carries at least one method rule map.
-#[cfg(feature = "web")]
-fn has_any_allowed_pathes(ap: &AllowedPathes) -> bool {
-    ap.get.is_some()
-        || ap.post.is_some()
-        || ap.put.is_some()
-        || ap.delete.is_some()
-        || ap.patch.is_some()
-        || ap.head.is_some()
-}
-
 /// A single named service entry stored inside a [`ServiceRegistry`].
 ///
 /// Holds the type-erased [`BoxedCloneService`] alongside optional default
@@ -207,13 +196,13 @@ impl ServiceRegistry {
         router: crate::web::WebRouter,
     ) -> Result<&mut Self, ServiceRegistryError> {
         let allowed = router.allowed_pathes();
-        let default_allowed_pathes = has_any_allowed_pathes(&allowed).then_some(allowed);
+        let default_allowed_pathes = (!allowed.is_empty()).then_some(allowed);
         let rbac = router.rbac_rules();
         let default_rbac_rules = (!rbac.is_empty()).then_some(rbac);
 
         self.register_service_with_rules(
             name,
-            router.into_service(),
+            crate::web::into_srv_service(router),
             default_allowed_pathes,
             default_rbac_rules,
         )

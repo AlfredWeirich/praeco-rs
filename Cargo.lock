@@ -2047,11 +2047,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "praeco-cache"
+version = "0.1.0"
+dependencies = [
+ "dashmap",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "praeco-cert-decoder"
 version = "0.5.3"
 dependencies = [
  "praeco-common",
  "x509-parser",
+]
+
+[[package]]
+name = "praeco-cli-runtime"
+version = "0.1.0"
+dependencies = [
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-appender",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2177,9 +2202,7 @@ dependencies = [
  "anyhow",
  "dashmap",
  "mimalloc",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
+ "praeco-cli-runtime",
  "praeco-common",
  "praeco-limits",
  "rustls",
@@ -2191,9 +2214,6 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
- "tracing-appender",
- "tracing-opentelemetry",
- "tracing-subscriber",
  "yamux",
 ]
 
@@ -2224,16 +2244,18 @@ dependencies = [
  "num_cpus",
  "opentelemetry",
  "opentelemetry-http",
- "opentelemetry-otlp",
  "opentelemetry_sdk",
  "otp-actor",
  "pem",
  "pin-project",
+ "praeco-cache",
+ "praeco-cli-runtime",
  "praeco-common",
  "praeco-grpc-json",
  "praeco-limits",
  "praeco-relay-server",
  "praeco-shield",
+ "praeco-web",
  "prost",
  "prost-reflect",
  "quinn",
@@ -2244,7 +2266,6 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "serde_urlencoded",
  "sha2",
  "smallvec",
  "thiserror",
@@ -2287,6 +2308,26 @@ dependencies = [
  "tower",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "praeco-web"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "matchit 0.9.2",
+ "praeco-common",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "smallvec",
+ "thiserror",
+ "tokio",
+ "tower",
 ]
 
 [[package]]

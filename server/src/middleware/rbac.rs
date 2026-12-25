@@ -34,30 +34,13 @@ use tracing::warn;
 
 use crate::{
     ServiceRespBody, SrvError,
-    configuration::{CompiledRbac, RoleVec, ServerMetrics, UserRole},
+    configuration::{CompiledRbac, ServerMetrics},
     middleware::path_sanitizer::sanitize_and_normalize_path_cow,
 };
 
-/// Extracts the client's assigned user roles from HTTP request [`Extensions`](hyper::http::Extensions).
-///
-/// Supports `Arc<RoleVec<6>>` (hot-path), stack-allocated `RoleVec<6>`,
-/// and legacy `Arc<Vec<UserRole>>`.
-#[inline]
-pub fn extract_user_roles_from_extensions(
-    extensions: &hyper::http::Extensions,
-) -> Option<&[UserRole]> {
-    extensions
-        .get::<Arc<RoleVec<6>>>()
-        .map(|r| r.as_slice())
-        .or_else(|| extensions.get::<RoleVec<6>>().map(|r| r.as_slice()))
-        .or_else(|| extensions.get::<Arc<Vec<UserRole>>>().map(|r| r.as_slice()))
-}
-
-/// Extracts the client's assigned user roles from [`hyper::http::request::Parts`].
-#[inline]
-pub fn extract_user_roles(parts: &hyper::http::request::Parts) -> Option<&[UserRole]> {
-    extract_user_roles_from_extensions(&parts.extensions)
-}
+pub use praeco_web::{extract_user_roles, extract_user_roles_from_extensions};
+#[cfg(test)]
+use crate::configuration::{RoleVec, UserRole};
 
 /// Tower [`Layer`] enforcing fail-closed [`CompiledRbac`] rules across any inner service.
 #[derive(Clone)]

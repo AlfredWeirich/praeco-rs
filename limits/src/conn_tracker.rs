@@ -470,4 +470,49 @@ mod tests {
         let _u1 = strict_tracker.acquire_ip("0.0.0.0".parse().unwrap()).unwrap();
         assert!(strict_tracker.acquire_ip("0.0.0.0".parse().unwrap()).is_err());
     }
+
+    #[test]
+    fn test_concurrent_acquisitions_and_dynamic_limit_updates() {
+        let tracker = Arc::new(ConnectionTracker::new(50, 10));
+        let mut handles = Vec::new();
+
+        for ip_idx in 0..5u8 {
+            let ip: IpAddr = Ipv4Addr::new(10, 0, 0, ip_idx + 1).into();
+            for _ in 0..20 {
+                let tracker_clone = Arc::clone(&tracker);
+                handles.push(std::thread::spawn(move || tracker_clone.acquire(Some(ip))));
+            }
+        }
+
+        let mut guards = Vec::new();
+        let mut rejected = 0usize;
+        for handle in handles {
+            match handle.join().expect("thread joined") {
+                Ok(g) => guards.push(g),
+                Err(_) => rejected += 1,
+            }
+        }
+
+        assert!(guards.len() <= 50);
+        assert_eq!(guards.len() + rejected, 100);
+        for ip_idx in 0..5u8 {
+            let ip: IpAddr = Ipv4Addr::new(10, 0, 0, ip_idx + 1).into();
+            assert!(tracker.connections_for_ip(ip) <= 10);
+        }
+
+        drop(guards);
+        assert_eq!(tracker.current_connections(), 0);
+        assert_eq!(tracker.tracked_ip_count(), 0);
+
+        // Dynamic limit update in place
+        tracker.update_limits(2, 1);
+        assert_eq!(tracker.max_connections(), 2);
+        assert_eq!(tracker.max_connections_per_ip(), 1);
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99));
+        let _g = tracker.acquire_ip(ip).unwrap();
+        assert!(matches!(
+            tracker.acquire_ip(ip),
+            Err(AcquireError::IpLimitReached { max: 1, .. })
+        ));
+    }
 }

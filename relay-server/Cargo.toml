@@ -19,9 +19,7 @@ workspace = true
 anyhow = { workspace = true }
 common = { workspace = true, default-features = false, features = ["crl", "proxy-protocol", "socket", "tls"] }
 dashmap = { workspace = true }
-opentelemetry = { workspace = true }
-opentelemetry-otlp = { workspace = true }
-opentelemetry_sdk = { workspace = true }
+praeco-cli-runtime = { workspace = true }
 praeco-limits = { workspace = true, default-features = false }
 rustls = { workspace = true }
 serde = { workspace = true }
@@ -32,9 +30,6 @@ tokio-rustls = { workspace = true }
 tokio-util = { workspace = true, features = ["compat"] }
 toml = { workspace = true }
 tracing = { workspace = true }
-tracing-appender = { workspace = true }
-tracing-opentelemetry = { workspace = true }
-tracing-subscriber = { workspace = true }
 yamux = { workspace = true }
 mimalloc = { workspace = true }
 

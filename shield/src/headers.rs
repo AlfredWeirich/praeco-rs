@@ -423,19 +423,34 @@ mod tests {
 
         let cfg = SecurityHeadersConfig {
             preserve_upstream: true,
+            x_frame_options: "DENY\r\ninjected: 1".to_string(),
             ..Default::default()
         };
         let sec_svc = SecurityHeadersLayer::new(cfg).layer(service_fn(|_req: Request<Full<Bytes>>| async {
             let mut resp = Response::new(Full::new(Bytes::from_static(b"ok")));
             resp.headers_mut().insert(
-                header::X_FRAME_OPTIONS,
-                HeaderValue::from_static("SAMEORIGIN"),
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("default-src 'self'; script-src 'self' 'nonce-abc123'"),
             );
             Ok::<_, std::convert::Infallible>(resp)
         }));
+        let sec_svc_clone = sec_svc.clone();
+        assert!(sec_svc.shares_precomputed_headers(&sec_svc_clone));
         let resp = sec_svc.oneshot(Request::new(Full::new(Bytes::new()))).await.unwrap();
-        assert_eq!(resp.headers().get(header::X_FRAME_OPTIONS).unwrap(), "SAMEORIGIN");
+        assert_eq!(
+            resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+            "default-src 'self'; script-src 'self' 'nonce-abc123'"
+        );
+        assert!(
+            resp.headers().get(header::X_FRAME_OPTIONS).is_none(),
+            "invalid X-Frame-Options containing CR/LF must be ignored"
+        );
         assert_eq!(resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+        assert!(resp.headers().get(header::STRICT_TRANSPORT_SECURITY).is_some());
+        assert_eq!(
+            resp.headers().get(header::REFERRER_POLICY).unwrap(),
+            "strict-origin-when-cross-origin"
+        );
 
         let trace_svc = TraceIdLayer::new().layer(service_fn(|req: Request<Full<Bytes>>| async move {
             let ext = req.extensions().get::<String>().cloned().unwrap();

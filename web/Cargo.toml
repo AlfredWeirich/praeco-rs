@@ -1,0 +1,61 @@
+[package]
+name = "praeco-web"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Lightweight, zero-proxy-runtime HTTP handler SDK for Rust & Praeco: matchit radix WebRouter, Axum-style typed extractors (State, FromRef, Path, Query, Json, UserRoles, mTLS/JWT identity), and automatic WAF/RBAC rule derivation"
+readme = "Readme.md"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+keywords = ["web", "router", "tower", "extractors", "http"]
+categories = ["web-programming::http-server", "network-programming", "asynchronous"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["router", "jwt"]
+router = [
+    "dep:matchit",
+    "dep:regex",
+    "dep:serde_json",
+    "dep:serde_urlencoded",
+]
+jwt = ["dep:common"]
+
+[dependencies]
+bytes = { workspace = true }
+http = { workspace = true }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
+serde = { workspace = true }
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+tower = { workspace = true }
+
+# Optional router & extractor dependencies (`router` feature)
+matchit = { workspace = true, optional = true }
+regex = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+serde_urlencoded = { workspace = true, optional = true }
+
+# Optional JWT Claims extractor (`jwt` feature)
+common = { workspace = true, default-features = false, features = ["jwt"], optional = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[[example]]
+name = "stateful_web_router"
+required-features = ["router"]
+
+[[example]]
+name = "typed_extractors_and_rbac"
+required-features = ["router", "jwt"]
+

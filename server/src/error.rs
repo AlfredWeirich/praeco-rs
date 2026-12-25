@@ -76,3 +76,36 @@ impl From<String> for SrvError {
         SrvError::Other(s)
     }
 }
+
+impl From<SrvError> for praeco_web::WebError {
+    fn from(err: SrvError) -> Self {
+        match err {
+            SrvError::Infallible(i) => match i {},
+            SrvError::Hyper(e) => Self::Transport(e.to_string()),
+            SrvError::HyperUtil(e) => Self::Transport(e.to_string()),
+            SrvError::PayloadTooLarge { current, max } => Self::PayloadTooLarge { current, max },
+            SrvError::DecompressionLimitExceeded { max } => Self::DecompressionLimitExceeded { max },
+            SrvError::ClientAborted(msg) => Self::ClientAborted(msg),
+            SrvError::Other(msg) => Self::Other(msg),
+        }
+    }
+}
+
+impl From<praeco_web::WebError> for SrvError {
+    fn from(err: praeco_web::WebError) -> Self {
+        match err {
+            praeco_web::WebError::Infallible(i) => match i {},
+            praeco_web::WebError::PayloadTooLarge { current, max } => {
+                Self::PayloadTooLarge { current, max }
+            }
+            praeco_web::WebError::DecompressionLimitExceeded { max } => {
+                Self::DecompressionLimitExceeded { max }
+            }
+            praeco_web::WebError::ClientAborted(msg) => Self::ClientAborted(msg),
+            praeco_web::WebError::Transport(msg) | praeco_web::WebError::Other(msg) => {
+                Self::Other(msg)
+            }
+            other => Self::Other(other.to_string()),
+        }
+    }
+}

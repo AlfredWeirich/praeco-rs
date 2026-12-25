@@ -1480,6 +1480,10 @@ where
                                 warn!("{}: Tunneled connection rejected: IP connection limit reached for {} ({} >= {})", server_name, ip, current, max);
                                 continue;
                             }
+                            Err(e) => {
+                                warn!("{}: Tunneled connection rejected: {}", server_name, e);
+                                continue;
+                            }
                         };
                         let acceptor = (**live_acceptor.load()).clone();
                         let dynamic_stack = dynamic_stack.clone();

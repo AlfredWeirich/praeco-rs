@@ -18,7 +18,7 @@ mod limits;
 mod protocol;
 mod tls;
 
-pub use limits::{RelayConnectionGuard, RelayConnectionTracker, TokenBucket, canonicalize_ip};
+pub use limits::{RelayConnectionGuard, RelayConnectionTracker, canonicalize_ip};
 pub use protocol::{
     CopyResult, copy_bidirectional_with_idle_timeout, extract_sni, is_valid_sni,
     parse_register_command, read_client_hello_record, sanitize_log_str,

@@ -21,12 +21,12 @@ default = ["cli", "grpc", "http3", "relay"]
 cli = [
     "dep:mimalloc",
     "dep:num_cpus",
-    "dep:opentelemetry-otlp",
     "dep:opentelemetry_sdk",
+    "dep:praeco-cli-runtime",
     "dep:tracing-appender",
     "dep:tracing-subscriber",
 ]
-web = ["dep:serde_urlencoded"]
+web = ["praeco-web/router", "praeco-web/jwt"]
 grpc = [
     "dep:praeco-grpc-json",
     "dep:prost-reflect",
@@ -54,7 +54,10 @@ pin-project = { workspace = true }
 common = { workspace = true, features = ["socket"] }
 praeco-limits = { workspace = true }
 praeco-shield = { workspace = true, features = ["serde"] }
+praeco-cache = { workspace = true }
+praeco-web = { workspace = true, default-features = false }
 praeco-grpc-json = { workspace = true, optional = true }
+praeco-cli-runtime = { workspace = true, optional = true }
 
 # --- Async Runtime (Tokio) ---
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
@@ -98,7 +101,6 @@ tracing-appender = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true, optional = true }
-opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry-http = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 
@@ -109,7 +111,6 @@ prost-reflect = { workspace = true, features = ["serde"], optional = true }
 # --- Serialization & Utilities ---
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
-serde_urlencoded = { workspace = true, optional = true }
 toml = { workspace = true }
 regex = { workspace = true }
 glob = { workspace = true }

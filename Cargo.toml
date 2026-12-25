@@ -7,6 +7,9 @@ members = [
     "limits",
     "shield",
     "grpc-json",
+    "cli-runtime",
+    "cache",
+    "web",
     "cert_decoder",
     "grpc_reflection", 
     "relay-server",
@@ -34,6 +37,9 @@ common = { package = "praeco-common", version = "0.8", path = "common" }
 praeco-limits = { version = "0.1", path = "limits" }
 praeco-shield = { version = "0.1", path = "shield" }
 praeco-grpc-json = { version = "0.1", path = "grpc-json" }
+praeco-cli-runtime = { version = "0.1", path = "cli-runtime" }
+praeco-cache = { version = "0.1", path = "cache" }
+praeco-web = { version = "0.1", path = "web" }
 
 # Async runtime & core utilities
 tokio = { version = "1.49", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
@@ -46,6 +52,7 @@ pin-project = "1.1"
 bytes = "1.11"
 
 # Networking, HTTP & gRPC
+http = "1.4"
 hyper = "1.8"
 hyper-util = "0.1"
 hyper-rustls = { version = "0.27", default-features = false, features = ["native-tokio", "http1", "http2", "tls12", "logging", "aws-lc-rs"] }

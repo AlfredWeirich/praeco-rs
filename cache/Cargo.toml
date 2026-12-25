@@ -1,0 +1,29 @@
+[package]
+name = "praeco-cache"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Protocol-agnostic async caching primitives: cancellation-safe Singleflight request coalescing (thundering-herd prevention) and O(1) lock-free GenerationFences for bounded-memory namespace invalidation"
+readme = "Readme.md"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+keywords = ["cache", "singleflight", "coalescing", "async", "invalidation"]
+categories = ["caching", "concurrency", "asynchronous"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dashmap = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, default-features = false, features = ["rt", "sync"] }
+tokio-util = { workspace = true, default-features = false }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
